@@ -1,0 +1,88 @@
+name: Build GYAMA Android APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: gyama-android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android-test-and-apk:
+    name: Android Unit Tests & Debug APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Set up Android SDK 35
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
+      - name: Set up Gradle 8.7 (AGP 8.5.2 compatible)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+          gradle-home-cache-cleanup: true
+
+      - name: Verify Android project & Gradle runner
+        working-directory: android
+        run: |
+          set -e
+          echo "Working directory: $(pwd)"
+          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
+          java -version
+          mkdir -p build/logs
+          if [ -x "./gradlew" ] && [ -f "gradle/wrapper/gradle-wrapper.jar" ]; then
+            echo "GRADLE_CMD=./gradlew" >> "$GITHUB_ENV"
+            echo "Using verified Gradle Wrapper (./gradlew)"
+          else
+            echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
+            echo "Gradle wrapper script/JAR not present; using Gradle 8.7 provisioned by setup-gradle@v4"
+          fi
+          gradle --version
+
+      - name: Run Android Unit Tests
+        working-directory: android
+        run: |
+          set -o pipefail
+          $GRADLE_CMD testDebugUnitTest --stacktrace --no-daemon 2>&1 | tee build/logs/unit-tests.log
+
+      - name: Build Debug APK
+        working-directory: android
+        run: |
+          set -o pipefail
+          $GRADLE_CMD assembleDebug --stacktrace --no-daemon 2>&1 | tee build/logs/assemble-debug.log
+          echo "=== Verifying generated APK ==="
+          ls -lh app/build/outputs/apk/debug/*.apk
+
+      - name: Upload Debug APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GYAMA-v1.0-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Test Reports & Build Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: GYAMA-v1.0-build-logs-and-tests
+          path: |
+            android/build/logs/
+            android/app/build/reports/tests/testDebugUnitTest/
+            android/app/build/test-results/testDebugUnitTest/
+          if-no-files-found: ignore
+          retention-days: 14

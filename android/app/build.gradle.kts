@@ -51,6 +51,10 @@ android {
         buildConfig = true
     }
 
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
@@ -78,8 +82,8 @@ dependencies {
     // Navigation Compose
     implementation("androidx.navigation:navigation-compose:2.8.2")
 
-    // Local Database — Room (100% Free, Offline-First)
-    val roomVersion = "2.6.1"
+    // Local Database — Room 2.7.2 (Kotlin 2.0 + KSP compatible, 100% Free, Offline-First)
+    val roomVersion = "2.7.2"
     implementation("androidx.room:room-runtime:$roomVersion")
     implementation("androidx.room:room-ktx:$roomVersion")
     ksp("androidx.room:room-compiler:$roomVersion")
