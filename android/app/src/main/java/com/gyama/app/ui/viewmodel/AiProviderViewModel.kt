@@ -128,7 +128,7 @@ class AiProviderViewModel(
                 _banner.value = AiActionBanner(
                     isError = true,
                     messageKey = fallbackErrorKey,
-                    detail = ApiKeyManager.redactSecrets(ex.message)
+                    detail = ApiKeyManager.redactSecrets(ex.message.orEmpty())
                 )
             }
         }
@@ -307,7 +307,7 @@ class AiProviderViewModel(
                 _banner.value = AiActionBanner(
                     isError = true,
                     messageKey = "ai_test_failed",
-                    detail = ApiKeyManager.redactSecrets(ex.message)
+                    detail = ApiKeyManager.redactSecrets(ex.message.orEmpty())
                 )
             } finally {
                 _busyProviderId.value = null
@@ -333,7 +333,7 @@ class AiProviderViewModel(
                 _banner.value = AiActionBanner(
                     isError = true,
                     messageKey = "ai_inference_test_failed",
-                    detail = ApiKeyManager.redactSecrets(ex.message)
+                    detail = ApiKeyManager.redactSecrets(ex.message.orEmpty())
                 )
             } finally {
                 _busyProviderId.value = null
@@ -359,7 +359,7 @@ class AiProviderViewModel(
                         _banner.value = AiActionBanner(
                             isError = true,
                             messageKey = "ai_discovery_failed",
-                            detail = ApiKeyManager.redactSecrets(ex.message)
+                            detail = ApiKeyManager.redactSecrets(ex.message.orEmpty())
                         )
                     }
                 )
@@ -369,7 +369,7 @@ class AiProviderViewModel(
                 _banner.value = AiActionBanner(
                     isError = true,
                     messageKey = "ai_discovery_failed",
-                    detail = ApiKeyManager.redactSecrets(ex.message)
+                    detail = ApiKeyManager.redactSecrets(ex.message.orEmpty())
                 )
             } finally {
                 _busyProviderId.value = null
@@ -406,7 +406,7 @@ class AiProviderViewModel(
                 _banner.value = AiActionBanner(
                     isError = true,
                     messageKey = "ai_all_providers_failed",
-                    detail = ApiKeyManager.redactSecrets(ex.message)
+                    detail = ApiKeyManager.redactSecrets(ex.message.orEmpty())
                 )
             } finally {
                 _isSending.value = false
