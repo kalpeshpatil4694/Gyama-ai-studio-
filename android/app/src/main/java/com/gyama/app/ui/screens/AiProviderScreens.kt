@@ -627,7 +627,7 @@ private fun ProviderCard(
                                 }
                                 val policy = FreeCostPolicyValidator.evaluate(p, model)
                                 val costBadgeKey = when (policy.classification) {
-                                    CostClassification.VERIFIED_FREE -> "ai_verified_free_badge"
+                                    CostClassification.FREE_VERIFIED -> "ai_verified_free_badge"
                                     CostClassification.PAID_ONLY -> "ai_paid_blocked_badge"
                                     CostClassification.UNKNOWN_COST -> "ai_unverified_blocked_badge"
                                 }
