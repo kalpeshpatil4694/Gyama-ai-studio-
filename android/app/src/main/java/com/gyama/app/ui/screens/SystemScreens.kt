@@ -1,0 +1,356 @@
+package com.gyama.app.ui.screens
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import com.gyama.app.core.domain.AppLanguage
+import com.gyama.app.core.future.ModuleConnectionState
+import com.gyama.app.core.localization.AppStrings
+import com.gyama.app.ui.viewmodel.GyamaUiState
+import com.gyama.app.ui.viewmodel.GyamaViewModel
+
+// 7. AGENT MONITOR SCREEN (HONEST STATUS)
+@Composable
+fun AgentMonitorScreen(state: GyamaUiState) {
+    val lang = state.settings.language
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Text(
+                    text = AppStrings.get(lang, "agents_honest_banner"),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(14.dp)
+                )
+            }
+        }
+
+        items(state.plannedAgents, key = { it.id }) { agent ->
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+            ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = if (lang == AppLanguage.MARATHI) agent.nameMr else agent.nameEn,
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        text = if (agent.state == ModuleConnectionState.LOCAL_ONLY) {
+                            AppStrings.get(lang, "label_local_only")
+                        } else {
+                            AppStrings.get(lang, "label_not_connected")
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = if (lang == AppLanguage.MARATHI) agent.roleMr else agent.roleEn,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+// 8. FREE RESOURCES SCREEN
+private data class FreeResourceEntry(
+    val name: String,
+    val categoryEn: String,
+    val categoryMr: String,
+    val statusKey: String,
+    val cost: String
+)
+
+@Composable
+fun FreeResourcesScreen(state: GyamaUiState) {
+    val lang = state.settings.language
+    val resources = listOf(
+        FreeResourceEntry("Kotlin + Jetpack Compose", "Native UI Stack", "नेटिव्ह UI स्टॅक", "label_included", "Free / Open Source"),
+        FreeResourceEntry("Android Room SQLite", "Local Database", "लोकल डेटाबेस", "label_included", "Free / Apache 2.0"),
+        FreeResourceEntry("Jetpack DataStore & Security", "Local Settings", "सुरक्षित सेटिंग्ज", "label_included", "Free / Apache 2.0"),
+        FreeResourceEntry("GitHub Actions (Free Tier)", "Automated APK Builds", "मोफत APK बिल्ड", "label_not_connected", "Free Tier (Public/Private limits)"),
+        FreeResourceEntry("Gemini API Free Tier", "Future AI Provider", "भविष्यातील AI प्रदाता", "label_not_connected", "Requires Future Setup"),
+        FreeResourceEntry("Local LLM / Ollama Bridge", "Future Offline AI", "भविष्यातील ऑफलाईन AI", "label_not_connected", "Requires Future Setup")
+    )
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Text(
+                text = AppStrings.get(lang, "resources_desc"),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        items(resources) { res ->
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+            ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(res.name, style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "${if (lang == AppLanguage.MARATHI) res.categoryMr else res.categoryEn}  ·  ${AppStrings.get(lang, res.statusKey)}  ·  ${res.cost}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+// 9. QUOTA MONITOR SCREEN (HONEST EMPTY / NOT CONNECTED STATE)
+@Composable
+fun QuotaMonitorScreen(state: GyamaUiState) {
+    val lang = state.settings.language
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        item {
+            EmptyStateBlock(
+                title = AppStrings.get(lang, "quota_empty_title"),
+                body = AppStrings.get(lang, "quota_empty_desc")
+            )
+        }
+    }
+}
+
+// 10. FILES AND DELIVERABLES SCREEN
+@Composable
+fun FilesDeliverablesScreen(
+    state: GyamaUiState,
+    viewModel: GyamaViewModel
+) {
+    val lang = state.settings.language
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Button(
+                onClick = { viewModel.exportFullJsonBackup() },
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(vertical = 14.dp)
+            ) {
+                Text(AppStrings.get(lang, "export_json_backup"))
+            }
+        }
+
+        if (state.deliverables.isEmpty()) {
+            item {
+                EmptyStateBlock(
+                    title = AppStrings.get(lang, "no_files_title"),
+                    body = AppStrings.get(lang, "no_files_desc")
+                )
+            }
+        } else {
+            items(state.deliverables, key = { it.id }) { file ->
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(file.fileName, style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                text = "${file.format}  ·  ${file.sizeBytes} B  ·  ${AppStrings.get(lang, "label_local_only")}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(onClick = { viewModel.deleteDeliverable(file) }) {
+                            Icon(
+                                Icons.Default.Delete,
+                                contentDescription = AppStrings.get(lang, "delete"),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 11. NOTIFICATIONS SCREEN
+@Composable
+fun NotificationsScreen(
+    state: GyamaUiState,
+    viewModel: GyamaViewModel
+) {
+    val lang = state.settings.language
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        if (state.notifications.isNotEmpty()) {
+            item {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { viewModel.markAllNotificationsRead() }) {
+                        Text(AppStrings.get(lang, "mark_all_read"))
+                    }
+                    OutlinedButton(onClick = { viewModel.clearAllNotifications() }) {
+                        Text(AppStrings.get(lang, "clear_all"))
+                    }
+                }
+            }
+        }
+
+        if (state.notifications.isEmpty()) {
+            item {
+                EmptyStateBlock(
+                    title = AppStrings.get(lang, "nav_notifications"),
+                    body = AppStrings.get(lang, "no_notifications")
+                )
+            }
+        } else {
+            items(state.notifications, key = { it.id }) { item ->
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = if (lang == AppLanguage.MARATHI) item.titleMr else item.titleEn,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = if (lang == AppLanguage.MARATHI) item.messageMr else item.messageEn,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 12. SETTINGS SCREEN
+@Composable
+fun SettingsScreen(
+    state: GyamaUiState,
+    viewModel: GyamaViewModel
+) {
+    val lang = state.settings.language
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(AppStrings.get(lang, "settings_language"), style = MaterialTheme.typography.titleMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FilterChip(
+                        selected = lang == AppLanguage.MARATHI,
+                        onClick = { viewModel.setLanguage(AppLanguage.MARATHI) },
+                        label = { Text("मराठी (Marathi)") }
+                    )
+                    FilterChip(
+                        selected = lang == AppLanguage.ENGLISH,
+                        onClick = { viewModel.setLanguage(AppLanguage.ENGLISH) },
+                        label = { Text("English") }
+                    )
+                }
+            }
+        }
+
+        item { HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)) }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(AppStrings.get(lang, "settings_theme"), style = MaterialTheme.typography.titleMedium)
+                Switch(
+                    checked = state.settings.darkTheme,
+                    onCheckedChange = { viewModel.setDarkTheme(it) }
+                )
+            }
+        }
+
+        item { HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)) }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(AppStrings.get(lang, "settings_privacy"), style = MaterialTheme.typography.titleMedium)
+                Text(
+                    text = AppStrings.get(lang, "settings_privacy_desc"),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        item { HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)) }
+
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(AppStrings.get(lang, "settings_about"), style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(2.dp))
+                Text("GYAMA · Version 1.0.0", style = MaterialTheme.typography.bodyMedium)
+                Text(AppStrings.get(lang, "founder_label"), style = MaterialTheme.typography.bodyMedium)
+                Text(
+                    text = "Kotlin · Jetpack Compose · Material 3 · Room · Zero-Cost Policy",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}

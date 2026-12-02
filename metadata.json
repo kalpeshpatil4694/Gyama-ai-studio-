@@ -1,0 +1,6 @@
+{
+  "name": "GYAMA — AI Development Control Center",
+  "description": "GYAMA Version 1.0 Native Android (Kotlin + Jetpack Compose) project and interactive founder control center for Kalpesh Patil with Marathi and English support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
