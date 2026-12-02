@@ -39,6 +39,7 @@ import com.gyama.app.core.domain.AppLanguage
 import com.gyama.app.core.export.FileShareHelper
 import com.gyama.app.core.future.ModuleConnectionState
 import com.gyama.app.core.localization.AppStrings
+import com.gyama.app.ui.viewmodel.AiProviderUiState
 import com.gyama.app.ui.viewmodel.ExportFeedbackState
 import com.gyama.app.ui.viewmodel.GyamaUiState
 import com.gyama.app.ui.viewmodel.GyamaViewModel
@@ -108,15 +109,17 @@ private data class FreeResourceEntry(
 )
 
 @Composable
-fun FreeResourcesScreen(state: GyamaUiState) {
+fun FreeResourcesScreen(
+    state: GyamaUiState,
+    aiState: AiProviderUiState,
+    onOpenAiProviders: () -> Unit
+) {
     val lang = state.settings.language
-    val resources = listOf(
+    val coreResources = listOf(
         FreeResourceEntry("Kotlin + Jetpack Compose", "Native UI Stack", "नेटिव्ह UI स्टॅक", "label_included", "Free / Open Source"),
         FreeResourceEntry("Android Room SQLite", "Local Database", "लोकल डेटाबेस", "label_included", "Free / Apache 2.0"),
-        FreeResourceEntry("Jetpack DataStore & Security", "Local Settings", "सुरक्षित सेटिंग्ज", "label_included", "Free / Apache 2.0"),
-        FreeResourceEntry("GitHub Actions (Free Tier)", "Automated APK Builds", "मोफत APK बिल्ड", "label_not_connected", "Free Tier (Public/Private limits)"),
-        FreeResourceEntry("Gemini API Free Tier", "Future AI Provider", "भविष्यातील AI प्रदाता", "label_not_connected", "Requires Future Setup"),
-        FreeResourceEntry("Local LLM / Ollama Bridge", "Future Offline AI", "भविष्यातील ऑफलाईन AI", "label_not_connected", "Requires Future Setup")
+        FreeResourceEntry("Jetpack DataStore & EncryptedPrefs", "Encrypted Key Vault", "एन्क्रिप्टेड की स्टोरेज", "label_included", "Free / Apache 2.0"),
+        FreeResourceEntry("GitHub Actions (Free Tier)", "Automated APK Builds", "मोफत APK बिल्ड", "label_included", "Free CI")
     )
 
     LazyColumn(
@@ -131,7 +134,39 @@ fun FreeResourcesScreen(state: GyamaUiState) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        items(resources) { res ->
+        item {
+            Button(
+                onClick = onOpenAiProviders,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(AppStrings.get(lang, "ai_manage_providers"))
+            }
+        }
+        items(aiState.providers, key = { it.provider.id }) { bundle ->
+            val p = bundle.provider
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+            ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(p.displayName, style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "${p.freeTierStatus.name}  ·  ${p.healthStatus.name}  ·  ${p.apiFormat.name}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    if (p.freeQuotaDocs.isNotBlank()) {
+                        Text(
+                            text = p.freeQuotaDocs,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+        items(coreResources) { res ->
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -150,20 +185,97 @@ fun FreeResourcesScreen(state: GyamaUiState) {
     }
 }
 
-// 9. QUOTA MONITOR SCREEN (HONEST EMPTY / NOT CONNECTED STATE)
+// 9. QUOTA MONITOR SCREEN (REAL PROVIDER-REPORTED METRICS & LOCAL COUNTS ONLY)
 @Composable
-fun QuotaMonitorScreen(state: GyamaUiState) {
+fun QuotaMonitorScreen(
+    state: GyamaUiState,
+    aiState: AiProviderUiState,
+    onOpenAiProviders: () -> Unit
+) {
     val lang = state.settings.language
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            EmptyStateBlock(
-                title = AppStrings.get(lang, "quota_empty_title"),
-                body = AppStrings.get(lang, "quota_empty_desc")
+            Text(
+                text = AppStrings.get(lang, "quota_real_header"),
+                style = MaterialTheme.typography.titleMedium
             )
+        }
+
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                MetricTile(
+                    label = AppStrings.get(lang, "ai_ready_providers"),
+                    value = "${aiState.readyProviders.size}/${aiState.providers.size}",
+                    modifier = Modifier.weight(1f)
+                )
+                MetricTile(
+                    label = AppStrings.get(lang, "quota_requests_est"),
+                    value = aiState.totalRequestEstimate.toString(),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        item {
+            MetricTile(
+                label = AppStrings.get(lang, "quota_tokens_rep"),
+                value = aiState.totalTokensReported.toString(),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
+        if (aiState.readyProviders.isEmpty() && aiState.totalRequestEstimate == 0) {
+            item {
+                EmptyStateBlock(
+                    title = AppStrings.get(lang, "quota_empty_title"),
+                    body = AppStrings.get(lang, "quota_empty_desc"),
+                    actionLabel = AppStrings.get(lang, "nav_ai_providers"),
+                    onAction = onOpenAiProviders
+                )
+            }
+        }
+
+        items(aiState.providers, key = { it.provider.id }) { bundle ->
+            val p = bundle.provider
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+            ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(p.displayName, style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "${p.healthStatus.name}  ·  ${p.freeTierStatus.name}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = "${AppStrings.get(lang, "quota_requests_est")}: ${p.requestCountEstimate}  ·  ${AppStrings.get(lang, "quota_tokens_rep")}: ${p.totalTokensReported}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    if (p.providerReportedQuota.isNotBlank()) {
+                        Text(
+                            text = p.providerReportedQuota,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    if (p.rateLimitDocs.isNotBlank()) {
+                        Text(
+                            text = p.rateLimitDocs,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -359,7 +471,10 @@ fun NotificationsScreen(
 @Composable
 fun SettingsScreen(
     state: GyamaUiState,
-    viewModel: GyamaViewModel
+    viewModel: GyamaViewModel,
+    aiState: AiProviderUiState,
+    onOpenAiProviders: () -> Unit,
+    onOpenKnowledge: () -> Unit
 ) {
     val lang = state.settings.language
     LazyColumn(
@@ -367,6 +482,45 @@ fun SettingsScreen(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        // Phase 2.1: Multi-AI Provider & Model Management Hub inside Settings
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = AppStrings.get(lang, "ai_manage_providers"),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = AppStrings.get(lang, "ai_manage_providers_sub"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "${AppStrings.get(lang, "ai_ready_providers")}: ${aiState.readyProviders.size}/${aiState.providers.size}  ·  ${AppStrings.get(lang, "ai_connected_count")}: ${aiState.connectedProviderCount}",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = onOpenAiProviders) {
+                            Text(AppStrings.get(lang, "nav_ai_providers"))
+                        }
+                        OutlinedButton(onClick = onOpenKnowledge) {
+                            Text(AppStrings.get(lang, "nav_knowledge"))
+                        }
+                    }
+                }
+            }
+        }
+
+        item { HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)) }
+
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(AppStrings.get(lang, "settings_language"), style = MaterialTheme.typography.titleMedium)
@@ -420,10 +574,10 @@ fun SettingsScreen(
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(AppStrings.get(lang, "settings_about"), style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(2.dp))
-                Text("GYAMA · Version 1.0.0", style = MaterialTheme.typography.bodyMedium)
+                Text("GYAMA · Version 2.1.0", style = MaterialTheme.typography.bodyMedium)
                 Text(AppStrings.get(lang, "founder_label"), style = MaterialTheme.typography.bodyMedium)
                 Text(
-                    text = "Kotlin · Jetpack Compose · Material 3 · Room · Zero-Cost Policy",
+                    text = "Kotlin · Jetpack Compose · Material 3 · Room · Multi-AI Zero-Cost",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

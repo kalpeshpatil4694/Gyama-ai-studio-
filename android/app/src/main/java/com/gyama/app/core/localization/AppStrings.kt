@@ -1,5 +1,6 @@
 package com.gyama.app.core.localization
 
+import com.gyama.app.core.ai.AiTaskType
 import com.gyama.app.core.domain.AppLanguage
 import com.gyama.app.core.domain.ProjectPriority
 import com.gyama.app.core.domain.ProjectStatus
@@ -34,11 +35,19 @@ object AppStrings {
         ProjectPriority.HIGH -> get(lang, "priority_high")
     }
 
+    fun taskTypeLabel(lang: AppLanguage, taskType: AiTaskType): String = when (taskType) {
+        AiTaskType.GENERAL_CHAT -> get(lang, "task_general_chat")
+        AiTaskType.PROJECT_PLANNING -> get(lang, "task_planning")
+        AiTaskType.REQUIREMENTS_DRAFTING -> get(lang, "task_requirements")
+        AiTaskType.SUMMARIZATION -> get(lang, "task_summary")
+        AiTaskType.MARATHI_ASSISTANCE -> get(lang, "task_marathi")
+    }
+
     private val mr = mapOf(
         "app_name" to "GYAMA",
         "tagline" to "सार्वत्रिक AI सॉफ्टवेअर व उत्पादन नियंत्रण केंद्र",
         "founder_label" to "संस्थापक: KALPESH PATIL",
-        "version_label" to "आवृत्ती 1.0 · लोकल-ओन्ली",
+        "version_label" to "आवृत्ती 2.1 · मल्टी-AI शून्य-खर्च",
         "enter_dashboard" to "नियंत्रण केंद्र उघडा",
 
         // Navigation & Screen Titles
@@ -122,8 +131,8 @@ object AppStrings {
         "priority_high" to "उच्च",
 
         // AI Assistant
-        "ai_offline_title" to "AI प्रदाता कनेक्ट केलेला नाही (NOT CONNECTED)",
-        "ai_offline_desc" to "GYAMA आवृत्ती 1.0 मध्ये कोणतीही सशुल्क API किंवा बाह्य AI सेवा जोडलेली नाही. GYAMA कधीही बनावट AI उत्तरे दाखवत नाही. तुम्ही येथे तुमच्या कल्पना लोकल नोट्स म्हणून जतन करू शकता.",
+        "ai_offline_title" to "अद्याप कोणताही मोफत AI प्रदाता जोडलेला नाही",
+        "ai_offline_desc" to "Settings -> AI प्रदाते मध्ये Google Gemini, Groq, Cerebras, OpenRouter, Mistral, GitHub Models किंवा कस्टम HTTPS प्रदाता जोडा. GYAMA कधीही बनावट AI उत्तरे दाखवत नाही.",
         "ai_input_hint" to "लोकल प्रॉम्प्ट किंवा कल्पना नोट लिहा...",
         "ai_save_note" to "नोट जतन करा",
         "ai_note_saved_notice" to "फक्त लोकल नोंद जतन झाली — कोणताही AI प्रदाता कनेक्ट नाही.",
@@ -132,11 +141,11 @@ object AppStrings {
         "agents_honest_banner" to "कोणताही स्वयंचलित एजंट सध्या चालू नाही. सर्व एजंट इंटरफेस भविष्यातील आवृत्तीसाठी तयार आहेत (NOT CONNECTED).",
 
         // Free Resources
-        "resources_desc" to "शून्य-खर्च धोरण: फक्त मोफत आणि ओपन-सोर्स साधने वापरली जातात. कोणतेही बिलिंग किंवा क्रेडिट कार्ड आवश्यक नाही.",
+        "resources_desc" to "शून्य-खर्च धोरण: फक्त मोफत ओपन-सोर्स साधने आणि पडताळलेले मोफत-टियर AI APIs वापरले जातात. बिलिंग किंवा क्रेडिट कार्ड आवश्यक नाही.",
 
         // Quota Monitor
-        "quota_empty_title" to "कोणताही बाह्य प्रदाता कनेक्ट नाही",
-        "quota_empty_desc" to "GYAMA बनावट कोटा आकडेवारी दाखवत नाही. भविष्यात मोफत AI प्रदाता जोडल्यावरच वास्तविक वापर आणि मर्यादा येथे दिसतील.",
+        "quota_empty_title" to "अद्याप कोणताही AI वापर नोंदवलेला नाही",
+        "quota_empty_desc" to "GYAMA बनावट कोटा आकडेवारी दाखवत नाही. Settings मध्ये मोफत AI प्रदाता जोडल्यावर प्रत्यक्ष विनंत्या, टोकन्स आणि रेट-लिमिट येथे दिसतील.",
 
         // Files & Deliverables
         "export_json_backup" to "संपूर्ण JSON बॅकअप तयार करा",
@@ -152,7 +161,7 @@ object AppStrings {
         "settings_language" to "अ‍ॅपची भाषा",
         "settings_theme" to "डार्क थीम",
         "settings_privacy" to "गोपनीयता आणि शून्य-खर्च धोरण",
-        "settings_privacy_desc" to "सर्व डेटा फक्त तुमच्या फोनवर Room डेटाबेस आणि सुरक्षित प्राधान्यांमध्ये राहतो. कोणताही वैयक्तिक डेटा गोळा केला जात नाही किंवा सर्व्हरवर पाठवला जात नाही.",
+        "settings_privacy_desc" to "तुमचे सर्व प्रोजेक्ट्स फोनवर Room डेटाबेसमध्ये राहतात. API Keys Android EncryptedSharedPreferences मध्ये एन्क्रिप्ट होऊन फक्त तुम्ही निवडलेल्या HTTPS AI प्रदात्यांनाच पाठवल्या जातात.",
         "settings_about" to "GYAMA विषयी माहिती",
 
         // Validation Errors
@@ -162,14 +171,90 @@ object AppStrings {
         "error_desc_long" to "वर्णन २००० अक्षरांपेक्षा कमी असावे.",
         "error_req_long" to "आवश्यकता ५००० अक्षरांपेक्षा कमी असाव्यात.",
         "error_task_required" to "कृपया कार्याचे नाव लिहा.",
-        "error_task_long" to "कार्याचे नाव १२० अक्षरांपेक्षा कमी असावे."
+        "error_task_long" to "कार्याचे नाव १२० अक्षरांपेक्षा कमी असावे.",
+
+        // Phase 2.1 — Multi-AI Provider & Model Management
+        "nav_ai_providers" to "AI प्रदाते व मॉडेल्स",
+        "nav_knowledge" to "ऑपरेशनल अनुभव",
+        "ai_manage_providers" to "AI प्रदाते व API Keys व्यवस्थापित करा",
+        "ai_manage_providers_sub" to "Google Gemini, Groq, Cerebras, OpenRouter, Mistral, GitHub Models किंवा कस्टम HTTPS प्रदाता जोडा.",
+        "ai_add_custom_provider" to "कस्टम प्रदाता जोडा",
+        "ai_setup_guide" to "API Key कशी तयार करावी (मार्गदर्शक)",
+        "ai_open_key_portal" to "API Key पोर्टल उघडा",
+        "ai_open_docs" to "अधिकृत डॉक्स",
+        "ai_api_keys_section" to "API Keys (डिव्हाइसवर एन्क्रिप्टेड)",
+        "ai_add_key" to "API Key जोडा",
+        "ai_replace_key" to "बदला",
+        "ai_key_nickname" to "कीचे नाव (उदा. मोफत की १)",
+        "ai_key_secret_hint" to "API Key येथे पेस्ट करा...",
+        "ai_key_security_note" to "कच्ची API Key फक्त Android EncryptedSharedPreferences मध्ये जतन होते; ती बॅकअप, लॉग किंवा Room मध्ये कधीही जात नाही. नेहमी बिलिंगशिवाय मोफत की वापरा.",
+        "ai_models_section" to "मॉडेल्स (स्वयंचलित शोध किंवा मॅन्युअल)",
+        "ai_discover_models" to "मॉडेल्स शोधा",
+        "ai_add_manual_model" to "मॉडेल ID जोडा",
+        "ai_model_id_hint" to "मॉडेल ID (उदा. gemini-2.5-flash)",
+        "ai_model_name_hint" to "प्रदर्शन नाव (पर्यायी)",
+        "ai_test_connection" to "कनेक्शन तपासा",
+        "ai_set_default" to "डिफॉल्ट करा",
+        "ai_default_badge" to "डिफॉल्ट",
+        "ai_enabled" to "सुरू",
+        "ai_paused" to "तात्पुरते थांबवलेले",
+        "ai_unknown_cost_warning" to "कस्टम प्रदात्याची किंमत स्थिती UNKNOWN आहे. मोफत मर्यादा खात्री केल्यावरच सुरू करा.",
+        "ai_approve_unknown_cost" to "मोफत टियर खात्री झाली — या प्रदात्याला परवानगी द्या",
+        "ai_provider_name_label" to "प्रदात्याचे नाव *",
+        "ai_base_url_label" to "HTTPS Base URL *",
+        "ai_models_endpoint_label" to "Models Endpoint (पर्यायी, उदा. /models)",
+        "ai_initial_model_label" to "पहिले Model ID *",
+        "ai_api_format_label" to "API प्रोटोकॉल",
+        "ai_auth_type_label" to "प्रमाणीकरण पद्धत",
+        "ai_custom_auth_header_label" to "कस्टम Auth Header नाव",
+        "ai_custom_headers_label" to "गैर-गोपनीय Headers (पर्यायी, Key: Value)",
+        "ai_auto_routing" to "ऑटो शून्य-खर्च राउटिंग",
+        "ai_send_prompt" to "पाठवा",
+        "ai_prompt_hint" to "GYAMA AI ला प्रश्न विचारा...",
+        "ai_clear_chat" to "चॅट साफ करा",
+        "ai_ready_providers" to "तयार AI प्रदाते",
+        "ai_connected_count" to "कनेक्टेड प्रदाते",
+        "ai_no_ready_provider" to "अद्याप कोणताही मोफत AI प्रदाता सक्रिय नाही. कृपया Settings -> AI प्रदाते मध्ये API Key जोडा.",
+        "ai_all_providers_failed" to "सर्व सक्रिय AI प्रदात्यांवर विनंती अयशस्वी झाली.",
+        "ai_empty_prompt" to "कृपया संदेश लिहा.",
+        "ai_test_success" to "कनेक्शन यशस्वी!",
+        "ai_test_failed" to "कनेक्शन तपासणी अयशस्वी",
+        "ai_models_discovered" to "नवीन मॉडेल्स सापडली",
+        "ai_discovery_failed" to "मॉडेल शोध अयशस्वी",
+        "ai_key_saved" to "API Key सुरक्षितपणे जतन झाली",
+        "ai_key_replaced" to "API Key अद्ययावत झाली",
+        "ai_key_deleted" to "API Key काढून टाकली",
+        "ai_model_added" to "मॉडेल जोडले गेले",
+        "ai_default_model_updated" to "डिफॉल्ट मॉडेल अद्ययावत झाले",
+        "ai_custom_provider_added" to "कस्टम प्रदाता जोडला गेला",
+        "ai_provider_deleted" to "कस्टम प्रदाता काढला",
+        "err_api_key_invalid" to "कृपया वैध API Key प्रविष्ट करा (किमान ८ अक्षरे).",
+        "err_provider_name_invalid" to "प्रदात्याचे नाव किमान २ अक्षरांचे असावे.",
+        "err_provider_url_required" to "कृपया HTTPS Base URL प्रविष्ट करा.",
+        "err_provider_url_invalid" to "URL स्वरूप वैध नाही.",
+        "err_provider_https_only" to "सुरक्षेसाठी फक्त HTTPS URLs स्वीकारल्या जातात.",
+        "err_provider_host_blocked" to "लोकल/खाजगी नेटवर्क होस्ट अवरोधित आहेत.",
+        "err_provider_header_invalid" to "कस्टम हेडर स्वरूप अवैध आहे (Key: Value वापरा).",
+        "err_model_id_required" to "कृपया वैध Model ID प्रविष्ट करा.",
+        "quota_real_header" to "प्रत्यक्ष वापर आणि प्रदाता स्थिती (कोणतेही बनावट आकडे नाहीत)",
+        "quota_requests_est" to "स्थानिक विनंत्या (अंदाज)",
+        "quota_tokens_rep" to "प्रदात्याने कळवलेले टोकन्स",
+        "quota_verified_date" to "शेवटची पडताळणी",
+        "knowledge_empty_title" to "अद्याप कोणतीही ऑपरेशनल नोंद नाही",
+        "knowledge_empty_desc" to "AI विनंत्या आणि फॉलबॅक निकाल येथे सुरक्षितपणे नोंदवले जातात (कोणत्याही API Key शिवाय).",
+        "knowledge_verified" to "संस्थापक पडताळणीकृत",
+        "task_general_chat" to "सामान्य चॅट",
+        "task_planning" to "प्रोजेक्ट नियोजन",
+        "task_requirements" to "आवश्यकता मसुदा",
+        "task_summary" to "सारांश",
+        "task_marathi" to "मराठी सहाय्य"
     )
 
     private val en = mapOf(
         "app_name" to "GYAMA",
         "tagline" to "Universal AI Software & Product Development Control Center",
         "founder_label" to "Founder: KALPESH PATIL",
-        "version_label" to "Version 1.0 · Local-Only",
+        "version_label" to "Version 2.1 · Multi-AI Zero-Cost",
         "enter_dashboard" to "Open Control Center",
 
         // Navigation & Screen Titles
@@ -253,8 +338,8 @@ object AppStrings {
         "priority_high" to "High",
 
         // AI Assistant
-        "ai_offline_title" to "AI Provider Not Connected (NOT CONNECTED)",
-        "ai_offline_desc" to "Version 1.0 includes zero paid APIs or external backends. GYAMA never fabricates AI replies. You can save local prompt notes here for future planning.",
+        "ai_offline_title" to "No Free AI Provider Configured Yet",
+        "ai_offline_desc" to "Connect any free-tier provider (Google Gemini, Groq, Cerebras, OpenRouter, Mistral, GitHub Models, or a custom HTTPS provider) in Settings -> AI Providers. GYAMA never fabricates AI replies.",
         "ai_input_hint" to "Write a local prompt or idea note...",
         "ai_save_note" to "Save Note",
         "ai_note_saved_notice" to "Saved as local draft note — no external AI provider is connected.",
@@ -263,11 +348,11 @@ object AppStrings {
         "agents_honest_banner" to "No autonomous agents are running. All agent interfaces are prepared cleanly for future versions (NOT CONNECTED).",
 
         // Free Resources
-        "resources_desc" to "Strict Zero-Cost Policy: Only free and open-source tools are used. No billing or credit card required.",
+        "resources_desc" to "Strict Zero-Cost Policy: Only free and open-source tools and verified free-tier AI APIs are used. No billing or credit card required.",
 
         // Quota Monitor
-        "quota_empty_title" to "No external providers connected",
-        "quota_empty_desc" to "GYAMA never shows fabricated quota numbers. Real usage limits will appear only after you connect a free provider in a future version.",
+        "quota_empty_title" to "No AI usage recorded yet",
+        "quota_empty_desc" to "GYAMA never shows fabricated quota numbers. Configure a free AI provider in Settings to track real local request counts, provider-reported tokens, and live rate-limit headers.",
 
         // Files & Deliverables
         "export_json_backup" to "Export Full JSON Backup",
@@ -283,7 +368,7 @@ object AppStrings {
         "settings_language" to "App Language",
         "settings_theme" to "Dark Theme",
         "settings_privacy" to "Privacy & Zero-Cost Policy",
-        "settings_privacy_desc" to "All data stays strictly on your device inside Room SQLite and encrypted local preferences. No telemetry or personal data is transmitted.",
+        "settings_privacy_desc" to "All projects stay strictly on your device in Room SQLite. API keys are encrypted locally using Android EncryptedSharedPreferences and sent only to the HTTPS AI providers you explicitly configure.",
         "settings_about" to "About GYAMA",
 
         // Validation Errors
@@ -293,6 +378,82 @@ object AppStrings {
         "error_desc_long" to "Description must be under 2000 characters.",
         "error_req_long" to "Requirements must be under 5000 characters.",
         "error_task_required" to "Please enter a task title.",
-        "error_task_long" to "Task title must be under 120 characters."
+        "error_task_long" to "Task title must be under 120 characters.",
+
+        // Phase 2.1 — Multi-AI Provider & Model Management
+        "nav_ai_providers" to "AI Providers & Models",
+        "nav_knowledge" to "Operational Knowledge",
+        "ai_manage_providers" to "Manage AI Providers & API Keys",
+        "ai_manage_providers_sub" to "Configure Google Gemini, Groq, Cerebras, OpenRouter, Mistral, GitHub Models, or add any custom HTTPS provider.",
+        "ai_add_custom_provider" to "Add Custom Provider",
+        "ai_setup_guide" to "API Key Setup Guide",
+        "ai_open_key_portal" to "Open API Key Portal",
+        "ai_open_docs" to "Official Docs",
+        "ai_api_keys_section" to "API Keys (Encrypted on Device)",
+        "ai_add_key" to "Add API Key",
+        "ai_replace_key" to "Replace",
+        "ai_key_nickname" to "Key Nickname (e.g. Free Key 1)",
+        "ai_key_secret_hint" to "Paste API key here...",
+        "ai_key_security_note" to "Raw API keys are stored ONLY in Android EncryptedSharedPreferences — never in Room SQLite, logs, or exports. Always use zero-billing free keys.",
+        "ai_models_section" to "Models (Auto-Discover or Manual)",
+        "ai_discover_models" to "Discover Models",
+        "ai_add_manual_model" to "Add Model ID",
+        "ai_model_id_hint" to "Model ID (e.g. gemini-2.5-flash)",
+        "ai_model_name_hint" to "Display Name (optional)",
+        "ai_test_connection" to "Test Connection",
+        "ai_set_default" to "Set Default",
+        "ai_default_badge" to "DEFAULT",
+        "ai_enabled" to "Enabled",
+        "ai_paused" to "Paused",
+        "ai_unknown_cost_warning" to "Custom provider has UNKNOWN cost status. Confirm free-tier limits before approving execution.",
+        "ai_approve_unknown_cost" to "I verified free tier — Allow this provider",
+        "ai_provider_name_label" to "Provider Name *",
+        "ai_base_url_label" to "HTTPS Base URL *",
+        "ai_models_endpoint_label" to "Models Endpoint (optional, e.g. /models)",
+        "ai_initial_model_label" to "Initial Model ID *",
+        "ai_api_format_label" to "API Protocol",
+        "ai_auth_type_label" to "Auth Method",
+        "ai_custom_auth_header_label" to "Custom Auth Header Name",
+        "ai_custom_headers_label" to "Non-Secret Headers (optional, Key: Value)",
+        "ai_auto_routing" to "Auto Zero-Cost Routing",
+        "ai_send_prompt" to "Send",
+        "ai_prompt_hint" to "Ask GYAMA AI anything...",
+        "ai_clear_chat" to "Clear Chat",
+        "ai_ready_providers" to "Ready AI Providers",
+        "ai_connected_count" to "Connected Providers",
+        "ai_no_ready_provider" to "No free-tier AI provider is ready yet. Add an API key in Settings -> AI Providers.",
+        "ai_all_providers_failed" to "Request failed across all eligible AI providers.",
+        "ai_empty_prompt" to "Please enter a message.",
+        "ai_test_success" to "Connection verified!",
+        "ai_test_failed" to "Connection test failed",
+        "ai_models_discovered" to "Models discovered",
+        "ai_discovery_failed" to "Model discovery failed",
+        "ai_key_saved" to "API key encrypted & saved",
+        "ai_key_replaced" to "API key replaced",
+        "ai_key_deleted" to "API key removed",
+        "ai_model_added" to "Model added",
+        "ai_default_model_updated" to "Default model updated",
+        "ai_custom_provider_added" to "Custom provider added",
+        "ai_provider_deleted" to "Custom provider removed",
+        "err_api_key_invalid" to "Please enter a valid API key (minimum 8 characters).",
+        "err_provider_name_invalid" to "Provider name must be at least 2 characters.",
+        "err_provider_url_required" to "Please enter an HTTPS Base URL.",
+        "err_provider_url_invalid" to "URL format is invalid.",
+        "err_provider_https_only" to "Only HTTPS URLs are allowed for security.",
+        "err_provider_host_blocked" to "Local/private network hosts are blocked.",
+        "err_provider_header_invalid" to "Invalid custom header format (use Key: Value).",
+        "err_model_id_required" to "Please enter a valid Model ID.",
+        "quota_real_header" to "Real Usage & Provider Status (No Fabricated Metrics)",
+        "quota_requests_est" to "Local Requests (Est.)",
+        "quota_tokens_rep" to "Provider-Reported Tokens",
+        "quota_verified_date" to "Last Verified",
+        "knowledge_empty_title" to "No operational entries yet",
+        "knowledge_empty_desc" to "Live AI executions and automatic fallback outcomes are recorded here locally (with zero API keys stored).",
+        "knowledge_verified" to "Founder Verified",
+        "task_general_chat" to "General Chat",
+        "task_planning" to "Project Planning",
+        "task_requirements" to "Requirements",
+        "task_summary" to "Summary",
+        "task_marathi" to "Marathi Assist"
     )
 }

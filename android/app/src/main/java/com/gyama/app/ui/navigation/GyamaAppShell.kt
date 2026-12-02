@@ -9,6 +9,8 @@ import androidx.compose.material.icons.filled.AddCircle
 import androidx.compose.material.icons.filled.Dashboard
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.Hub
+import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Notifications
@@ -48,16 +50,19 @@ import androidx.navigation.navArgument
 import com.gyama.app.core.localization.AppStrings
 import com.gyama.app.ui.screens.AgentMonitorScreen
 import com.gyama.app.ui.screens.AiAssistantScreen
+import com.gyama.app.ui.screens.AiProvidersScreen
 import com.gyama.app.ui.screens.FilesDeliverablesScreen
 import com.gyama.app.ui.screens.FounderDashboardScreen
 import com.gyama.app.ui.screens.FreeResourcesScreen
 import com.gyama.app.ui.screens.NewProjectScreen
 import com.gyama.app.ui.screens.NotificationsScreen
+import com.gyama.app.ui.screens.OperationalKnowledgeScreen
 import com.gyama.app.ui.screens.ProjectDetailsScreen
 import com.gyama.app.ui.screens.ProjectsScreen
 import com.gyama.app.ui.screens.QuotaMonitorScreen
 import com.gyama.app.ui.screens.SettingsScreen
 import com.gyama.app.ui.screens.SplashScreen
+import com.gyama.app.ui.viewmodel.AiProviderViewModel
 import com.gyama.app.ui.viewmodel.GyamaViewModel
 import kotlinx.coroutines.launch
 
@@ -74,6 +79,8 @@ object GyamaRoutes {
     const val FILES = "files"
     const val NOTIFICATIONS = "notifications"
     const val SETTINGS = "settings"
+    const val AI_PROVIDERS = "ai_providers"
+    const val KNOWLEDGE = "knowledge"
 
     fun projectDetails(id: Long) = "project_details/$id"
 }
@@ -86,8 +93,12 @@ private data class DrawerNavItem(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun GyamaAppShell(viewModel: GyamaViewModel) {
+fun GyamaAppShell(
+    viewModel: GyamaViewModel,
+    aiViewModel: AiProviderViewModel
+) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val aiState by aiViewModel.uiState.collectAsStateWithLifecycle()
     val lang = state.settings.language
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
@@ -100,6 +111,8 @@ fun GyamaAppShell(viewModel: GyamaViewModel) {
         DrawerNavItem(GyamaRoutes.PROJECTS, "nav_projects", Icons.Default.Folder),
         DrawerNavItem(GyamaRoutes.NEW_PROJECT, "nav_new_project", Icons.Default.AddCircle),
         DrawerNavItem(GyamaRoutes.ASSISTANT, "nav_assistant", Icons.Default.SmartToy),
+        DrawerNavItem(GyamaRoutes.AI_PROVIDERS, "nav_ai_providers", Icons.Default.Hub),
+        DrawerNavItem(GyamaRoutes.KNOWLEDGE, "nav_knowledge", Icons.Default.Lightbulb),
         DrawerNavItem(GyamaRoutes.AGENTS, "nav_agents", Icons.Default.Memory),
         DrawerNavItem(GyamaRoutes.RESOURCES, "nav_resources", Icons.Default.Verified),
         DrawerNavItem(GyamaRoutes.QUOTA, "nav_quota", Icons.Default.Speed),
@@ -133,6 +146,8 @@ fun GyamaAppShell(viewModel: GyamaViewModel) {
         currentRoute == GyamaRoutes.ASSISTANT -> AppStrings.get(lang, "nav_assistant")
         currentRoute == GyamaRoutes.PROJECTS -> AppStrings.get(lang, "nav_projects")
         isDetailScreen -> AppStrings.get(lang, "nav_project_details")
+        currentRoute == GyamaRoutes.AI_PROVIDERS -> AppStrings.get(lang, "nav_ai_providers")
+        currentRoute == GyamaRoutes.KNOWLEDGE -> AppStrings.get(lang, "nav_knowledge")
         currentRoute == GyamaRoutes.AGENTS -> AppStrings.get(lang, "nav_agents")
         currentRoute == GyamaRoutes.RESOURCES -> AppStrings.get(lang, "nav_resources")
         currentRoute == GyamaRoutes.QUOTA -> AppStrings.get(lang, "nav_quota")
@@ -265,7 +280,13 @@ fun GyamaAppShell(viewModel: GyamaViewModel) {
                     )
                 }
                 composable(GyamaRoutes.ASSISTANT) {
-                    AiAssistantScreen(state = state, viewModel = viewModel)
+                    AiAssistantScreen(
+                        state = state,
+                        viewModel = viewModel,
+                        aiState = aiState,
+                        aiViewModel = aiViewModel,
+                        onOpenAiProviders = { navigateTop(GyamaRoutes.AI_PROVIDERS) }
+                    )
                 }
                 composable(GyamaRoutes.PROJECTS) {
                     ProjectsScreen(
@@ -287,12 +308,46 @@ fun GyamaAppShell(viewModel: GyamaViewModel) {
                         onDeleted = { navController.popBackStack() }
                     )
                 }
+                composable(GyamaRoutes.AI_PROVIDERS) {
+                    AiProvidersScreen(
+                        lang = lang,
+                        aiState = aiState,
+                        aiViewModel = aiViewModel
+                    )
+                }
+                composable(GyamaRoutes.KNOWLEDGE) {
+                    OperationalKnowledgeScreen(
+                        lang = lang,
+                        aiState = aiState,
+                        aiViewModel = aiViewModel
+                    )
+                }
                 composable(GyamaRoutes.AGENTS) { AgentMonitorScreen(state = state) }
-                composable(GyamaRoutes.RESOURCES) { FreeResourcesScreen(state = state) }
-                composable(GyamaRoutes.QUOTA) { QuotaMonitorScreen(state = state) }
+                composable(GyamaRoutes.RESOURCES) {
+                    FreeResourcesScreen(
+                        state = state,
+                        aiState = aiState,
+                        onOpenAiProviders = { navigateTop(GyamaRoutes.AI_PROVIDERS) }
+                    )
+                }
+                composable(GyamaRoutes.QUOTA) {
+                    QuotaMonitorScreen(
+                        state = state,
+                        aiState = aiState,
+                        onOpenAiProviders = { navigateTop(GyamaRoutes.AI_PROVIDERS) }
+                    )
+                }
                 composable(GyamaRoutes.FILES) { FilesDeliverablesScreen(state = state, viewModel = viewModel) }
                 composable(GyamaRoutes.NOTIFICATIONS) { NotificationsScreen(state = state, viewModel = viewModel) }
-                composable(GyamaRoutes.SETTINGS) { SettingsScreen(state = state, viewModel = viewModel) }
+                composable(GyamaRoutes.SETTINGS) {
+                    SettingsScreen(
+                        state = state,
+                        viewModel = viewModel,
+                        aiState = aiState,
+                        onOpenAiProviders = { navigateTop(GyamaRoutes.AI_PROVIDERS) },
+                        onOpenKnowledge = { navigateTop(GyamaRoutes.KNOWLEDGE) }
+                    )
+                }
             }
         }
     }

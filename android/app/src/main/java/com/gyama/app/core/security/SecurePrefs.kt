@@ -33,6 +33,10 @@ class SecurePrefs(context: Context) {
 
     fun getString(key: String): String? = prefs.getString(key, null)
 
+    fun remove(key: String) {
+        prefs.edit().remove(key).apply()
+    }
+
     fun clearAll() {
         prefs.edit().clear().apply()
     }

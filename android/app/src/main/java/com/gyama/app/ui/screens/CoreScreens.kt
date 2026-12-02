@@ -59,6 +59,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.gyama.app.core.ai.AiTaskType
 import com.gyama.app.core.domain.AppLanguage
 import com.gyama.app.core.domain.ProjectPriority
 import com.gyama.app.core.domain.ProjectProgressCalculator
@@ -68,6 +69,8 @@ import com.gyama.app.core.export.FileShareHelper
 import com.gyama.app.core.localization.AppStrings
 import com.gyama.app.data.local.entity.ProjectEntity
 import com.gyama.app.data.repository.ProjectWithStats
+import com.gyama.app.ui.viewmodel.AiProviderUiState
+import com.gyama.app.ui.viewmodel.AiProviderViewModel
 import com.gyama.app.ui.viewmodel.ExportFeedbackState
 import com.gyama.app.ui.viewmodel.GyamaUiState
 import com.gyama.app.ui.viewmodel.GyamaViewModel
@@ -371,37 +374,113 @@ fun NewProjectScreen(
     }
 }
 
-// 4. AI ASSISTANT SCREEN (HONEST NOT CONNECTED STATE)
+// 4. AI ASSISTANT SCREEN (PHASE 2.1 LIVE MULTI-PROVIDER + HONEST FALLBACK)
 @Composable
 fun AiAssistantScreen(
     state: GyamaUiState,
-    viewModel: GyamaViewModel
+    viewModel: GyamaViewModel,
+    aiState: AiProviderUiState,
+    aiViewModel: AiProviderViewModel,
+    onOpenAiProviders: () -> Unit
 ) {
     val lang = state.settings.language
-    var draftText by remember { mutableStateOf("") }
+    var promptText by remember { mutableStateOf("") }
+    val readyProviders = aiState.readyProviders
+    val hasReadyProvider = readyProviders.isNotEmpty()
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        // Provider readiness header
         Surface(
             shape = RoundedCornerShape(10.dp),
             color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+            border = BorderStroke(
+                1.dp,
+                if (hasReadyProvider) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                else MaterialTheme.colorScheme.outline
+            )
         ) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = AppStrings.get(lang, "ai_offline_title"),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = AppStrings.get(lang, "ai_offline_desc"),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (hasReadyProvider) {
+                            "${AppStrings.get(lang, "ai_ready_providers")}: ${readyProviders.size}"
+                        } else {
+                            AppStrings.get(lang, "ai_offline_title")
+                        },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onOpenAiProviders) {
+                        Text(AppStrings.get(lang, "nav_ai_providers"))
+                    }
+                }
+                if (!hasReadyProvider) {
+                    Text(
+                        text = AppStrings.get(lang, "ai_offline_desc"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    // Routing selector (Auto Zero-Cost or specific ready provider)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            FilterChip(
+                                selected = aiState.preferredProviderId == null,
+                                onClick = { aiViewModel.selectPreferredProvider(null, null) },
+                                label = { Text(AppStrings.get(lang, "ai_auto_routing")) }
+                            )
+                        }
+                        items(readyProviders, key = { it.provider.id }) { bundle ->
+                            FilterChip(
+                                selected = aiState.preferredProviderId == bundle.provider.id,
+                                onClick = {
+                                    aiViewModel.selectPreferredProvider(
+                                        bundle.provider.id,
+                                        bundle.defaultModel?.modelId
+                                    )
+                                },
+                                label = { Text(bundle.provider.displayName) }
+                            )
+                        }
+                    }
+
+                    // Task mode chips
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(AiTaskType.entries) { taskType ->
+                            FilterChip(
+                                selected = aiState.selectedTaskType == taskType,
+                                onClick = { aiViewModel.selectTaskType(taskType) },
+                                label = { Text(AppStrings.taskTypeLabel(lang, taskType)) }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        aiState.actionBanner?.let { banner ->
+            AiFeedbackBanner(
+                banner = banner,
+                lang = lang,
+                onDismiss = { aiViewModel.dismissBanner() }
+            )
+        }
+
+        if (aiState.chatMessages.isNotEmpty()) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = { aiViewModel.clearChatHistory() }) {
+                    Text(AppStrings.get(lang, "ai_clear_chat"))
+                }
             }
         }
 
@@ -409,26 +488,74 @@ fun AiAssistantScreen(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            items(state.localAssistantNotes, key = { it.id }) { note ->
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
-                ) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
-                        Text(
-                            text = AppStrings.get(lang, "label_local_only"),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+            if (aiState.chatMessages.isNotEmpty()) {
+                items(aiState.chatMessages, key = { it.id }) { msg ->
+                    val isUser = msg.role == "USER"
+                    val isError = msg.role == "ERROR"
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = when {
+                            isError -> MaterialTheme.colorScheme.errorContainer
+                            isUser -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            else -> MaterialTheme.colorScheme.surface
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            when {
+                                isError -> MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
+                                isUser -> MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)
+                                else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                            }
                         )
-                        Spacer(Modifier.height(4.dp))
-                        Text(text = note.content, style = MaterialTheme.typography.bodyLarge)
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = AppStrings.get(lang, "ai_note_saved_notice"),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            val header = when {
+                                isUser -> "KALPESH PATIL · ${AppStrings.taskTypeLabel(lang, msg.taskType)}"
+                                isError -> "ERROR"
+                                else -> buildString {
+                                    append(msg.providerName ?: "GYAMA AI")
+                                    if (!msg.modelId.isNullOrBlank()) append(" · ${msg.modelId}")
+                                    if (msg.totalTokens != null) append(" · ${msg.totalTokens} tok")
+                                }
+                            }
+                            Text(
+                                text = header,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isError) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = msg.content,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = if (isError) MaterialTheme.colorScheme.onErrorContainer else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                    }
+                }
+            } else if (!hasReadyProvider) {
+                items(state.localAssistantNotes, key = { it.id }) { note ->
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f))
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(14.dp)) {
+                            Text(
+                                text = AppStrings.get(lang, "label_local_only"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(text = note.content, style = MaterialTheme.typography.bodyLarge)
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = AppStrings.get(lang, "ai_note_saved_notice"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -440,21 +567,39 @@ fun AiAssistantScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             OutlinedTextField(
-                value = draftText,
-                onValueChange = { draftText = it },
-                placeholder = { Text(AppStrings.get(lang, "ai_input_hint")) },
+                value = promptText,
+                onValueChange = { promptText = it },
+                placeholder = {
+                    Text(
+                        if (hasReadyProvider) AppStrings.get(lang, "ai_prompt_hint")
+                        else AppStrings.get(lang, "ai_input_hint")
+                    )
+                },
                 modifier = Modifier.weight(1f),
-                singleLine = true
+                maxLines = 3
             )
             Button(
+                enabled = !aiState.isSendingPrompt && promptText.isNotBlank(),
                 onClick = {
-                    if (draftText.isNotBlank()) {
-                        viewModel.saveLocalAssistantNote(draftText)
-                        draftText = ""
+                    val text = promptText.trim()
+                    if (text.isNotEmpty()) {
+                        if (hasReadyProvider) {
+                            aiViewModel.sendPrompt(text)
+                        } else {
+                            viewModel.saveLocalAssistantNote(text)
+                        }
+                        promptText = ""
                     }
                 }
             ) {
-                Text(AppStrings.get(lang, "ai_save_note"))
+                if (aiState.isSendingPrompt) {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                } else {
+                    Text(
+                        if (hasReadyProvider) AppStrings.get(lang, "ai_send_prompt")
+                        else AppStrings.get(lang, "ai_save_note")
+                    )
+                }
             }
         }
     }
