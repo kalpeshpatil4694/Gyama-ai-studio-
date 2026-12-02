@@ -307,6 +307,11 @@ class SecurityMigrationAndIntegrityTest {
                 apiKeyManager = ApiKeyManager(memoryStore),
                 adapterRegistry = ProviderAdapterRegistry.default(failingClient)
             )
+            // Seed the built-in provider rows before inserting a key that references Groq.
+            // The production database seeds these providers during normal app initialization.
+            repo.seedBuiltInCatalogIfNeeded()
+            advanceUntilIdle()
+
             val vm = AiProviderViewModel(repo)
             advanceUntilIdle()
 
