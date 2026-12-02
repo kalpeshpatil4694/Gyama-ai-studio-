@@ -18,12 +18,25 @@ import com.gyama.app.data.repository.GyamaRepository
 import com.gyama.app.data.repository.ProjectWithStats
 import com.gyama.app.data.repository.SettingsRepository
 import com.gyama.app.data.repository.UserSettings
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+sealed interface ExportFeedbackState {
+    data object Idle : ExportFeedbackState
+    data object Exporting : ExportFeedbackState
+    data class Success(
+        val deliverable: DeliverableFileEntity,
+        val savedToDownloads: Boolean
+    ) : ExportFeedbackState
+    data class Error(val messageKey: String) : ExportFeedbackState
+}
 
 data class LocalDraftNote(
     val id: Long,
@@ -57,6 +70,8 @@ class GyamaViewModel(
     private val _localNotes = MutableStateFlow<List<LocalDraftNote>>(emptyList())
     private val _feedback = MutableStateFlow<String?>(null)
     private val _error = MutableStateFlow<String?>(null)
+    private val _exportState = MutableStateFlow<ExportFeedbackState>(ExportFeedbackState.Idle)
+    val exportState: StateFlow<ExportFeedbackState> = _exportState.asStateFlow()
 
     private val filterFlow = combine(_searchQuery, _statusFilter, _localNotes, _feedback, _error) { q, f, notes, fb, err ->
         FilterAndTransient(q, f, notes, fb, err)
@@ -194,15 +209,47 @@ class GyamaViewModel(
     }
 
     fun exportFullJsonBackup() {
+        if (_exportState.value is ExportFeedbackState.Exporting) return
         viewModelScope.launch {
-            repository.exportFullBackup()
+            _exportState.value = ExportFeedbackState.Exporting
+            try {
+                val outcome = withContext(Dispatchers.IO) {
+                    repository.exportFullBackup()
+                }
+                _exportState.value = ExportFeedbackState.Success(
+                    deliverable = outcome.deliverable,
+                    savedToDownloads = outcome.savedToDownloads
+                )
+            } catch (_: Exception) {
+                _exportState.value = ExportFeedbackState.Error("export_failed")
+            }
         }
     }
 
     fun exportProjectMarkdown(project: ProjectEntity) {
+        if (_exportState.value is ExportFeedbackState.Exporting) return
         viewModelScope.launch {
-            repository.exportProjectSpec(project)
+            _exportState.value = ExportFeedbackState.Exporting
+            try {
+                val outcome = withContext(Dispatchers.IO) {
+                    repository.exportProjectSpec(project)
+                }
+                _exportState.value = ExportFeedbackState.Success(
+                    deliverable = outcome.deliverable,
+                    savedToDownloads = outcome.savedToDownloads
+                )
+            } catch (_: Exception) {
+                _exportState.value = ExportFeedbackState.Error("export_failed")
+            }
         }
+    }
+
+    fun reportFileActionError(messageKey: String) {
+        _exportState.value = ExportFeedbackState.Error(messageKey)
+    }
+
+    fun clearExportState() {
+        _exportState.value = ExportFeedbackState.Idle
     }
 
     fun deleteDeliverable(file: DeliverableFileEntity) {

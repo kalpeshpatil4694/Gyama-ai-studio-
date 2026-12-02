@@ -13,7 +13,6 @@ import com.gyama.app.data.local.entity.ProjectEntity
 import com.gyama.app.data.local.entity.TaskEntity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
-import java.io.File
 
 data class ProjectWithStats(
     val project: ProjectEntity,
@@ -169,7 +168,12 @@ class GyamaRepository(
         )
     }
 
-    suspend fun exportFullBackup(): DeliverableFileEntity {
+    data class ExportOutcome(
+        val deliverable: DeliverableFileEntity,
+        val savedToDownloads: Boolean
+    )
+
+    suspend fun exportFullBackup(): ExportOutcome {
         val projects = projectDao.getAllProjectsSnapshot()
         val tasks = taskDao.getAllTasksSnapshot()
         val result = exporter.exportFullBackupJson(projects, tasks)
@@ -185,14 +189,25 @@ class GyamaRepository(
             NotificationEntity(
                 titleEn = "Local Backup Exported",
                 titleMr = "लोकल बॅकअप तयार झाला",
-                messageEn = "Saved ${result.fileName} to local app storage.",
-                messageMr = "${result.fileName} स्थानिक स्टोरेजमध्ये जतन झाली आहे."
+                messageEn = if (result.savedToDownloads) {
+                    "Saved ${result.fileName} to Downloads/GYAMA."
+                } else {
+                    "Saved ${result.fileName} to local app storage."
+                },
+                messageMr = if (result.savedToDownloads) {
+                    "${result.fileName} Downloads/GYAMA मध्ये जतन झाली आहे."
+                } else {
+                    "${result.fileName} स्थानिक स्टोरेजमध्ये जतन झाली आहे."
+                }
             )
         )
-        return entity.copy(id = id)
+        return ExportOutcome(
+            deliverable = entity.copy(id = id),
+            savedToDownloads = result.savedToDownloads
+        )
     }
 
-    suspend fun exportProjectSpec(project: ProjectEntity): DeliverableFileEntity {
+    suspend fun exportProjectSpec(project: ProjectEntity): ExportOutcome {
         val tasks = taskDao.getTasksForProjectSnapshot(project.id)
         val result = exporter.exportProjectMarkdown(project, tasks)
         val entity = DeliverableFileEntity(
@@ -203,11 +218,30 @@ class GyamaRepository(
             sizeBytes = result.sizeBytes
         )
         val id = deliverableDao.insert(entity)
-        return entity.copy(id = id)
+        notificationDao.insert(
+            NotificationEntity(
+                titleEn = "Project Spec Exported",
+                titleMr = "प्रोजेक्ट स्पेक एक्सपोर्ट झाला",
+                messageEn = if (result.savedToDownloads) {
+                    "Saved ${result.fileName} to Downloads/GYAMA."
+                } else {
+                    "Saved ${result.fileName} to local app storage."
+                },
+                messageMr = if (result.savedToDownloads) {
+                    "${result.fileName} Downloads/GYAMA मध्ये जतन झाली आहे."
+                } else {
+                    "${result.fileName} स्थानिक स्टोरेजमध्ये जतन झाली आहे."
+                }
+            )
+        )
+        return ExportOutcome(
+            deliverable = entity.copy(id = id),
+            savedToDownloads = result.savedToDownloads
+        )
     }
 
     suspend fun deleteDeliverable(file: DeliverableFileEntity) {
-        runCatching { File(file.filePath).delete() }
+        exporter.deleteExportedFile(file.filePath)
         deliverableDao.delete(file)
     }
 

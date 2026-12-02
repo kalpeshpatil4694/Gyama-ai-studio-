@@ -20,13 +20,16 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -44,23 +47,28 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gyama.app.core.domain.AppLanguage
 import com.gyama.app.core.domain.ProjectPriority
 import com.gyama.app.core.domain.ProjectProgressCalculator
 import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
+import com.gyama.app.core.export.FileShareHelper
 import com.gyama.app.core.localization.AppStrings
 import com.gyama.app.data.local.entity.ProjectEntity
 import com.gyama.app.data.repository.ProjectWithStats
+import com.gyama.app.ui.viewmodel.ExportFeedbackState
 import com.gyama.app.ui.viewmodel.GyamaUiState
 import com.gyama.app.ui.viewmodel.GyamaViewModel
 
@@ -558,6 +566,11 @@ fun ProjectDetailsScreen(
         return
     }
 
+    val context = LocalContext.current
+    val exportState by viewModel.exportState.collectAsStateWithLifecycle()
+    LaunchedEffect(projectId) {
+        viewModel.clearExportState()
+    }
     var newTaskTitle by remember { mutableStateOf("") }
     var isEditing by remember { mutableStateOf(false) }
     var editName by remember(item.project) { mutableStateOf(item.project.name) }
@@ -678,11 +691,52 @@ fun ProjectDetailsScreen(
                         Text(item.project.requirements, style = MaterialTheme.typography.bodyMedium)
                     }
                     Spacer(Modifier.height(8.dp))
-                    OutlinedButton(onClick = { viewModel.exportProjectMarkdown(item.project) }) {
+                    val isExporting = exportState is ExportFeedbackState.Exporting
+                    OutlinedButton(
+                        onClick = { viewModel.exportProjectMarkdown(item.project) },
+                        enabled = !isExporting
+                    ) {
                         Icon(Icons.Default.Description, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(AppStrings.get(lang, "export_markdown"))
+                        Text(
+                            if (isExporting) {
+                                AppStrings.get(lang, "exporting_spec")
+                            } else {
+                                AppStrings.get(lang, "export_markdown")
+                            }
+                        )
                     }
+
+                    ExportFeedbackBanner(
+                        exportState = exportState,
+                        lang = lang,
+                        onOpen = { deliverable ->
+                            val result = FileShareHelper.openFile(
+                                context = context,
+                                deliverable = deliverable,
+                                chooserTitle = AppStrings.get(lang, "open_chooser_title")
+                            )
+                            if (result.isFailure) {
+                                val errKey = if (result.exceptionOrNull()?.message == "file_missing_error") {
+                                    "file_missing_error"
+                                } else {
+                                    "open_failed_no_app"
+                                }
+                                viewModel.reportFileActionError(errKey)
+                            }
+                        },
+                        onShare = { deliverable ->
+                            val result = FileShareHelper.shareFile(
+                                context = context,
+                                deliverable = deliverable,
+                                chooserTitle = AppStrings.get(lang, "share_chooser_title")
+                            )
+                            if (result.isFailure) {
+                                viewModel.reportFileActionError("file_missing_error")
+                            }
+                        },
+                        onDismiss = { viewModel.clearExportState() }
+                    )
                 }
             }
         }
@@ -894,6 +948,114 @@ internal fun EmptyStateBlock(
             if (actionLabel != null && onAction != null) {
                 Spacer(Modifier.height(4.dp))
                 Button(onClick = onAction) { Text(actionLabel) }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ExportFeedbackBanner(
+    exportState: ExportFeedbackState,
+    lang: AppLanguage,
+    onOpen: (com.gyama.app.data.local.entity.DeliverableFileEntity) -> Unit,
+    onShare: (com.gyama.app.data.local.entity.DeliverableFileEntity) -> Unit,
+    onDismiss: () -> Unit
+) {
+    when (exportState) {
+        is ExportFeedbackState.Idle, is ExportFeedbackState.Exporting -> Unit
+        is ExportFeedbackState.Success -> {
+            Spacer(Modifier.height(8.dp))
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = AppStrings.get(
+                                    lang,
+                                    if (exportState.savedToDownloads) {
+                                        "export_success_downloads"
+                                    } else {
+                                        "export_success_local"
+                                    }
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = exportState.deliverable.fileName,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = AppStrings.get(lang, "dismiss"),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = { onOpen(exportState.deliverable) }) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(AppStrings.get(lang, "open_file"))
+                        }
+                        OutlinedButton(onClick = { onShare(exportState.deliverable) }) {
+                            Icon(
+                                Icons.Default.Share,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(AppStrings.get(lang, "share_file"))
+                        }
+                    }
+                }
+            }
+        }
+        is ExportFeedbackState.Error -> {
+            Spacer(Modifier.height(8.dp))
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.errorContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f))
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = AppStrings.get(lang, exportState.messageKey),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = AppStrings.get(lang, "dismiss"),
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
             }
         }
     }

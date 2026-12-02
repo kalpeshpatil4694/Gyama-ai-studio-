@@ -3,6 +3,21 @@
 
     <!-- GYAMA v1.0 is 100% Local-Only. No unnecessary permissions requested. -->
 
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="text/markdown" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="text/plain" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/json" />
+        </intent>
+    </queries>
+
     <application
         android:name=".GyamaApplication"
         android:allowBackup="true"

@@ -14,7 +14,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -26,12 +28,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gyama.app.core.domain.AppLanguage
+import com.gyama.app.core.export.FileShareHelper
 import com.gyama.app.core.future.ModuleConnectionState
 import com.gyama.app.core.localization.AppStrings
+import com.gyama.app.ui.viewmodel.ExportFeedbackState
 import com.gyama.app.ui.viewmodel.GyamaUiState
 import com.gyama.app.ui.viewmodel.GyamaViewModel
 
@@ -167,19 +175,64 @@ fun FilesDeliverablesScreen(
     viewModel: GyamaViewModel
 ) {
     val lang = state.settings.language
+    val context = LocalContext.current
+    val exportState by viewModel.exportState.collectAsStateWithLifecycle()
+
+    fun handleOpen(file: com.gyama.app.data.local.entity.DeliverableFileEntity) {
+        val result = FileShareHelper.openFile(
+            context = context,
+            deliverable = file,
+            chooserTitle = AppStrings.get(lang, "open_chooser_title")
+        )
+        if (result.isFailure) {
+            val errKey = if (result.exceptionOrNull()?.message == "file_missing_error") {
+                "file_missing_error"
+            } else {
+                "open_failed_no_app"
+            }
+            viewModel.reportFileActionError(errKey)
+        }
+    }
+
+    fun handleShare(file: com.gyama.app.data.local.entity.DeliverableFileEntity) {
+        val result = FileShareHelper.shareFile(
+            context = context,
+            deliverable = file,
+            chooserTitle = AppStrings.get(lang, "share_chooser_title")
+        )
+        if (result.isFailure) {
+            viewModel.reportFileActionError("file_missing_error")
+        }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
+            val isExporting = exportState is ExportFeedbackState.Exporting
             Button(
                 onClick = { viewModel.exportFullJsonBackup() },
+                enabled = !isExporting,
                 modifier = Modifier.fillMaxWidth(),
                 contentPadding = PaddingValues(vertical = 14.dp)
             ) {
-                Text(AppStrings.get(lang, "export_json_backup"))
+                Text(
+                    if (isExporting) {
+                        AppStrings.get(lang, "exporting_spec")
+                    } else {
+                        AppStrings.get(lang, "export_json_backup")
+                    }
+                )
             }
+            ExportFeedbackBanner(
+                exportState = exportState,
+                lang = lang,
+                onOpen = { handleOpen(it) },
+                onShare = { handleShare(it) },
+                onDismiss = { viewModel.clearExportState() }
+            )
         }
 
         if (state.deliverables.isEmpty()) {
@@ -191,6 +244,11 @@ fun FilesDeliverablesScreen(
             }
         } else {
             items(state.deliverables, key = { it.id }) { file ->
+                val locationLabel = if (file.filePath.startsWith("content://")) {
+                    AppStrings.get(lang, "saved_in_downloads")
+                } else {
+                    AppStrings.get(lang, "label_local_only")
+                }
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = MaterialTheme.colorScheme.surface,
@@ -201,11 +259,30 @@ fun FilesDeliverablesScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text(file.fileName, style = MaterialTheme.typography.titleMedium)
                             Text(
-                                text = "${file.format}  ·  ${file.sizeBytes} B  ·  ${AppStrings.get(lang, "label_local_only")}",
+                                text = file.fileName,
+                                style = MaterialTheme.typography.titleMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${file.format}  ·  ${file.sizeBytes} B  ·  $locationLabel",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(onClick = { handleOpen(file) }) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = AppStrings.get(lang, "open_file"),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        IconButton(onClick = { handleShare(file) }) {
+                            Icon(
+                                Icons.Default.Share,
+                                contentDescription = AppStrings.get(lang, "share_file"),
+                                tint = MaterialTheme.colorScheme.primary
                             )
                         }
                         IconButton(onClick = { viewModel.deleteDeliverable(file) }) {
