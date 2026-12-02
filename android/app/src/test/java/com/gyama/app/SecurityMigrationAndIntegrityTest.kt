@@ -23,9 +23,11 @@ import com.gyama.app.data.repository.AiProviderRepository
 import com.gyama.app.data.repository.GyamaRepository
 import com.gyama.app.ui.viewmodel.AiProviderViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
@@ -313,6 +315,11 @@ class SecurityMigrationAndIntegrityTest {
             advanceUntilIdle()
 
             val vm = AiProviderViewModel(repo)
+            // uiState uses SharingStarted.WhileSubscribed; keep a collector active so
+            // StateFlow observes and publishes ViewModel banner/state changes in this test.
+            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                vm.uiState.collect { }
+            }
             advanceUntilIdle()
 
             // Add a key so provider is ready, then send prompt that fails
