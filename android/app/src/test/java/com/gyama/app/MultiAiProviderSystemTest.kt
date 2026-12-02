@@ -20,7 +20,7 @@ import com.gyama.app.core.ai.OpenAiCompatibleAdapter
 import com.gyama.app.core.ai.ProviderAdapterRegistry
 import com.gyama.app.core.ai.ProviderHealthStatus
 import com.gyama.app.core.ai.ProviderSecurityValidator
-import com.gyama.app.core.ai.UrlConnectionAiHttpClient
+import com.gyama.app.core.ai.HttpUrlConnectionAiHttpClient
 import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.core.security.SecretKeyStore
 import com.gyama.app.core.security.SecurePrefs
@@ -123,12 +123,15 @@ class MultiAiProviderSystemTest {
         assertTrue(ProviderSecurityValidator.isProtocolSupportedForExecution(ApiFormat.GEMINI_COMPATIBLE))
 
         // DNS rebinding / private IP resolution blocked before socket connection
-        val evilDns = DnsResolver { arrayOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))) }
-        val dnsValidation = ProviderSecurityValidator.validateResolvedHost("https://evil.example.com/v1", evilDns)
+        val evilDns = object : DnsResolver {
+            override fun resolveAll(host: String): List<InetAddress> =
+                listOf(InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
+        }
+        val dnsValidation = ProviderSecurityValidator.validateResolvedHost("evil.example.com", evilDns)
         assertFalse(dnsValidation.isValid)
         assertEquals("err_provider_host_blocked", dnsValidation.errorKey)
 
-        val httpClient = UrlConnectionAiHttpClient(dnsResolver = evilDns)
+        val httpClient = HttpUrlConnectionAiHttpClient(dnsResolver = evilDns)
         val blockedReq = httpClient.get("https://evil.example.com/v1/models", emptyMap())
         assertTrue(blockedReq.isFailure)
     }
@@ -226,9 +229,9 @@ class MultiAiProviderSystemTest {
         val health = adapter.testConnection(groq, "gsk_fake_key_1234")
         assertEquals(ProviderHealthStatus.CONNECTED, health.status)
         assertTrue(health.credentialsAccepted)
-        assertEquals(ConnectionCheckStage.MODEL_DISCOVERY_OK, health.stage)
+        assertEquals(ConnectionCheckStage.MODELS_DISCOVERED, health.stage)
         assertNotNull(health.quotaHeader)
-        assertEquals("5s", health.resetHeader)
+        assertTrue(health.quotaHeader.orEmpty().contains("Req reset: 5s"))
 
         val models = adapter.discoverModels(groq, "gsk_fake_key_1234").getOrThrow()
         assertEquals(1, models.size)
@@ -256,11 +259,11 @@ class MultiAiProviderSystemTest {
             .sendChat(groq, "gsk_fake_key_1234", "llama-3.3-70b-versatile", AiRequest("Hi"))
         assertTrue(timeoutRes.isFailure)
         val timeoutEx = timeoutRes.exceptionOrNull() as AiProviderException
-        assertEquals(ProviderHealthStatus.NETWORK_ERROR, timeoutEx.status)
+        assertEquals(ProviderHealthStatus.NETWORK_ERROR, timeoutEx.healthStatus)
 
         // Oversized response body bounded cleanly
-        val hugePayload = ByteArray(AdapterCommon.MAX_RESPONSE_BYTES + 10_000) { 'A'.code.toByte() }
-        val bounded = AdapterCommon.readBoundedUtf8(ByteArrayInputStream(hugePayload), maxBytes = 1024)
+        val hugePayload = ByteArray(HttpUrlConnectionAiHttpClient.MAX_RESPONSE_BYTES + 10_000) { 'A'.code.toByte() }
+        val bounded = HttpUrlConnectionAiHttpClient.readBoundedUtf8(ByteArrayInputStream(hugePayload), maxBytes = 1024)
         assertEquals(1024, bounded.length)
     }
 
@@ -414,7 +417,7 @@ class MultiAiProviderSystemTest {
         assertTrue(outcome is AiRoutingOutcome.Success)
         val success = outcome as AiRoutingOutcome.Success
         assertEquals("cerebras", success.usedProvider.id)
-        assertEquals(CostClassification.VERIFIED_FREE, success.costClassification)
+        assertEquals(CostClassification.FREE_VERIFIED, success.costClassification)
         assertEquals("Fallback succeeded from Cerebras", success.response.text)
         assertEquals(2, success.failedAttempts.size) // Both Groq models failed before Cerebras succeeded
         assertTrue(calledUrls.none { it.contains("paid.example.com") })
