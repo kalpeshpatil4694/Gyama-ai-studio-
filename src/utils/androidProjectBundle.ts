@@ -7,9 +7,9 @@ const rawAndroidModules = import.meta.glob<string>('/android/**/*', {
   eager: true,
 });
 
-// Dotfiles such as .gitignore and .github/workflows/build-apk.yml are also loaded explicitly
+// Load dotfiles and the canonical root GitHub Actions Android CI workflow
 const rawDotModules = import.meta.glob<string>(
-  ['/android/.gitignore', '/android/.github/workflows/*.yml'],
+  ['/android/.gitignore', '/.github/workflows/build-android-apk.yml'],
   {
     query: '?raw',
     import: 'default',
@@ -39,7 +39,9 @@ export function getAndroidProjectFiles(): AndroidSourceFile[] {
 
   return Object.entries(merged)
     .map(([fullPath, content]) => {
-      const relative = fullPath.replace(/^\/android\//, '');
+      const relative = fullPath.startsWith('/android/')
+        ? fullPath.replace(/^\/android\//, '')
+        : fullPath.replace(/^\//, '');
       return {
         path: relative,
         content: typeof content === 'string' ? content : '',
@@ -52,14 +54,14 @@ export function getAndroidProjectFiles(): AndroidSourceFile[] {
 export async function downloadAndroidProjectZip(): Promise<{ fileName: string; fileCount: number }> {
   const files = getAndroidProjectFiles();
   const zip = new JSZip();
-  const rootFolder = zip.folder('GYAMA-APP');
+  const rootFolder = zip.folder('Gyama-ai-studio-android');
 
   files.forEach((file) => {
     rootFolder?.file(file.path, file.content);
   });
 
   const blob = await zip.generateAsync({ type: 'blob' });
-  const fileName = 'GYAMA-APP-Android-v1.0.zip';
+  const fileName = 'GYAMA-Android-v2.1.0.zip';
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;

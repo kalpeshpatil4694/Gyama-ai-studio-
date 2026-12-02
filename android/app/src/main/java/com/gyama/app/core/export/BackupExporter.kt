@@ -24,29 +24,30 @@ data class ExportedFileResult(
 )
 
 /**
- * Exports real local Room records safely to user Downloads/GYAMA on Android 10+ (API 29+)
- * via MediaStore with zero storage permissions required, falling back cleanly to
- * FileProvider-backed app-private storage on API 26-28 or if MediaStore is unavailable.
+ * Pure Kotlin JSON builder for GYAMA Projects & Tasks backups.
+ * Explicitly declares backup scope so users are never misled into assuming AI configs,
+ * chat history, or encrypted API keys are included.
  */
-class BackupExporter(private val context: Context) {
+object BackupJsonBuilder {
+    const val APP_VERSION = "2.1.0"
+    const val BACKUP_SCOPE = "PROJECTS_AND_TASKS_ONLY"
 
-    private fun exportsDir(): File {
-        val dir = File(context.filesDir, "exports")
-        if (!dir.exists()) dir.mkdirs()
-        return dir
-    }
-
-    fun exportFullBackupJson(
+    fun buildProjectsAndTasksBackupJson(
         projects: List<ProjectEntity>,
-        tasks: List<TaskEntity>
-    ): ExportedFileResult {
-        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        val desiredFileName = "gyama_backup_$timestamp.json"
+        tasks: List<TaskEntity>,
+        exportedAtMillis: Long = System.currentTimeMillis()
+    ): String {
         val root = JSONObject().apply {
             put("app", "GYAMA")
-            put("version", "1.0.0")
+            put("version", APP_VERSION)
             put("founder", "KALPESH PATIL")
-            put("exportedAt", System.currentTimeMillis())
+            put("backupScope", BACKUP_SCOPE)
+            put("includesProjects", true)
+            put("includesTasks", true)
+            put("includesAiProviderConfig", false)
+            put("includesChatHistory", false)
+            put("includesApiKeys", false)
+            put("exportedAt", exportedAtMillis)
             put("projects", JSONArray().apply {
                 projects.forEach { p ->
                     put(JSONObject().apply {
@@ -75,8 +76,35 @@ class BackupExporter(private val context: Context) {
                 }
             })
         }
+        return root.toString(2)
+    }
+}
 
-        val jsonText = root.toString(2)
+/**
+ * Exports real local Room records safely to user Downloads/GYAMA on Android 10+ (API 29+)
+ * via MediaStore with zero storage permissions required, falling back cleanly to
+ * FileProvider-backed app-private storage on API 26-28 or if MediaStore is unavailable.
+ */
+class BackupExporter(private val context: Context) {
+
+    private fun exportsDir(): File {
+        val dir = File(context.filesDir, "exports")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun exportProjectsAndTasksBackupJson(
+        projects: List<ProjectEntity>,
+        tasks: List<TaskEntity>
+    ): ExportedFileResult {
+        val now = System.currentTimeMillis()
+        val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date(now))
+        val desiredFileName = "gyama_projects_tasks_backup_$timestamp.json"
+        val jsonText = BackupJsonBuilder.buildProjectsAndTasksBackupJson(
+            projects = projects,
+            tasks = tasks,
+            exportedAtMillis = now
+        )
         return writeToDownloadsOrAppStorage(
             desiredFileName = desiredFileName,
             mimeType = "application/json",
@@ -84,6 +112,11 @@ class BackupExporter(private val context: Context) {
             content = jsonText
         )
     }
+
+    fun exportFullBackupJson(
+        projects: List<ProjectEntity>,
+        tasks: List<TaskEntity>
+    ): ExportedFileResult = exportProjectsAndTasksBackupJson(projects, tasks)
 
     fun exportProjectMarkdown(
         project: ProjectEntity,

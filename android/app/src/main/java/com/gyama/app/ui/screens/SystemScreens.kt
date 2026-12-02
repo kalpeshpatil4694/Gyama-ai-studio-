@@ -338,6 +338,12 @@ fun FilesDeliverablesScreen(
                     }
                 )
             }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = AppStrings.get(lang, "backup_scope_notice"),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
             ExportFeedbackBanner(
                 exportState = exportState,
                 lang = lang,

@@ -3,6 +3,8 @@ name: Build GYAMA Android APK
 on:
   push:
     branches: [ main ]
+  pull_request:
+    branches: [ main ]
   workflow_dispatch:
 
 concurrency:
@@ -10,8 +12,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  android-test-and-apk:
-    name: Android Unit Tests & Debug APK
+  android-test-lint-and-apk:
+    name: Android Unit Tests, Lint & Debug APK
     runs-on: ubuntu-latest
     timeout-minutes: 25
 
@@ -53,11 +55,17 @@ jobs:
           fi
           gradle --version
 
-      - name: Run Android Unit Tests
+      - name: Run Android Unit Tests (Security, Zero-Cost Policy & Room Migrations)
         working-directory: android
         run: |
           set -o pipefail
           $GRADLE_CMD testDebugUnitTest --stacktrace --no-daemon 2>&1 | tee build/logs/unit-tests.log
+
+      - name: Run Android Lint
+        working-directory: android
+        run: |
+          set -o pipefail
+          $GRADLE_CMD lintDebug --stacktrace --no-daemon 2>&1 | tee build/logs/lint-debug.log
 
       - name: Build Debug APK
         working-directory: android
@@ -70,19 +78,21 @@ jobs:
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: GYAMA-v1.0-debug-apk
+          name: GYAMA-v2.1.0-debug-apk
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload Test Reports & Build Logs
+      - name: Upload Test Reports, Lint Reports & Build Logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: GYAMA-v1.0-build-logs-and-tests
+          name: GYAMA-v2.1.0-build-logs-and-tests
           path: |
             android/build/logs/
             android/app/build/reports/tests/testDebugUnitTest/
             android/app/build/test-results/testDebugUnitTest/
+            android/app/build/reports/lint-results-debug.html
+            android/app/build/reports/lint-results-debug.xml
           if-no-files-found: ignore
           retention-days: 14

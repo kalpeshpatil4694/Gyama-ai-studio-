@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.gyama.app.core.ai.AiRoutingOutcome
 import com.gyama.app.core.ai.AiTaskType
 import com.gyama.app.core.ai.ProviderHealthStatus
+import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.data.local.entity.AiApiKeyEntity
 import com.gyama.app.data.local.entity.AiChatMessageEntity
 import com.gyama.app.data.local.entity.AiModelEntity
@@ -14,6 +15,7 @@ import com.gyama.app.data.local.entity.OperationalKnowledgeEntity
 import com.gyama.app.data.repository.AiProviderBundle
 import com.gyama.app.data.repository.AiProviderRepository
 import com.gyama.app.data.repository.CustomProviderInput
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +38,7 @@ data class AiProviderUiState(
     val preferredModelId: String? = null,
     val isSendingPrompt: Boolean = false,
     val busyProviderId: String? = null,
+    val isSecureStorageAvailable: Boolean = true,
     val actionBanner: AiActionBanner? = null
 ) {
     val readyProviders: List<AiProviderBundle>
@@ -49,6 +52,13 @@ data class AiProviderUiState(
 
     val totalTokensReported: Long
         get() = providers.sumOf { it.provider.totalTokensReported }
+
+    val activeTargetBundle: AiProviderBundle?
+        get() = if (preferredProviderId != null) {
+            readyProviders.firstOrNull { it.provider.id == preferredProviderId }
+        } else {
+            readyProviders.firstOrNull()
+        }
 }
 
 class AiProviderViewModel(
@@ -88,17 +98,39 @@ class AiProviderViewModel(
             preferredModelId = ctrl.preferredModelId,
             isSendingPrompt = ctrl.isSending,
             busyProviderId = ctrl.busyProviderId,
+            isSecureStorageAvailable = repository.isSecureStorageAvailable(),
             actionBanner = banner
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = AiProviderUiState()
+        initialValue = AiProviderUiState(
+            isSecureStorageAvailable = repository.isSecureStorageAvailable()
+        )
     )
 
     init {
-        viewModelScope.launch {
+        safeLaunch(fallbackErrorKey = "ai_operation_failed") {
             repository.seedBuiltInCatalogIfNeeded()
+        }
+    }
+
+    private fun safeLaunch(
+        fallbackErrorKey: String = "ai_operation_failed",
+        block: suspend () -> Unit
+    ) {
+        viewModelScope.launch {
+            try {
+                block()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ex: Exception) {
+                _banner.value = AiActionBanner(
+                    isError = true,
+                    messageKey = fallbackErrorKey,
+                    detail = ApiKeyManager.redactSecrets(ex.message)
+                )
+            }
         }
     }
 
@@ -116,7 +148,7 @@ class AiProviderViewModel(
     }
 
     fun addCustomProvider(input: CustomProviderInput, onAdded: () -> Unit = {}) {
-        viewModelScope.launch {
+        safeLaunch(fallbackErrorKey = "err_provider_url_invalid") {
             val result = repository.addCustomProvider(input)
             result.fold(
                 onSuccess = {
@@ -131,7 +163,7 @@ class AiProviderViewModel(
     }
 
     fun deleteCustomProvider(provider: AiProviderEntity) {
-        viewModelScope.launch {
+        safeLaunch {
             repository.deleteCustomProvider(provider)
             if (_preferredProviderId.value == provider.id) {
                 _preferredProviderId.value = null
@@ -142,31 +174,31 @@ class AiProviderViewModel(
     }
 
     fun toggleProviderEnabled(provider: AiProviderEntity, enabled: Boolean) {
-        viewModelScope.launch {
+        safeLaunch {
             repository.toggleProviderEnabled(provider, enabled)
         }
     }
 
     fun toggleProviderPaused(provider: AiProviderEntity, paused: Boolean) {
-        viewModelScope.launch {
+        safeLaunch {
             repository.toggleProviderPaused(provider, paused)
         }
     }
 
     fun setUnknownCostApproval(provider: AiProviderEntity, approved: Boolean) {
-        viewModelScope.launch {
+        safeLaunch {
             repository.setUnknownCostApproval(provider, approved)
         }
     }
 
     fun moveProviderPriority(providerId: String, moveUp: Boolean) {
-        viewModelScope.launch {
+        safeLaunch {
             repository.moveProviderPriority(providerId, moveUp)
         }
     }
 
     fun addApiKey(providerId: String, nickname: String, rawSecret: String, onDone: () -> Unit = {}) {
-        viewModelScope.launch {
+        safeLaunch(fallbackErrorKey = "err_api_key_invalid") {
             val result = repository.addApiKey(providerId, nickname, rawSecret)
             result.fold(
                 onSuccess = { entity ->
@@ -181,7 +213,7 @@ class AiProviderViewModel(
     }
 
     fun replaceApiKey(key: AiApiKeyEntity, newRawSecret: String, onDone: () -> Unit = {}) {
-        viewModelScope.launch {
+        safeLaunch(fallbackErrorKey = "err_api_key_invalid") {
             val result = repository.replaceApiKey(key, newRawSecret)
             result.fold(
                 onSuccess = { updated ->
@@ -196,13 +228,13 @@ class AiProviderViewModel(
     }
 
     fun toggleApiKeyEnabled(key: AiApiKeyEntity, enabled: Boolean) {
-        viewModelScope.launch {
+        safeLaunch {
             repository.toggleApiKeyEnabled(key, enabled)
         }
     }
 
     fun deleteApiKey(key: AiApiKeyEntity) {
-        viewModelScope.launch {
+        safeLaunch {
             repository.deleteApiKey(key)
             _banner.value = AiActionBanner(false, "ai_key_deleted", key.nickname)
         }
@@ -212,23 +244,23 @@ class AiProviderViewModel(
         providerId: String,
         modelId: String,
         displayName: String = "",
-        supportsVision: Boolean = false,
         supportsJson: Boolean = true,
-        supportsTools: Boolean = false,
         onDone: () -> Unit = {}
     ) {
-        viewModelScope.launch {
+        safeLaunch(fallbackErrorKey = "err_model_id_required") {
             val result = repository.addManualModel(
                 providerId = providerId,
                 modelId = modelId,
                 displayName = displayName,
-                supportsVision = supportsVision,
-                supportsJson = supportsJson,
-                supportsTools = supportsTools
+                supportsJson = supportsJson
             )
             result.fold(
-                onSuccess = {
-                    _banner.value = AiActionBanner(false, "ai_model_added", modelId.trim())
+                onSuccess = { isFreeVerified ->
+                    _banner.value = if (isFreeVerified) {
+                        AiActionBanner(false, "ai_model_added", modelId.trim())
+                    } else {
+                        AiActionBanner(true, "ai_model_added_unverified", modelId.trim())
+                    }
                     onDone()
                 },
                 onFailure = { ex ->
@@ -239,20 +271,20 @@ class AiProviderViewModel(
     }
 
     fun toggleModelEnabled(model: AiModelEntity, enabled: Boolean) {
-        viewModelScope.launch {
+        safeLaunch {
             repository.toggleModelEnabled(model, enabled)
         }
     }
 
     fun setDefaultModel(model: AiModelEntity) {
-        viewModelScope.launch {
+        safeLaunch {
             repository.setDefaultModel(model)
             _banner.value = AiActionBanner(false, "ai_default_model_updated", model.modelId)
         }
     }
 
     fun deleteModel(model: AiModelEntity) {
-        viewModelScope.launch {
+        safeLaunch {
             repository.deleteModel(model)
         }
     }
@@ -263,11 +295,45 @@ class AiProviderViewModel(
             _busyProviderId.value = providerId
             try {
                 val res = repository.testProviderConnection(providerId, specificKeyId)
-                val ok = res.status == ProviderHealthStatus.CONNECTED
+                val ok = res.credentialsAccepted || res.status == ProviderHealthStatus.CONNECTED
                 _banner.value = AiActionBanner(
                     isError = !ok,
                     messageKey = if (ok) "ai_test_success" else "ai_test_failed",
                     detail = res.message
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ex: Exception) {
+                _banner.value = AiActionBanner(
+                    isError = true,
+                    messageKey = "ai_test_failed",
+                    detail = ApiKeyManager.redactSecrets(ex.message)
+                )
+            } finally {
+                _busyProviderId.value = null
+            }
+        }
+    }
+
+    fun testFreeInference(providerId: String) {
+        if (_busyProviderId.value != null) return
+        viewModelScope.launch {
+            _busyProviderId.value = providerId
+            try {
+                val res = repository.testFreeInference(providerId)
+                val ok = res.inferenceSucceeded
+                _banner.value = AiActionBanner(
+                    isError = !ok,
+                    messageKey = if (ok) "ai_inference_test_success" else "ai_inference_test_failed",
+                    detail = res.message
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ex: Exception) {
+                _banner.value = AiActionBanner(
+                    isError = true,
+                    messageKey = "ai_inference_test_failed",
+                    detail = ApiKeyManager.redactSecrets(ex.message)
                 )
             } finally {
                 _busyProviderId.value = null
@@ -293,9 +359,17 @@ class AiProviderViewModel(
                         _banner.value = AiActionBanner(
                             isError = true,
                             messageKey = "ai_discovery_failed",
-                            detail = ex.message
+                            detail = ApiKeyManager.redactSecrets(ex.message)
                         )
                     }
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ex: Exception) {
+                _banner.value = AiActionBanner(
+                    isError = true,
+                    messageKey = "ai_discovery_failed",
+                    detail = ApiKeyManager.redactSecrets(ex.message)
                 )
             } finally {
                 _busyProviderId.value = null
@@ -303,7 +377,7 @@ class AiProviderViewModel(
         }
     }
 
-    fun sendPrompt(prompt: String) {
+    fun sendPrompt(prompt: String, onSuccess: () -> Unit = {}) {
         if (_isSending.value || prompt.isBlank()) return
         viewModelScope.launch {
             _isSending.value = true
@@ -314,13 +388,26 @@ class AiProviderViewModel(
                     preferredProviderId = _preferredProviderId.value,
                     preferredModelId = _preferredModelId.value
                 )
-                if (outcome is AiRoutingOutcome.Failure) {
-                    _banner.value = AiActionBanner(
-                        isError = true,
-                        messageKey = outcome.errorKey,
-                        detail = outcome.detailMessage
-                    )
+                when (outcome) {
+                    is AiRoutingOutcome.Success -> {
+                        onSuccess()
+                    }
+                    is AiRoutingOutcome.Failure -> {
+                        _banner.value = AiActionBanner(
+                            isError = true,
+                            messageKey = outcome.errorKey,
+                            detail = ApiKeyManager.redactSecrets(outcome.detailMessage)
+                        )
+                    }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ex: Exception) {
+                _banner.value = AiActionBanner(
+                    isError = true,
+                    messageKey = "ai_all_providers_failed",
+                    detail = ApiKeyManager.redactSecrets(ex.message)
+                )
             } finally {
                 _isSending.value = false
             }
@@ -328,25 +415,25 @@ class AiProviderViewModel(
     }
 
     fun clearChatHistory() {
-        viewModelScope.launch {
+        safeLaunch {
             repository.clearChatHistory()
         }
     }
 
     fun toggleKnowledgeVerified(entry: OperationalKnowledgeEntity) {
-        viewModelScope.launch {
+        safeLaunch {
             repository.toggleKnowledgeVerified(entry)
         }
     }
 
     fun deleteKnowledgeEntry(entry: OperationalKnowledgeEntity) {
-        viewModelScope.launch {
+        safeLaunch {
             repository.deleteKnowledgeEntry(entry)
         }
     }
 
     fun clearAllKnowledge() {
-        viewModelScope.launch {
+        safeLaunch {
             repository.clearAllKnowledge()
         }
     }

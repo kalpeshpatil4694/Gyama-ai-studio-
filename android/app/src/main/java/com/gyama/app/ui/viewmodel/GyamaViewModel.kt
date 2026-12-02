@@ -18,6 +18,7 @@ import com.gyama.app.data.repository.GyamaRepository
 import com.gyama.app.data.repository.ProjectWithStats
 import com.gyama.app.data.repository.SettingsRepository
 import com.gyama.app.data.repository.UserSettings
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -116,6 +117,21 @@ class GyamaViewModel(
         )
     )
 
+    private fun safeLaunch(
+        errorKey: String = "operation_failed",
+        block: suspend () -> Unit
+    ) {
+        viewModelScope.launch {
+            try {
+                block()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                _error.value = errorKey
+            }
+        }
+    }
+
     fun updateSearchQuery(query: String) {
         _searchQuery.value = query
     }
@@ -141,14 +157,10 @@ class GyamaViewModel(
             _error.value = validation.errorKey
             return
         }
-        viewModelScope.launch {
-            try {
-                _error.value = null
-                val newId = repository.createProject(name, description, requirements, priority)
-                onCreated(newId)
-            } catch (_: Exception) {
-                _error.value = "error_name_required"
-            }
+        safeLaunch(errorKey = "operation_failed") {
+            _error.value = null
+            val newId = repository.createProject(name, description, requirements, priority)
+            onCreated(newId)
         }
     }
 
@@ -158,7 +170,7 @@ class GyamaViewModel(
             _error.value = validation.errorKey
             return
         }
-        viewModelScope.launch {
+        safeLaunch(errorKey = "operation_failed") {
             _error.value = null
             repository.updateProject(project)
             onDone()
@@ -166,7 +178,7 @@ class GyamaViewModel(
     }
 
     fun deleteProject(project: ProjectEntity, onDeleted: () -> Unit = {}) {
-        viewModelScope.launch {
+        safeLaunch(errorKey = "operation_failed") {
             repository.deleteProject(project)
             onDeleted()
         }
@@ -178,20 +190,20 @@ class GyamaViewModel(
             _error.value = validation.errorKey
             return
         }
-        viewModelScope.launch {
+        safeLaunch(errorKey = "operation_failed") {
             _error.value = null
             repository.addTask(project, title)
         }
     }
 
     fun updateTaskStatus(project: ProjectEntity, task: TaskEntity, status: TaskStatus) {
-        viewModelScope.launch {
+        safeLaunch(errorKey = "operation_failed") {
             repository.updateTaskStatus(project, task, status)
         }
     }
 
     fun deleteTask(project: ProjectEntity, task: TaskEntity) {
-        viewModelScope.launch {
+        safeLaunch(errorKey = "operation_failed") {
             repository.deleteTask(project, task)
         }
     }
@@ -214,12 +226,15 @@ class GyamaViewModel(
             _exportState.value = ExportFeedbackState.Exporting
             try {
                 val outcome = withContext(Dispatchers.IO) {
-                    repository.exportFullBackup()
+                    repository.exportProjectsAndTasksBackup()
                 }
                 _exportState.value = ExportFeedbackState.Success(
                     deliverable = outcome.deliverable,
                     savedToDownloads = outcome.savedToDownloads
                 )
+            } catch (ce: CancellationException) {
+                _exportState.value = ExportFeedbackState.Idle
+                throw ce
             } catch (_: Exception) {
                 _exportState.value = ExportFeedbackState.Error("export_failed")
             }
@@ -238,6 +253,9 @@ class GyamaViewModel(
                     deliverable = outcome.deliverable,
                     savedToDownloads = outcome.savedToDownloads
                 )
+            } catch (ce: CancellationException) {
+                _exportState.value = ExportFeedbackState.Idle
+                throw ce
             } catch (_: Exception) {
                 _exportState.value = ExportFeedbackState.Error("export_failed")
             }
@@ -253,25 +271,25 @@ class GyamaViewModel(
     }
 
     fun deleteDeliverable(file: DeliverableFileEntity) {
-        viewModelScope.launch {
+        safeLaunch(errorKey = "operation_failed") {
             repository.deleteDeliverable(file)
         }
     }
 
     fun markAllNotificationsRead() {
-        viewModelScope.launch { repository.markAllNotificationsRead() }
+        safeLaunch { repository.markAllNotificationsRead() }
     }
 
     fun clearAllNotifications() {
-        viewModelScope.launch { repository.clearAllNotifications() }
+        safeLaunch { repository.clearAllNotifications() }
     }
 
     fun setLanguage(language: AppLanguage) {
-        viewModelScope.launch { settingsRepository.setLanguage(language) }
+        safeLaunch { settingsRepository.setLanguage(language) }
     }
 
     fun setDarkTheme(enabled: Boolean) {
-        viewModelScope.launch { settingsRepository.setDarkTheme(enabled) }
+        safeLaunch { settingsRepository.setDarkTheme(enabled) }
     }
 
     private data class FilterAndTransient(

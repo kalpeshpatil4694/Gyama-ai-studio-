@@ -1,0 +1,39 @@
+name: Build & Test GYAMA Web Control Center
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: gyama-web-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web-lint-test-build:
+    name: Web TypeScript Check, Unit Tests & Vite Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: TypeScript typecheck (lint)
+        run: npm run lint
+
+      - name: Run Web Control Center unit tests
+        run: npm test
+
+      - name: Build production Web bundle
+        run: npm run build

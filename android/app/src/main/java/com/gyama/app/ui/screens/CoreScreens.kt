@@ -431,6 +431,18 @@ fun AiAssistantScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
+                    // Pre-execution disclosure: active target provider, model, cost classification & verified-free status
+                    aiState.activeTargetBundle?.let { target ->
+                        val targetModel = target.defaultModel
+                        Text(
+                            text = "${AppStrings.get(lang, "ai_target_preview_prefix")} ${target.provider.displayName}" +
+                                (targetModel?.let { " · ${it.modelId}" } ?: "") +
+                                " · ${AppStrings.get(lang, "ai_verified_free_badge")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+
                     // Routing selector (Auto Zero-Cost or specific ready provider)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         item {
@@ -464,6 +476,13 @@ fun AiAssistantScreen(
                             )
                         }
                     }
+                }
+                if (!aiState.isSecureStorageAvailable) {
+                    Text(
+                        text = AppStrings.get(lang, "err_secure_storage_unavailable"),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
                 }
             }
         }
@@ -584,11 +603,13 @@ fun AiAssistantScreen(
                     val text = promptText.trim()
                     if (text.isNotEmpty()) {
                         if (hasReadyProvider) {
-                            aiViewModel.sendPrompt(text)
+                            aiViewModel.sendPrompt(text) {
+                                promptText = ""
+                            }
                         } else {
                             viewModel.saveLocalAssistantNote(text)
+                            promptText = ""
                         }
-                        promptText = ""
                     }
                 }
             ) {

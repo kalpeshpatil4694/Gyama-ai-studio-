@@ -65,8 +65,11 @@ import androidx.compose.ui.unit.dp
 import com.gyama.app.core.ai.ApiFormat
 import com.gyama.app.core.ai.AuthType
 import com.gyama.app.core.ai.BuiltInProviderCatalog
+import com.gyama.app.core.ai.CostClassification
+import com.gyama.app.core.ai.FreeCostPolicyValidator
 import com.gyama.app.core.ai.FreeTierStatus
 import com.gyama.app.core.ai.ProviderHealthStatus
+import com.gyama.app.core.ai.ProviderSecurityValidator
 import com.gyama.app.core.domain.AppLanguage
 import com.gyama.app.core.localization.AppStrings
 import com.gyama.app.data.local.entity.AiApiKeyEntity
@@ -136,14 +139,12 @@ fun AiProvidersScreen(
         AddManualModelDialog(
             lang = lang,
             onDismiss = { addModelForProviderId = null },
-            onSave = { modelId, displayName, vision, json, tools ->
+            onSave = { modelId, displayName, json ->
                 aiViewModel.addManualModel(
                     providerId = providerId,
                     modelId = modelId,
                     displayName = displayName,
-                    supportsVision = vision,
-                    supportsJson = json,
-                    supportsTools = tools
+                    supportsJson = json
                 ) {
                     addModelForProviderId = null
                 }
@@ -196,6 +197,23 @@ fun AiProvidersScreen(
             }
         }
 
+        if (!aiState.isSecureStorageAvailable) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error)
+                ) {
+                    Text(
+                        text = AppStrings.get(lang, "err_secure_storage_unavailable"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(12.dp)
+                    )
+                }
+            }
+        }
+
         aiState.actionBanner?.let { banner ->
             item {
                 AiFeedbackBanner(
@@ -229,6 +247,7 @@ fun AiProvidersScreen(
                 onTestKey = { key -> aiViewModel.testConnection(bundle.provider.id, key.id) },
                 onDeleteKey = { aiViewModel.deleteApiKey(it) },
                 onTestProvider = { aiViewModel.testConnection(bundle.provider.id) },
+                onTestFreeInference = { aiViewModel.testFreeInference(bundle.provider.id) },
                 onDiscoverModels = { aiViewModel.discoverModels(bundle.provider.id) },
                 onAddManualModel = { addModelForProviderId = bundle.provider.id },
                 onToggleModel = { model, enabled -> aiViewModel.toggleModelEnabled(model, enabled) },
@@ -260,6 +279,7 @@ private fun ProviderCard(
     onTestKey: (AiApiKeyEntity) -> Unit,
     onDeleteKey: (AiApiKeyEntity) -> Unit,
     onTestProvider: () -> Unit,
+    onTestFreeInference: () -> Unit,
     onDiscoverModels: () -> Unit,
     onAddManualModel: () -> Unit,
     onToggleModel: (com.gyama.app.data.local.entity.AiModelEntity, Boolean) -> Unit,
@@ -303,7 +323,7 @@ private fun ProviderCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${p.freeTierStatus.name}  ·  ${p.healthStatus.name}  ·  ${bundle.activeKeyCount} key(s)  ·  ${bundle.enabledModelCount} model(s)",
+                        text = "${p.freeTierStatus.name}  ·  ${p.healthStatus.name}  ·  ${bundle.activeKeyCount} key(s)  ·  ${bundle.verifiedFreeModelCount}/${bundle.enabledModelCount} free model(s)",
                         style = MaterialTheme.typography.labelMedium,
                         color = if (p.healthStatus == ProviderHealthStatus.CONNECTED) {
                             MaterialTheme.colorScheme.primary
@@ -473,15 +493,20 @@ private fun ProviderCard(
                         Spacer(Modifier.width(6.dp))
                         Text(AppStrings.get(lang, "ai_add_key"))
                     }
-                    OutlinedButton(onClick = onTestProvider, enabled = !isBusy) {
+                    OutlinedButton(onClick = onTestProvider, enabled = !isBusy && bundle.isSecureStorageAvailable) {
                         if (isBusy) {
                             CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(6.dp))
                         }
                         Text(AppStrings.get(lang, "ai_test_connection"))
                     }
+                    if (bundle.verifiedFreeModelCount > 0 && bundle.activeKeyCount > 0) {
+                        OutlinedButton(onClick = onTestFreeInference, enabled = !isBusy) {
+                            Text(AppStrings.get(lang, "ai_test_free_inference"))
+                        }
+                    }
                     if (p.supportsModelDiscovery) {
-                        OutlinedButton(onClick = onDiscoverModels, enabled = !isBusy) {
+                        OutlinedButton(onClick = onDiscoverModels, enabled = !isBusy && bundle.isSecureStorageAvailable) {
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
                             Text(AppStrings.get(lang, "ai_discover_models"))
@@ -522,6 +547,7 @@ private fun ProviderCard(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    val hasStoredSecret = key.id in bundle.verifiedSecretKeyIds
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
                                             text = "${key.nickname}  (${key.maskedHint})",
@@ -533,6 +559,13 @@ private fun ProviderCard(
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
+                                        if (!hasStoredSecret) {
+                                            Text(
+                                                text = AppStrings.get(lang, "ai_missing_secret_warning"),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
                                     }
                                     Switch(
                                         checked = key.isEnabled,
@@ -592,12 +625,16 @@ private fun ProviderCard(
                                         )
                                     }
                                 }
+                                val policy = FreeCostPolicyValidator.evaluate(p, model)
+                                val costBadgeKey = when (policy.classification) {
+                                    CostClassification.VERIFIED_FREE -> "ai_verified_free_badge"
+                                    CostClassification.PAID_ONLY -> "ai_paid_blocked_badge"
+                                    CostClassification.UNKNOWN_COST -> "ai_unverified_blocked_badge"
+                                }
                                 val caps = buildList {
                                     add(model.modelId)
                                     if (model.contextWindow != null) add("${model.contextWindow / 1000}k ctx")
                                     if (model.supportsJsonMode) add("JSON")
-                                    if (model.supportsVision) add("Vision")
-                                    if (model.supportsTools) add("Tools")
                                 }.joinToString(" · ")
                                 Text(
                                     text = caps,
@@ -605,6 +642,15 @@ private fun ProviderCard(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = AppStrings.get(lang, costBadgeKey),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (policy.eligibleForAutoRouting) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.error
+                                    }
                                 )
                             }
                             if (!model.isDefault) {
@@ -688,13 +734,11 @@ private fun AddApiKeyDialog(
 private fun AddManualModelDialog(
     lang: AppLanguage,
     onDismiss: () -> Unit,
-    onSave: (String, String, Boolean, Boolean, Boolean) -> Unit
+    onSave: (String, String, Boolean) -> Unit
 ) {
     var modelId by remember { mutableStateOf("") }
     var displayName by remember { mutableStateOf("") }
     var supportsJson by remember { mutableStateOf(true) }
-    var supportsVision by remember { mutableStateOf(false) }
-    var supportsTools by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -716,14 +760,21 @@ private fun AddManualModelDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    FilterChip(selected = supportsJson, onClick = { supportsJson = !supportsJson }, label = { Text("JSON") })
-                    FilterChip(selected = supportsVision, onClick = { supportsVision = !supportsVision }, label = { Text("Vision") })
-                    FilterChip(selected = supportsTools, onClick = { supportsTools = !supportsTools }, label = { Text("Tools") })
+                    FilterChip(
+                        selected = supportsJson,
+                        onClick = { supportsJson = !supportsJson },
+                        label = { Text("JSON") }
+                    )
                 }
+                Text(
+                    text = AppStrings.get(lang, "ai_zero_cost_guard_note"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         },
         confirmButton = {
-            Button(onClick = { onSave(modelId, displayName, supportsVision, supportsJson, supportsTools) }) {
+            Button(onClick = { onSave(modelId, displayName, supportsJson) }) {
                 Text(AppStrings.get(lang, "add_task"))
             }
         },
@@ -788,7 +839,7 @@ private fun AddCustomProviderDialog(
 
                 Text(AppStrings.get(lang, "ai_api_format_label"), style = MaterialTheme.typography.labelMedium)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ApiFormat.entries.forEach { fmt ->
+                    ProviderSecurityValidator.supportedCustomFormats().forEach { fmt ->
                         FilterChip(
                             selected = apiFormat == fmt,
                             onClick = { apiFormat = fmt },

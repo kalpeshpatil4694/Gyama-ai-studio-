@@ -148,7 +148,8 @@ object AppStrings {
         "quota_empty_desc" to "GYAMA बनावट कोटा आकडेवारी दाखवत नाही. Settings मध्ये मोफत AI प्रदाता जोडल्यावर प्रत्यक्ष विनंत्या, टोकन्स आणि रेट-लिमिट येथे दिसतील.",
 
         // Files & Deliverables
-        "export_json_backup" to "संपूर्ण JSON बॅकअप तयार करा",
+        "export_json_backup" to "प्रोजेक्ट्स व कार्ये बॅकअप (JSON) एक्सपोर्ट करा",
+        "backup_scope_notice" to "हा बॅकअप फक्त प्रोजेक्ट्स आणि कार्ये समाविष्ट करतो. AI प्रदाता सेटिंग्ज, चॅट इतिहास आणि एन्क्रिप्टेड API Keys यात कधीही निर्यात केल्या जात नाहीत.",
         "no_files_title" to "अद्याप कोणत्याही एक्सपोर्ट फाईल्स नाहीत",
         "no_files_desc" to "तुमच्या प्रोजेक्ट्सचा JSON बॅकअप किंवा Markdown स्पेक तयार करण्यासाठी वरील बटण वापरा.",
 
@@ -247,7 +248,26 @@ object AppStrings {
         "task_planning" to "प्रोजेक्ट नियोजन",
         "task_requirements" to "आवश्यकता मसुदा",
         "task_summary" to "सारांश",
-        "task_marathi" to "मराठी सहाय्य"
+        "task_marathi" to "मराठी सहाय्य",
+
+        // Security & Zero-Cost Policy Hardening
+        "operation_failed" to "क्रिया पूर्ण करताना त्रुटी आली. कृपया पुन्हा प्रयत्न करा.",
+        "ai_operation_failed" to "AI विनंती किंवा सेटिंग अद्ययावत करताना त्रुटी आली.",
+        "err_secure_storage_unavailable" to "या डिव्हाइसवर Android EncryptedSharedPreferences उपलब्ध नाही. सुरक्षेसाठी API Keys साध्या टेक्स्टमध्ये कधीही जतन केल्या जात नाहीत.",
+        "err_provider_protocol_unsupported" to "हा API प्रोटोकॉल अद्याप समर्थित नाही. फक्त OpenAI-compatible किंवा Gemini-compatible निवडा.",
+        "err_provider_dns_failed" to "होस्टचे DNS पत्ते पडताळता आले नाहीत किंवा ते खाजगी नेटवर्कवर निर्देशित करतात.",
+        "err_provider_redirect_blocked" to "सुरक्षेसाठी HTTP रीडायरेक्ट अवरोधित आहेत.",
+        "ai_capability_unsupported" to "निवडलेले मॉडेल किंवा अ‍ॅप क्षमता (Vision/Tools) अद्याप कार्यान्वित नाही.",
+        "ai_test_free_inference" to "मोफत चाचणी (1 टोकन)",
+        "ai_inference_test_success" to "मोफत मॉडेल चाचणी यशस्वी!",
+        "ai_inference_test_failed" to "मोफत मॉडेल चाचणी अयशस्वी",
+        "ai_model_added_unverified" to "मॉडेल जोडले गेले, परंतु त्याची मोफत स्थिती पडताळलेली नाही — शून्य-खर्च धोरणानुसार स्वयंचलित राउटिंगपासून अवरोधित राहील.",
+        "ai_missing_secret_warning" to "एन्क्रिप्टेड की गहाळ आहे — कृपया पुन्हा प्रविष्ट करा किंवा काढून टाका.",
+        "ai_verified_free_badge" to "पडताळलेले मोफत (ZERO-COST)",
+        "ai_unverified_blocked_badge" to "किंमत अज्ञात — अवरोधित",
+        "ai_paid_blocked_badge" to "सशुल्क — अवरोधित",
+        "ai_target_preview_prefix" to "सक्रिय लक्ष्य:",
+        "ai_zero_cost_guard_note" to "कठोर शून्य-खर्च धोरण: फक्त पडताळलेली मोफत मॉडेल्स (isFreeVerified=true) आपोआप निवडली जातात; सशुल्क किंवा अज्ञात-खर्च मॉडेल्स अवरोधित आहेत."
     )
 
     private val en = mapOf(
@@ -355,9 +375,10 @@ object AppStrings {
         "quota_empty_desc" to "GYAMA never shows fabricated quota numbers. Configure a free AI provider in Settings to track real local request counts, provider-reported tokens, and live rate-limit headers.",
 
         // Files & Deliverables
-        "export_json_backup" to "Export Full JSON Backup",
+        "export_json_backup" to "Export Projects & Tasks Backup (JSON)",
+        "backup_scope_notice" to "This JSON backup exports Projects & Tasks only. AI provider configs, chat history, and encrypted API keys are never exported.",
         "no_files_title" to "No exported files yet",
-        "no_files_desc" to "Use the action above to generate a local JSON backup or export a project Markdown specification.",
+        "no_files_desc" to "Use the action above to generate a local Projects & Tasks JSON backup or export a project Markdown specification.",
 
         // Notifications
         "mark_all_read" to "Mark All Read",
@@ -454,6 +475,25 @@ object AppStrings {
         "task_planning" to "Project Planning",
         "task_requirements" to "Requirements",
         "task_summary" to "Summary",
-        "task_marathi" to "Marathi Assist"
+        "task_marathi" to "Marathi Assist",
+
+        // Security & Zero-Cost Policy Hardening
+        "operation_failed" to "Operation failed. Please try again.",
+        "ai_operation_failed" to "Failed to complete AI configuration or request.",
+        "err_secure_storage_unavailable" to "Encrypted key storage (Android Keystore) is unavailable on this device. GYAMA refuses to store API keys in plaintext.",
+        "err_provider_protocol_unsupported" to "This API protocol is not implemented. Choose OpenAI-compatible or Gemini-compatible.",
+        "err_provider_dns_failed" to "Host DNS could not be verified or resolved to a private/blocked network.",
+        "err_provider_redirect_blocked" to "HTTP redirects are blocked for security.",
+        "ai_capability_unsupported" to "Requested capability (Vision/Tools) is not implemented in this version.",
+        "ai_test_free_inference" to "Test Free Inference",
+        "ai_inference_test_success" to "Verified-free inference succeeded!",
+        "ai_inference_test_failed" to "Free inference test failed",
+        "ai_model_added_unverified" to "Model saved as UNKNOWN COST — blocked from automatic routing under the strict zero-cost policy.",
+        "ai_missing_secret_warning" to "Encrypted secret missing on device — re-enter or delete this key.",
+        "ai_verified_free_badge" to "VERIFIED FREE (ZERO-COST)",
+        "ai_unverified_blocked_badge" to "UNKNOWN COST — BLOCKED",
+        "ai_paid_blocked_badge" to "PAID — BLOCKED",
+        "ai_target_preview_prefix" to "Active Target:",
+        "ai_zero_cost_guard_note" to "Strict Zero-Cost Policy: Only explicitly verified free models are eligible for automatic routing. Paid and unknown-cost models are blocked."
     )
 }

@@ -8,7 +8,8 @@ import com.gyama.app.data.local.entity.AiProviderEntity
 data class RoutingCandidate(
     val provider: AiProviderEntity,
     val key: AiApiKeyEntity,
-    val model: AiModelEntity
+    val model: AiModelEntity,
+    val costClassification: CostClassification
 )
 
 data class RoutingAttemptFailure(
@@ -27,6 +28,7 @@ sealed interface AiRoutingOutcome {
         val usedProvider: AiProviderEntity,
         val usedKey: AiApiKeyEntity,
         val usedModel: AiModelEntity,
+        val costClassification: CostClassification,
         val failedAttempts: List<RoutingAttemptFailure> = emptyList()
     ) : AiRoutingOutcome
 
@@ -38,32 +40,34 @@ sealed interface AiRoutingOutcome {
 }
 
 /**
- * Zero-Cost Multi-Provider Routing & Automatic Fallback Engine.
+ * Strict Zero-Cost Multi-Provider & Multi-Model Routing & Fallback Engine.
  *
- * Strict Zero-Cost Policy:
- * - Never routes to PAID_ONLY providers.
- * - Never routes to UNKNOWN cost custom providers unless explicitly approved by the Founder.
- * - Skips disabled, paused, or protocol-unsupported providers.
- * - Automatically falls back across multiple API keys and priority-ordered providers on
- *   rate limits (429), quota exhaustion, invalid keys, or transient errors.
+ * STRICT ZERO-COST POLICY:
+ * 1. Only models explicitly verified as free (`isFreeVerified == true` AND passing
+ *    `FreeCostPolicyValidator.evaluate`) are eligible for automatic routing.
+ * 2. `PAID_ONLY` and `UNKNOWN_COST` providers/models are ALWAYS blocked from automatic routing.
+ * 3. OpenRouter models MUST end with `:free`.
+ * 4. Multi-model and multi-provider fallback tries other eligible verified-free models/providers
+ *    when a model or provider fails, capped at [MAX_ROUTING_ATTEMPTS] to prevent endless retries.
+ * 5. Never falls back to any paid or unverified model.
+ * 6. Never selects a model for an unimplemented capability (Vision, Tools).
  */
 class AiRoutingEngine(
     private val adapterRegistry: ProviderAdapterRegistry,
-    private val apiKeyManager: ApiKeyManager
+    private val apiKeyManager: ApiKeyManager,
+    private val maxAttempts: Int = MAX_ROUTING_ATTEMPTS
 ) {
 
     fun isProviderEligibleForZeroCost(provider: AiProviderEntity): Boolean {
         if (!provider.isEnabled || provider.isManuallyPaused) return false
         if (!ProviderSecurityValidator.isProtocolSupportedForExecution(provider.apiFormat)) return false
-        return when (provider.freeTierStatus) {
-            FreeTierStatus.FREE_VERIFIED,
-            FreeTierStatus.FREE_LIMITED -> true
-            FreeTierStatus.UNKNOWN -> provider.allowUnknownCostApproval
-            FreeTierStatus.PAID_ONLY,
-            FreeTierStatus.DISABLED,
-            FreeTierStatus.QUOTA_EXHAUSTED,
-            FreeTierStatus.PROVIDER_UNAVAILABLE -> false
-        }
+        return provider.freeTierStatus == FreeTierStatus.FREE_VERIFIED ||
+            provider.freeTierStatus == FreeTierStatus.FREE_LIMITED
+    }
+
+    fun isModelEligibleForZeroCost(provider: AiProviderEntity, model: AiModelEntity): Boolean {
+        if (!model.isEnabled) return false
+        return FreeCostPolicyValidator.evaluate(provider, model).eligibleForAutoRouting
     }
 
     fun buildCandidates(
@@ -74,6 +78,10 @@ class AiRoutingEngine(
         preferredProviderId: String? = null,
         preferredModelId: String? = null
     ): List<RoutingCandidate> {
+        if (!apiKeyManager.isSecureStorageAvailable()) return emptyList()
+        // Reject unimplemented capabilities immediately so routing never pretends they work
+        if (request.requireVision || request.requireTools) return emptyList()
+
         val eligibleProviders = providers
             .filter { isProviderEligibleForZeroCost(it) }
             .sortedWith(
@@ -92,33 +100,41 @@ class AiRoutingEngine(
             }
             if (providerKeys.isEmpty()) continue
 
-            val providerModels = models
+            val verifiedFreeModels = models
                 .filter { it.providerId == provider.id && it.isEnabled }
-                .filter { model ->
+                .mapNotNull { model ->
+                    val eval = FreeCostPolicyValidator.evaluate(provider, model)
+                    if (!eval.eligibleForAutoRouting) null else model to eval.classification
+                }
+                .filter { (model, _) ->
                     (!request.requireJsonMode || model.supportsJsonMode) &&
                         (!request.requireVision || model.supportsVision) &&
                         (!request.requireTools || model.supportsTools)
                 }
                 .sortedWith(
-                    compareByDescending<AiModelEntity> {
-                        provider.id == preferredProviderId && it.modelId == preferredModelId
+                    compareByDescending<Pair<AiModelEntity, CostClassification>> { (m, _) ->
+                        provider.id == preferredProviderId && m.modelId == preferredModelId
                     }
-                        .thenByDescending { it.isDefault }
-                        .thenByDescending { it.isFreeVerified }
-                        .thenBy { it.displayName }
+                        .thenByDescending { (m, _) -> m.isDefault }
+                        .thenBy { (m, _) -> m.displayName }
                 )
 
-            val selectedModel = providerModels.firstOrNull() ?: continue
-            for (key in providerKeys) {
-                candidates += RoutingCandidate(
-                    provider = provider,
-                    key = key,
-                    model = selectedModel
-                )
+            if (verifiedFreeModels.isEmpty()) continue
+
+            // Add multi-model + multi-key verified-free candidates for safe fallback
+            for ((model, classification) in verifiedFreeModels) {
+                for (key in providerKeys) {
+                    candidates += RoutingCandidate(
+                        provider = provider,
+                        key = key,
+                        model = model,
+                        costClassification = classification
+                    )
+                }
             }
         }
 
-        return candidates
+        return candidates.take(maxAttempts)
     }
 
     suspend fun routeAndExecute(
@@ -129,6 +145,20 @@ class AiRoutingEngine(
         preferredProviderId: String? = null,
         preferredModelId: String? = null
     ): AiRoutingOutcome {
+        if (!apiKeyManager.isSecureStorageAvailable()) {
+            return AiRoutingOutcome.Failure(
+                errorKey = "err_secure_storage_unavailable",
+                detailMessage = "Encrypted API key storage is unavailable on this device. Cannot read API keys safely."
+            )
+        }
+
+        if (request.requireVision || request.requireTools) {
+            return AiRoutingOutcome.Failure(
+                errorKey = "ai_capability_unsupported",
+                detailMessage = "Requested capability (Vision or Tools) is not implemented in GYAMA."
+            )
+        }
+
         val candidates = buildCandidates(
             providers = providers,
             keys = keys,
@@ -141,13 +171,23 @@ class AiRoutingEngine(
         if (candidates.isEmpty()) {
             return AiRoutingOutcome.Failure(
                 errorKey = "ai_no_ready_provider",
-                detailMessage = "No enabled free-tier AI provider with an active API key and model is configured."
+                detailMessage = "No enabled, verified-free AI provider/model with a stored encrypted API key is available. Paid and unknown-cost models are blocked by Zero-Cost Policy."
             )
         }
 
         val failures = mutableListOf<RoutingAttemptFailure>()
+        val skippedInvalidKeys = mutableSetOf<String>()
+        val skippedRateLimitedProviders = mutableSetOf<String>()
 
         for (candidate in candidates) {
+            // Avoid wasting calls on a key that already returned 401/403 or a provider that is rate-limited
+            if (candidate.key.id in skippedInvalidKeys) continue
+            if (candidate.provider.id in skippedRateLimitedProviders) continue
+
+            // Re-verify zero-cost invariant right before network execution
+            val costCheck = FreeCostPolicyValidator.evaluate(candidate.provider, candidate.model)
+            if (!costCheck.eligibleForAutoRouting) continue
+
             val secret = apiKeyManager.getSecretForTransport(candidate.key.id) ?: continue
             val adapter = adapterRegistry.adapterFor(candidate.provider.apiFormat)
             val result = adapter.sendChat(
@@ -162,18 +202,25 @@ class AiRoutingEngine(
                     usedProvider = candidate.provider,
                     usedKey = candidate.key,
                     usedModel = candidate.model,
+                    costClassification = candidate.costClassification,
                     failedAttempts = failures
                 )
             } else {
                 val ex = result.exceptionOrNull()
                 val aiEx = ex as? AiProviderException
+                val status = aiEx?.healthStatus ?: ProviderHealthStatus.NETWORK_ERROR
+                if (status == ProviderHealthStatus.INVALID_KEY) {
+                    skippedInvalidKeys += candidate.key.id
+                } else if (status == ProviderHealthStatus.RATE_LIMITED || status == ProviderHealthStatus.QUOTA_EXHAUSTED) {
+                    skippedRateLimitedProviders += candidate.provider.id
+                }
                 failures += RoutingAttemptFailure(
                     providerId = candidate.provider.id,
                     providerName = candidate.provider.displayName,
                     keyId = candidate.key.id,
                     modelId = candidate.model.modelId,
-                    status = aiEx?.healthStatus ?: ProviderHealthStatus.NETWORK_ERROR,
-                    reason = ex?.message ?: "Unknown provider error",
+                    status = status,
+                    reason = ApiKeyManager.redactSecrets(ex?.message ?: "Unknown provider error", secret),
                     quotaHeader = aiEx?.quotaHeader
                 )
             }
@@ -182,8 +229,12 @@ class AiRoutingEngine(
         val summary = failures.joinToString(" | ") { "${it.providerName} (${it.modelId}): ${it.reason}" }
         return AiRoutingOutcome.Failure(
             errorKey = "ai_all_providers_failed",
-            detailMessage = summary.ifBlank { "All configured AI providers failed." },
+            detailMessage = summary.ifBlank { "All eligible verified-free AI models failed or reached free quotas. No paid fallback was attempted." },
             failedAttempts = failures
         )
+    }
+
+    companion object {
+        const val MAX_ROUTING_ATTEMPTS = 6
     }
 }

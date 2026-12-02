@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
+    <!-- Exclude encrypted API key storage and any legacy fallback preference file -->
     <exclude domain="sharedpref" path="gyama_secure_prefs.xml" />
+    <exclude domain="sharedpref" path="gyama_private_prefs.xml" />
 </full-backup-content>

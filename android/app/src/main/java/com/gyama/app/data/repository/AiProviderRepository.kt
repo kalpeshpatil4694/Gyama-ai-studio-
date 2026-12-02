@@ -10,6 +10,9 @@ import com.gyama.app.core.ai.AiTaskType
 import com.gyama.app.core.ai.ApiFormat
 import com.gyama.app.core.ai.AuthType
 import com.gyama.app.core.ai.BuiltInProviderCatalog
+import com.gyama.app.core.ai.ConnectionCheckStage
+import com.gyama.app.core.ai.CostClassification
+import com.gyama.app.core.ai.FreeCostPolicyValidator
 import com.gyama.app.core.ai.FreeTierStatus
 import com.gyama.app.core.ai.HealthCheckResult
 import com.gyama.app.core.ai.ProviderAdapterRegistry
@@ -29,19 +32,45 @@ import java.util.UUID
 data class AiProviderBundle(
     val provider: AiProviderEntity,
     val keys: List<AiApiKeyEntity>,
-    val models: List<AiModelEntity>
+    val models: List<AiModelEntity>,
+    val verifiedSecretKeyIds: Set<String> = emptySet(),
+    val isSecureStorageAvailable: Boolean = true
 ) {
-    val activeKeyCount: Int get() = keys.count { it.isEnabled }
-    val enabledModelCount: Int get() = models.count { it.isEnabled }
-    val defaultModel: AiModelEntity? get() = models.firstOrNull { it.isDefault && it.isEnabled } ?: models.firstOrNull { it.isEnabled }
+    val activeKeyCount: Int
+        get() = keys.count { it.isEnabled && it.id in verifiedSecretKeyIds }
+
+    val missingSecretKeyCount: Int
+        get() = keys.count { it.isEnabled && it.id !in verifiedSecretKeyIds }
+
+    val enabledModelCount: Int
+        get() = models.count { it.isEnabled }
+
+    val verifiedFreeModelCount: Int
+        get() = models.count { it.isEnabled && FreeCostPolicyValidator.evaluate(provider, it).eligibleForAutoRouting }
+
+    val defaultModel: AiModelEntity?
+        get() = models.firstOrNull {
+            it.isDefault && it.isEnabled && FreeCostPolicyValidator.evaluate(provider, it).eligibleForAutoRouting
+        } ?: models.firstOrNull {
+            it.isEnabled && FreeCostPolicyValidator.evaluate(provider, it).eligibleForAutoRouting
+        }
+
+    val defaultModelCostClassification: CostClassification
+        get() = defaultModel?.let { FreeCostPolicyValidator.evaluate(provider, it).classification }
+            ?: if (provider.freeTierStatus == FreeTierStatus.PAID_ONLY) CostClassification.PAID_ONLY
+            else CostClassification.UNKNOWN_COST
+
+    /**
+     * Strict readiness check: requires available encrypted storage, at least one enabled key
+     * with an ACTUAL stored secret in encrypted storage, and at least one verified-free model.
+     */
     val isReadyForRequests: Boolean
-        get() = provider.isEnabled &&
+        get() = isSecureStorageAvailable &&
+            provider.isEnabled &&
             !provider.isManuallyPaused &&
+            ProviderSecurityValidator.isProtocolSupportedForExecution(provider.apiFormat) &&
             activeKeyCount > 0 &&
-            enabledModelCount > 0 &&
-            (provider.freeTierStatus == FreeTierStatus.FREE_VERIFIED ||
-                provider.freeTierStatus == FreeTierStatus.FREE_LIMITED ||
-                (provider.freeTierStatus == FreeTierStatus.UNKNOWN && provider.allowUnknownCostApproval))
+            verifiedFreeModelCount > 0
 }
 
 data class CustomProviderInput(
@@ -70,18 +99,29 @@ class AiProviderRepository(
     private val knowledgeDao = db.operationalKnowledgeDao()
     private val routingEngine = AiRoutingEngine(adapterRegistry, apiKeyManager)
 
+    fun isSecureStorageAvailable(): Boolean = apiKeyManager.isSecureStorageAvailable()
+
     fun observeProviderBundles(): Flow<List<AiProviderBundle>> = combine(
         providerDao.observeAllProviders(),
         keyDao.observeAllKeys(),
         modelDao.observeAllModels()
     ) { providers, keys, models ->
+        val storageOk = apiKeyManager.isSecureStorageAvailable()
         val keysByProvider = keys.groupBy { it.providerId }
         val modelsByProvider = models.groupBy { it.providerId }
         providers.map { provider ->
+            val pKeys = keysByProvider[provider.id].orEmpty()
+            val verifiedKeyIds = if (storageOk) {
+                pKeys.filter { apiKeyManager.hasKey(it.id) }.map { it.id }.toSet()
+            } else {
+                emptySet()
+            }
             AiProviderBundle(
                 provider = provider,
-                keys = keysByProvider[provider.id].orEmpty(),
-                models = modelsByProvider[provider.id].orEmpty()
+                keys = pKeys,
+                models = modelsByProvider[provider.id].orEmpty(),
+                verifiedSecretKeyIds = verifiedKeyIds,
+                isSecureStorageAvailable = storageOk
             )
         }
     }
@@ -109,14 +149,12 @@ class AiProviderRepository(
             format = input.apiFormat,
             modelId = input.initialModelId,
             customHeaders = parsedHeaders,
-            modelsEndpoint = input.modelsEndpoint
+            modelsEndpoint = input.modelsEndpoint,
+            authType = input.authType,
+            customAuthHeaderName = input.customAuthHeaderName
         )
         if (!validation.isValid) {
             return Result.failure(IllegalArgumentException(validation.errorKey ?: "err_provider_url_invalid"))
-        }
-
-        if (input.authType == AuthType.CUSTOM_HEADER && input.customAuthHeaderName.trim().isEmpty()) {
-            return Result.failure(IllegalArgumentException("err_provider_header_invalid"))
         }
 
         val id = "custom_${UUID.randomUUID().toString().take(8)}"
@@ -136,7 +174,7 @@ class AiProviderRepository(
             nonSecretHeadersJson = AdapterCommon.serializeNonSecretHeaders(parsedHeaders),
             supportsModelDiscovery = input.supportsModelDiscovery && input.modelsEndpoint.isNotBlank(),
             freeTierStatus = FreeTierStatus.UNKNOWN,
-            freeQuotaDocs = "User-added custom provider. Verify free-tier limits directly with this provider.",
+            freeQuotaDocs = "Custom provider: cost cannot be verified automatically and is blocked from auto-routing under Zero-Cost Policy.",
             rateLimitDocs = "Check provider documentation for rate limits.",
             lastVerifiedDate = BuiltInProviderCatalog.LAST_VERIFIED_DATE,
             isEnabled = true,
@@ -149,9 +187,11 @@ class AiProviderRepository(
                 providerId = id,
                 modelId = input.initialModelId.trim(),
                 displayName = input.initialModelId.trim(),
-                supportsJsonMode = input.apiFormat != ApiFormat.CUSTOM_ADAPTER,
+                supportsJsonMode = true,
+                supportsVision = false,
+                supportsTools = false,
                 supportsStreaming = false,
-                isFreeVerified = false,
+                isFreeVerified = false, // Custom providers are NEVER verified free automatically
                 isEnabled = true,
                 isDefault = true,
                 isDiscovered = false
@@ -231,22 +271,42 @@ class AiProviderRepository(
         keyDao.deleteKey(key)
     }
 
+    /**
+     * Adds a manually entered Model ID. Applies the exact same FreeCostPolicyValidator
+     * checks as catalog and discovered models so unverified/paid IDs are never marked free.
+     */
     suspend fun addManualModel(
         providerId: String,
         modelId: String,
         displayName: String = "",
-        supportsVision: Boolean = false,
-        supportsJson: Boolean = true,
-        supportsTools: Boolean = false
-    ): Result<Unit> {
+        supportsJson: Boolean = true
+    ): Result<Boolean> {
         val cleanId = modelId.trim()
         if (cleanId.isEmpty() || cleanId.length > 160) {
             return Result.failure(IllegalArgumentException("err_model_id_required"))
         }
+        val provider = providerDao.getProviderById(providerId)
+            ?: return Result.failure(IllegalArgumentException("err_provider_url_invalid"))
+
+        val isFreeVerified = FreeCostPolicyValidator.isKnownVerifiedFreeModel(
+            providerId = provider.id,
+            baseUrl = provider.baseUrl,
+            modelId = cleanId,
+            isBuiltIn = provider.isBuiltIn
+        )
+
         val existing = modelDao.findByProviderAndModelId(providerId, cleanId)
         if (existing != null) {
-            modelDao.updateModel(existing.copy(isEnabled = true))
-            return Result.success(Unit)
+            modelDao.updateModel(
+                existing.copy(
+                    isEnabled = true,
+                    isFreeVerified = isFreeVerified,
+                    supportsVision = false,
+                    supportsTools = false,
+                    supportsStreaming = false
+                )
+            )
+            return Result.success(isFreeVerified)
         }
         val currentModels = modelDao.getModelsForProvider(providerId)
         modelDao.insertModelIfAbsent(
@@ -255,14 +315,16 @@ class AiProviderRepository(
                 modelId = cleanId,
                 displayName = displayName.trim().ifEmpty { cleanId },
                 supportsJsonMode = supportsJson,
-                supportsVision = supportsVision,
-                supportsTools = supportsTools,
+                supportsVision = false,
+                supportsTools = false,
+                supportsStreaming = false,
+                isFreeVerified = isFreeVerified,
                 isEnabled = true,
-                isDefault = currentModels.none { it.isDefault },
+                isDefault = isFreeVerified && currentModels.none { it.isDefault },
                 isDiscovered = false
             )
         )
-        return Result.success(Unit)
+        return Result.success(isFreeVerified)
     }
 
     suspend fun toggleModelEnabled(model: AiModelEntity, enabled: Boolean) {
@@ -279,6 +341,13 @@ class AiProviderRepository(
     }
 
     suspend fun testProviderConnection(providerId: String, specificKeyId: String? = null): HealthCheckResult {
+        if (!apiKeyManager.isSecureStorageAvailable()) {
+            return HealthCheckResult(
+                status = ProviderHealthStatus.UNKNOWN_STATUS,
+                message = "Encrypted key storage is unavailable on this device.",
+                stage = ConnectionCheckStage.FAILED
+            )
+        }
         val provider = providerDao.getProviderById(providerId)
             ?: return HealthCheckResult(ProviderHealthStatus.UNKNOWN_STATUS, "Provider not found.")
 
@@ -296,39 +365,96 @@ class AiProviderRepository(
                     lastError = "No API key added."
                 )
             )
-            return HealthCheckResult(ProviderHealthStatus.NOT_CONNECTED, "Add an API key first to test connection.")
+            return HealthCheckResult(
+                status = ProviderHealthStatus.NOT_CONNECTED,
+                message = "Add an API key first to test connection.",
+                stage = ConnectionCheckStage.CONFIG_VALID,
+                configValid = true
+            )
         }
 
         val secret = apiKeyManager.getSecretForTransport(targetKey.id)
-            ?: return HealthCheckResult(ProviderHealthStatus.INVALID_KEY, "Encrypted key not found. Please re-enter the key.")
-
-        val models = modelDao.getModelsForProvider(providerId)
-        val testModelId = models.firstOrNull { it.isDefault && it.isEnabled }?.modelId
-            ?: models.firstOrNull { it.isEnabled }?.modelId
+            ?: return HealthCheckResult(
+                status = ProviderHealthStatus.INVALID_KEY,
+                message = "Stored encrypted secret is missing for '${targetKey.nickname}'. Please re-enter or delete this key.",
+                stage = ConnectionCheckStage.FAILED,
+                configValid = true
+            )
 
         val adapter = adapterRegistry.adapterFor(provider.apiFormat)
-        val result = adapter.testConnection(provider, secret, testModelId)
+        val result = adapter.testConnection(provider, secret)
         val now = System.currentTimeMillis()
+        val safeMsg = ApiKeyManager.redactSecrets(result.message, secret)
 
         keyDao.updateKey(
             targetKey.copy(
                 healthStatus = result.status,
-                lastSuccessAt = if (result.status == ProviderHealthStatus.CONNECTED) now else targetKey.lastSuccessAt,
-                lastError = if (result.status == ProviderHealthStatus.CONNECTED) null else result.message
+                lastSuccessAt = if (result.credentialsAccepted) now else targetKey.lastSuccessAt,
+                lastError = if (result.credentialsAccepted) null else safeMsg
             )
         )
         providerDao.updateProvider(
             provider.copy(
                 healthStatus = result.status,
                 providerReportedQuota = result.quotaHeader ?: provider.providerReportedQuota,
-                lastSuccessAt = if (result.status == ProviderHealthStatus.CONNECTED) now else provider.lastSuccessAt,
-                lastError = if (result.status == ProviderHealthStatus.CONNECTED) null else result.message
+                lastSuccessAt = if (result.credentialsAccepted) now else provider.lastSuccessAt,
+                lastError = if (result.credentialsAccepted) null else safeMsg
             )
         )
-        return result
+        return result.copy(message = safeMsg)
+    }
+
+    suspend fun testFreeInference(providerId: String): HealthCheckResult {
+        if (!apiKeyManager.isSecureStorageAvailable()) {
+            return HealthCheckResult(
+                status = ProviderHealthStatus.UNKNOWN_STATUS,
+                message = "Encrypted key storage is unavailable on this device.",
+                stage = ConnectionCheckStage.FAILED
+            )
+        }
+        val provider = providerDao.getProviderById(providerId)
+            ?: return HealthCheckResult(ProviderHealthStatus.UNKNOWN_STATUS, "Provider not found.")
+
+        val keys = keyDao.getKeysForProvider(providerId)
+        val targetKey = keys.firstOrNull { it.isEnabled && apiKeyManager.hasKey(it.id) }
+            ?: return HealthCheckResult(ProviderHealthStatus.NOT_CONNECTED, "No active encrypted API key found.")
+
+        val secret = apiKeyManager.getSecretForTransport(targetKey.id)
+            ?: return HealthCheckResult(ProviderHealthStatus.INVALID_KEY, "Stored encrypted secret is missing.")
+
+        val models = modelDao.getModelsForProvider(providerId)
+        val freeModel = models.firstOrNull {
+            it.isDefault && it.isEnabled && FreeCostPolicyValidator.evaluate(provider, it).eligibleForAutoRouting
+        } ?: models.firstOrNull {
+            it.isEnabled && FreeCostPolicyValidator.evaluate(provider, it).eligibleForAutoRouting
+        } ?: return HealthCheckResult(
+            status = ProviderHealthStatus.MODEL_UNAVAILABLE,
+            message = "No verified-free model is enabled for ${provider.displayName}. Unknown-cost or paid inference tests are blocked.",
+            stage = ConnectionCheckStage.FAILED,
+            configValid = true
+        )
+
+        val adapter = adapterRegistry.adapterFor(provider.apiFormat)
+        val result = adapter.testFreeInference(provider, secret, freeModel)
+        val now = System.currentTimeMillis()
+        val safeMsg = ApiKeyManager.redactSecrets(result.message, secret)
+
+        providerDao.updateProvider(
+            provider.copy(
+                healthStatus = result.status,
+                providerReportedQuota = result.quotaHeader ?: provider.providerReportedQuota,
+                lastSuccessAt = if (result.inferenceSucceeded) now else provider.lastSuccessAt,
+                lastError = if (result.inferenceSucceeded) null else safeMsg
+            )
+        )
+        modelDao.updateModel(freeModel.copy(lastTestStatus = result.status))
+        return result.copy(message = safeMsg)
     }
 
     suspend fun discoverModelsForProvider(providerId: String): Result<Int> {
+        if (!apiKeyManager.isSecureStorageAvailable()) {
+            return Result.failure(IllegalStateException("err_secure_storage_unavailable"))
+        }
         val provider = providerDao.getProviderById(providerId)
             ?: return Result.failure(IllegalArgumentException("Provider not found"))
 
@@ -355,12 +481,12 @@ class AiProviderRepository(
                                 displayName = item.displayName,
                                 contextWindow = item.contextWindow,
                                 supportsJsonMode = item.supportsJsonMode,
-                                supportsVision = item.supportsVision,
-                                supportsTools = item.supportsTools,
-                                supportsStreaming = item.supportsStreaming,
+                                supportsVision = false,
+                                supportsTools = false,
+                                supportsStreaming = false,
                                 isFreeVerified = item.isFreeVerified,
-                                isEnabled = idx < 6, // keep list tidy; user can toggle any discovered model
-                                isDefault = !hasDefault && idx == 0,
+                                isEnabled = item.isFreeVerified && idx < 6,
+                                isDefault = !hasDefault && item.isFreeVerified && idx == 0,
                                 isDiscovered = true,
                                 lastTestStatus = ProviderHealthStatus.CONNECTED
                             )
@@ -379,13 +505,14 @@ class AiProviderRepository(
             },
             onFailure = { ex ->
                 val aiEx = ex as? AiProviderException
+                val safeMsg = ApiKeyManager.redactSecrets(ex.message ?: "Model discovery failed.", secret)
                 providerDao.updateProvider(
                     provider.copy(
                         healthStatus = aiEx?.healthStatus ?: ProviderHealthStatus.UNKNOWN_STATUS,
-                        lastError = ex.message
+                        lastError = safeMsg
                     )
                 )
-                Result.failure(ex)
+                Result.failure(IllegalStateException(safeMsg))
             }
         )
     }
@@ -401,7 +528,11 @@ class AiProviderRepository(
             return AiRoutingOutcome.Failure("ai_empty_prompt", "Prompt cannot be empty.")
         }
 
-        // Persist user message immediately
+        val providers = providerDao.getAllProvidersSnapshot()
+        val allKeys = providers.flatMap { keyDao.getKeysForProvider(it.id) }
+        val allModels = modelDao.getAllModelsSnapshot()
+
+        // Persist user message
         chatDao.insertMessage(
             AiChatMessageEntity(
                 role = "USER",
@@ -421,10 +552,6 @@ class AiProviderRepository(
                 )
             }
 
-        val providers = providerDao.getAllProvidersSnapshot()
-        val allKeys = providers.flatMap { keyDao.getKeysForProvider(it.id) }
-        val allModels = modelDao.getAllModelsSnapshot()
-
         val outcome = routingEngine.routeAndExecute(
             providers = providers,
             keys = allKeys,
@@ -441,7 +568,6 @@ class AiProviderRepository(
         val now = System.currentTimeMillis()
         when (outcome) {
             is AiRoutingOutcome.Success -> {
-                // Record any fallback failures honestly
                 outcome.failedAttempts.forEach { fail ->
                     providerDao.getProviderById(fail.providerId)?.let { p ->
                         providerDao.updateProvider(
@@ -465,7 +591,6 @@ class AiProviderRepository(
                     )
                 }
 
-                // Update winning provider & key stats
                 providerDao.updateProvider(
                     outcome.usedProvider.copy(
                         healthStatus = ProviderHealthStatus.CONNECTED,
@@ -485,7 +610,6 @@ class AiProviderRepository(
                 )
                 modelDao.updateModel(outcome.usedModel.copy(lastTestStatus = ProviderHealthStatus.CONNECTED))
 
-                // Persist assistant reply
                 chatDao.insertMessage(
                     AiChatMessageEntity(
                         role = "ASSISTANT",
@@ -498,7 +622,6 @@ class AiProviderRepository(
                     )
                 )
 
-                // Record operational knowledge
                 knowledgeDao.insert(
                     OperationalKnowledgeEntity(
                         providerId = outcome.response.providerId,
@@ -506,7 +629,7 @@ class AiProviderRepository(
                         modelId = outcome.response.modelId,
                         taskType = taskType,
                         succeeded = true,
-                        summary = "Succeeded for ${taskType.name} via ${outcome.response.providerName} (${outcome.response.modelId})"
+                        summary = "Succeeded [${outcome.costClassification.name}] for ${taskType.name} via ${outcome.response.providerName} (${outcome.response.modelId})"
                     )
                 )
             }
@@ -531,7 +654,7 @@ class AiProviderRepository(
                             modelId = fail.modelId,
                             taskType = taskType,
                             succeeded = false,
-                            summary = "Failed for ${taskType.name} on ${fail.providerName}",
+                            summary = "Failed for ${taskType.name} on ${fail.providerName}/${fail.modelId}",
                             failureReason = fail.reason
                         )
                     )

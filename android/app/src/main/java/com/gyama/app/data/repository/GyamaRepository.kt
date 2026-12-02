@@ -129,20 +129,27 @@ class GyamaRepository(
                 updatedAt = now
             )
         )
-        recalculateProjectStatus(project)
+        recalculateProjectStatus(project.id)
     }
 
     suspend fun updateTaskStatus(project: ProjectEntity, task: TaskEntity, newStatus: TaskStatus) {
         val now = System.currentTimeMillis()
-        taskDao.updateTask(task.copy(status = newStatus, updatedAt = now))
-        recalculateProjectStatus(project)
-        if (newStatus == TaskStatus.DONE) {
+        val persistedTask = taskDao.getTaskById(task.id) ?: task
+        val previousStatus = persistedTask.status
+        if (previousStatus == newStatus) {
+            // Avoid redundant updates and duplicate completion notifications.
+            return
+        }
+        taskDao.updateTask(persistedTask.copy(status = newStatus, updatedAt = now))
+        val freshProject = recalculateProjectStatus(project.id)
+        if (previousStatus != TaskStatus.DONE && newStatus == TaskStatus.DONE) {
+            val projectName = freshProject?.name ?: project.name
             notificationDao.insert(
                 NotificationEntity(
                     titleEn = "Task Completed",
                     titleMr = "कार्य पूर्ण झाले",
-                    messageEn = "\"${task.title}\" marked done in ${project.name}.",
-                    messageMr = "${project.name} मधील \"${task.title}\" पूर्ण म्हणून नोंदवले गेले.",
+                    messageEn = "\"${persistedTask.title}\" marked done in $projectName.",
+                    messageMr = "$projectName मधील \"${persistedTask.title}\" पूर्ण म्हणून नोंदवले गेले.",
                     createdAt = now
                 )
             )
@@ -151,21 +158,24 @@ class GyamaRepository(
 
     suspend fun deleteTask(project: ProjectEntity, task: TaskEntity) {
         taskDao.deleteTask(task)
-        recalculateProjectStatus(project)
+        recalculateProjectStatus(project.id)
     }
 
-    private suspend fun recalculateProjectStatus(project: ProjectEntity) {
-        val tasks = taskDao.getTasksForProjectSnapshot(project.id)
+    private suspend fun recalculateProjectStatus(projectId: Long): ProjectEntity? {
+        val currentProject = projectDao.getProjectById(projectId) ?: return null
+        val tasks = taskDao.getTasksForProjectSnapshot(projectId)
         val derived = ProjectProgressCalculator.deriveProjectStatus(
-            project.status,
+            currentProject.status,
             tasks.map { it.status }
         )
-        projectDao.updateProject(
-            project.copy(
-                status = derived,
-                updatedAt = System.currentTimeMillis()
-            )
+        val now = System.currentTimeMillis()
+        // Targeted column update prevents overwriting concurrent edits to name/description/requirements.
+        projectDao.updateProjectStatusOnly(
+            id = projectId,
+            status = derived,
+            updatedAt = now
         )
+        return currentProject.copy(status = derived, updatedAt = now)
     }
 
     data class ExportOutcome(
@@ -173,10 +183,10 @@ class GyamaRepository(
         val savedToDownloads: Boolean
     )
 
-    suspend fun exportFullBackup(): ExportOutcome {
+    suspend fun exportProjectsAndTasksBackup(): ExportOutcome {
         val projects = projectDao.getAllProjectsSnapshot()
         val tasks = taskDao.getAllTasksSnapshot()
-        val result = exporter.exportFullBackupJson(projects, tasks)
+        val result = exporter.exportProjectsAndTasksBackupJson(projects, tasks)
         val entity = DeliverableFileEntity(
             projectId = null,
             fileName = result.fileName,
@@ -187,17 +197,17 @@ class GyamaRepository(
         val id = deliverableDao.insert(entity)
         notificationDao.insert(
             NotificationEntity(
-                titleEn = "Local Backup Exported",
-                titleMr = "लोकल बॅकअप तयार झाला",
+                titleEn = "Projects & Tasks Backup Exported",
+                titleMr = "प्रोजेक्ट्स व कार्ये बॅकअप तयार झाला",
                 messageEn = if (result.savedToDownloads) {
-                    "Saved ${result.fileName} to Downloads/GYAMA."
+                    "Saved ${result.fileName} to Downloads/GYAMA (Projects & Tasks only; API keys excluded)."
                 } else {
-                    "Saved ${result.fileName} to local app storage."
+                    "Saved ${result.fileName} to local app storage (Projects & Tasks only; API keys excluded)."
                 },
                 messageMr = if (result.savedToDownloads) {
-                    "${result.fileName} Downloads/GYAMA मध्ये जतन झाली आहे."
+                    "${result.fileName} Downloads/GYAMA मध्ये जतन झाली आहे (फक्त प्रोजेक्ट्स व कार्ये; API Keys वगळल्या)."
                 } else {
-                    "${result.fileName} स्थानिक स्टोरेजमध्ये जतन झाली आहे."
+                    "${result.fileName} स्थानिक स्टोरेजमध्ये जतन झाली आहे (फक्त प्रोजेक्ट्स व कार्ये; API Keys वगळल्या)."
                 }
             )
         )
@@ -207,9 +217,13 @@ class GyamaRepository(
         )
     }
 
+    /** Backwards-compatible alias used by scheduled local backup worker. */
+    suspend fun exportFullBackup(): ExportOutcome = exportProjectsAndTasksBackup()
+
     suspend fun exportProjectSpec(project: ProjectEntity): ExportOutcome {
-        val tasks = taskDao.getTasksForProjectSnapshot(project.id)
-        val result = exporter.exportProjectMarkdown(project, tasks)
+        val latestProject = projectDao.getProjectById(project.id) ?: project
+        val tasks = taskDao.getTasksForProjectSnapshot(latestProject.id)
+        val result = exporter.exportProjectMarkdown(latestProject, tasks)
         val entity = DeliverableFileEntity(
             projectId = project.id,
             fileName = result.fileName,

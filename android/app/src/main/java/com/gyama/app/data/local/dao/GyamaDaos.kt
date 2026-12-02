@@ -6,6 +6,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.data.local.entity.DeliverableFileEntity
 import com.gyama.app.data.local.entity.NotificationEntity
 import com.gyama.app.data.local.entity.ProjectEntity
@@ -20,6 +21,9 @@ interface ProjectDao {
     @Query("SELECT * FROM projects WHERE id = :id")
     fun observeProjectById(id: Long): Flow<ProjectEntity?>
 
+    @Query("SELECT * FROM projects WHERE id = :id")
+    suspend fun getProjectById(id: Long): ProjectEntity?
+
     @Query("SELECT * FROM projects ORDER BY updatedAt DESC")
     suspend fun getAllProjectsSnapshot(): List<ProjectEntity>
 
@@ -28,6 +32,9 @@ interface ProjectDao {
 
     @Update
     suspend fun updateProject(project: ProjectEntity)
+
+    @Query("UPDATE projects SET status = :status, updatedAt = :updatedAt WHERE id = :id")
+    suspend fun updateProjectStatusOnly(id: Long, status: ProjectStatus, updatedAt: Long)
 
     @Delete
     suspend fun deleteProject(project: ProjectEntity)
@@ -43,6 +50,9 @@ interface TaskDao {
 
     @Query("SELECT * FROM tasks WHERE projectId = :projectId ORDER BY createdAt ASC")
     fun observeTasksForProject(projectId: Long): Flow<List<TaskEntity>>
+
+    @Query("SELECT * FROM tasks WHERE id = :id")
+    suspend fun getTaskById(id: Long): TaskEntity?
 
     @Query("SELECT * FROM tasks WHERE projectId = :projectId ORDER BY createdAt ASC")
     suspend fun getTasksForProjectSnapshot(projectId: Long): List<TaskEntity>
