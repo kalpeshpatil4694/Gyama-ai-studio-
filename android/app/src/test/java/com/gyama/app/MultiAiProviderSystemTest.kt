@@ -83,7 +83,12 @@ class MultiAiProviderSystemTest {
         assertTrue(legacyCleaned)
         assertFalse(brokenPrefs.isEncryptionAvailable)
         assertNotNull(brokenPrefs.initializationError)
-        assertNull(brokenPrefs.getString("any_key"))
+        try {
+            brokenPrefs.getString("any_key")
+            fail("Expected SecureStorageUnavailableException when encryption is unavailable")
+        } catch (_: SecureStorageUnavailableException) {
+            // Reads must fail closed; never return a plaintext/default value.
+        }
 
         try {
             brokenPrefs.putString("api_key_1", "gsk_secret_should_never_store")
@@ -263,8 +268,15 @@ class MultiAiProviderSystemTest {
 
         // Oversized response body bounded cleanly
         val hugePayload = ByteArray(HttpUrlConnectionAiHttpClient.MAX_RESPONSE_BYTES + 10_000) { 'A'.code.toByte() }
-        val bounded = HttpUrlConnectionAiHttpClient.readBoundedUtf8(ByteArrayInputStream(hugePayload), maxBytes = 1024)
-        assertEquals(1024, bounded.length)
+        try {
+            HttpUrlConnectionAiHttpClient.readBoundedUtf8(
+                ByteArrayInputStream(hugePayload),
+                maxBytes = 1024
+            )
+            fail("Expected oversized response to be rejected")
+        } catch (expected: IllegalStateException) {
+            assertTrue(expected.message.orEmpty().contains("exceeded maximum allowed size"))
+        }
     }
 
     @Test
@@ -308,9 +320,9 @@ class MultiAiProviderSystemTest {
     // 7, 8, 9. Strict Zero-Cost Policy: OpenRouter :free check, manual model validation, unknown-cost blocking
     @Test
     fun zeroCostPolicyBlocksPaidUnknownCostAndOpenRouterNonFreeModels() {
-        val openRouter = BuiltInProviderCatalog.builtInProviders.first { it.provider.id == "openrouter" }.provider
+        val openRouter = BuiltInProviderCatalog.builtInProviders.first { it.provider.id == "openrouter_free" }.provider
         val openRouterPaid = AiModelEntity(
-            providerId = "openrouter",
+            providerId = "openrouter_free",
             modelId = "openai/gpt-4o",
             displayName = "GPT-4o",
             isFreeVerified = true // even if wrongly flagged true, OpenRouter policy MUST reject non-:free
@@ -326,7 +338,7 @@ class MultiAiProviderSystemTest {
         assertTrue(FreeCostPolicyValidator.evaluate(openRouter, openRouterFree).eligibleForAutoRouting)
 
         // Manual model ID verification
-        assertTrue(FreeCostPolicyValidator.isKnownVerifiedFreeModel("openrouter", openRouter.baseUrl, "qwen/qwen3:free", true))
+        assertTrue(FreeCostPolicyValidator.isKnownVerifiedFreeModel("openrouter_free", openRouter.baseUrl, "qwen/qwen3:free", true))
         assertFalse(FreeCostPolicyValidator.isKnownVerifiedFreeModel("openrouter", openRouter.baseUrl, "anthropic/claude-3.5-sonnet", true))
         assertTrue(FreeCostPolicyValidator.isKnownVerifiedFreeModel("groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", true))
         assertFalse(FreeCostPolicyValidator.isKnownVerifiedFreeModel("groq", "https://api.groq.com/openai/v1", "some-unknown-model-id", true))
