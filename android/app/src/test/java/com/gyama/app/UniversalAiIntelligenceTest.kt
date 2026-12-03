@@ -716,4 +716,67 @@ class UniversalAiIntelligenceTest {
             db.close()
         }
     }
+
+    @Test
+    fun catalogRetirementDisablesSeededModelsAndPreservesUnexposedQuotaFreeRouting() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+        var includeVersatile = true
+
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> {
+                val payload = if (includeVersatile) {
+                    """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072},{"id":"openai/gpt-oss-120b","context_window":131072}]}"""
+                } else {
+                    """{"data":[{"id":"openai/gpt-oss-120b","context_window":131072}]}"""
+                }
+                // Deliberately omit x-ratelimit-* headers even though Groq has static catalog rpmLimit/rpdLimit
+                return Result.success(AiHttpResponse(200, payload))
+            }
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"choices":[{"message":{"content":"OK"}}]}"""))
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+            repo.addApiKey("groq", "Groq Key", "gsk_retire_reg_12345", autoVerify = false)
+            repo.addManualModel("groq", "user-pinned-manual", "Manual Pin")
+            repo.discoverModelsForProvider("groq").getOrThrow()
+
+            val initialBundle = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            val versatile = initialBundle.models.first { it.modelId == "llama-3.3-70b-versatile" }
+            assertTrue(versatile.isDiscovered)
+            val ossEval = initialBundle.modelEvaluations["openai/gpt-oss-120b"]
+            assertFalse(ossEval?.quotaExposed ?: true)
+            assertTrue(ossEval?.remainingQuotaSummary?.contains("NOT EXPOSED") == true)
+            assertEquals(ModelAvailabilityStatus.READY_FREE_QUOTA, ossEval?.status)
+            assertTrue(ossEval?.eligibleForAutoRouting ?: false)
+
+            // Remove starter model from /models -> must be disabled & marked MODEL_RETIRED, while manual pin stays untouched
+            includeVersatile = false
+            repo.discoverModelsForProvider("groq").getOrThrow()
+            val retiredBundle = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            val retiredVersatile = retiredBundle.models.first { it.modelId == "llama-3.3-70b-versatile" }
+            val manualPin = retiredBundle.models.first { it.modelId == "user-pinned-manual" }
+            assertFalse(retiredVersatile.isEnabled)
+            assertEquals("MODEL_RETIRED", retiredVersatile.lastErrorCategory)
+            assertFalse(retiredVersatile.retryEligible)
+            assertEquals(ModelIntelligenceState.BLOCKED, retiredBundle.modelEvaluations["llama-3.3-70b-versatile"]?.intelligenceState)
+            assertTrue(manualPin.isEnabled)
+
+            // Restore model in /models -> must recover enabled & retryEligible cleanly
+            includeVersatile = true
+            repo.discoverModelsForProvider("groq").getOrThrow()
+            val restoredBundle = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            val restoredVersatile = restoredBundle.models.first { it.modelId == "llama-3.3-70b-versatile" }
+            assertTrue(restoredVersatile.isEnabled)
+            assertTrue(restoredVersatile.retryEligible)
+            assertEquals("", restoredVersatile.lastErrorCategory)
+        } finally {
+            db.close()
+        }
+    }
 }

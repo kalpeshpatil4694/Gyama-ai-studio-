@@ -1167,8 +1167,9 @@ class AiProviderRepository(
                                 supportsEmbeddings = item.supportsEmbeddings || found.supportsEmbeddings,
                                 supportsReasoning = item.supportsReasoning || found.supportsReasoning,
                                 isFreeVerified = item.isFreeVerified || found.isFreeVerified,
+                                isDiscovered = true,
                                 isChatCapable = item.isChatCapable,
-                                isEnabled = if (!item.isChatCapable) false else found.isEnabled,
+                                isEnabled = if (!item.isChatCapable) false else if (wasRetired) true else found.isEnabled,
                                 lastTestStatus = if (wasRetired) ProviderHealthStatus.NOT_CONNECTED else found.lastTestStatus,
                                 lastErrorCategory = if (wasRetired) "" else found.lastErrorCategory,
                                 retryEligible = if (wasRetired) item.isChatCapable else found.retryEligible,
@@ -1184,6 +1185,7 @@ class AiProviderRepository(
                 existing.filter { it.isDiscovered && it.modelId !in returnedIds }.forEach { retired ->
                     modelDao.updateModel(
                         retired.copy(
+                            isEnabled = false,
                             accountAccessStatus = "UNAVAILABLE",
                             lastTestStatus = ProviderHealthStatus.MODEL_UNAVAILABLE,
                             lastErrorCategory = "MODEL_RETIRED",
