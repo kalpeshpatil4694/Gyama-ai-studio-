@@ -11,12 +11,119 @@ export type ScreenId =
   | 'assistant'
   | 'projects'
   | 'project_details'
+  | 'ai_providers'
   | 'agents'
   | 'resources'
   | 'quota'
   | 'files'
   | 'notifications'
   | 'settings';
+
+export type ModelAvailabilityStatus =
+  | 'READY_FREE_QUOTA'
+  | 'READY_SUBSCRIPTION'
+  | 'READY_CREDITS'
+  | 'PAID_APPROVAL_REQUIRED'
+  | 'UNKNOWN_CHECKING'
+  | 'UNAVAILABLE'
+  | 'INVALID_KEY'
+  | 'RATE_LIMITED'
+  | 'UNSUPPORTED_CAPABILITY';
+
+export type QuotaSourceType =
+  | 'DOCUMENTED_LIMIT'
+  | 'ACCOUNT_VERIFIED_LIMIT'
+  | 'LIVE_REMAINING_QUOTA'
+  | 'ESTIMATED_USAGE'
+  | 'NOT_EXPOSED'
+  | 'UNKNOWN';
+
+export type ProviderConnectionStatus =
+  | 'CONNECTED'
+  | 'NOT_CONNECTED'
+  | 'INVALID_KEY'
+  | 'RATE_LIMITED'
+  | 'QUOTA_EXHAUSTED'
+  | 'MODEL_UNAVAILABLE'
+  | 'ERROR';
+
+export interface AiProviderModel {
+  id: string;
+  providerId: string;
+  modelId: string;
+  displayName: string;
+  modelFamily: string;
+  contextWindow: number | null;
+  maxOutputTokens: number | null;
+  inputPricePerMillionUsd: number | null;
+  outputPricePerMillionUsd: number | null;
+  freeTierEligible: boolean | null;
+  isFreeVerified: boolean;
+  isEnabled: boolean;
+  isDefault: boolean;
+  isDiscovered: boolean;
+  supportedEndpoint: string;
+  supportsStreaming: boolean;
+  supportsJsonMode: boolean;
+  supportsTools: boolean;
+  supportsVision: boolean;
+  supportsAudio: boolean;
+  supportsEmbeddings: boolean;
+  supportsReasoning: boolean;
+  paidUsageApproved: boolean;
+  paidMaxSpendUsd: number;
+  paidSpentUsd: number;
+  lastVerifiedAt: number | null;
+  lastTestError: string | null;
+  unavailableReason: string | null;
+}
+
+export interface AiProviderEntitlement {
+  id: string;
+  providerId: string;
+  planType:
+    | 'FREE_PLAN'
+    | 'PRO_DEVELOPER_PLAN'
+    | 'SUBSCRIPTION'
+    | 'PROMOTIONAL_CREDITS'
+    | 'PREPAID_CREDITS'
+    | 'ORGANIZATION_PLAN'
+    | 'OTHER';
+  planName: string;
+  verificationStatus: 'API_VERIFIED' | 'USER_DECLARED_NOT_VERIFIED' | 'EXPIRED';
+  includedModelsCsv: string;
+  creditsRemainingUsd: number | null;
+  resetPeriod: 'DAILY' | 'MONTHLY' | 'NONE';
+  validUntil: number | null;
+}
+
+export interface AiProviderState {
+  id: string;
+  displayName: string;
+  isBuiltIn: boolean;
+  baseUrl: string;
+  modelsEndpoint: string;
+  apiFormat: 'OPENAI_COMPATIBLE' | 'GEMINI_COMPATIBLE' | 'ANTHROPIC_COMPATIBLE';
+  freeTierStatus: 'FREE_VERIFIED' | 'FREE_LIMITED' | 'PAID_ONLY' | 'UNKNOWN';
+  connectionStatus: ProviderConnectionStatus;
+  hasKey: boolean;
+  maskedKeyHint: string | null;
+  isEnabled: boolean;
+  isPaused: boolean;
+  paidUsageEnabled: boolean;
+  paidMaxSpendUsd: number;
+  paidSpentUsd: number;
+  paidHardCapSupported: boolean;
+  rpmLimit: number | null;
+  rpdLimit: number | null;
+  tpmLimit: number | null;
+  remainingRequests: number | null;
+  remainingTokens: number | null;
+  resetAtMillis: number | null;
+  cooldownUntilMillis: number | null;
+  lastRefreshAt: number | null;
+  lastError: string | null;
+}
 
 export interface ProjectTask {
   id: string;

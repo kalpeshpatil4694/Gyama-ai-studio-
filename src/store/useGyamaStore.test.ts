@@ -7,7 +7,15 @@ import {
   sanitizeInput,
   validateProjectFields,
 } from './useGyamaStore.ts';
-import type { GyamaProject } from '../types/gyama.ts';
+import {
+  BUILT_IN_WEB_PROVIDERS,
+  evaluateModelPolicy,
+  identifyProviderFromApiKey,
+  maskApiKey,
+  redactApiSecrets,
+  selectSmartRouteCandidate,
+} from '../core/aiProviderIntelligence.ts';
+import type { AiProviderEntitlement, AiProviderModel, GyamaProject } from '../types/gyama.ts';
 
 describe('GYAMA Web Control Center core helpers', () => {
   it('sanitizes control characters while preserving Marathi Unicode text', () => {
@@ -83,5 +91,88 @@ describe('GYAMA Web Control Center core helpers', () => {
 
     assert.equal(parseProjectsBackupJson('{not valid json').ok, false);
     assert.equal(parseProjectsBackupJson('{"projects": "not-an-array"}').ok, false);
+  });
+
+  it('identifies providers, masks/redacts secrets, and evaluates free quota, entitlements & smart routing', () => {
+    assert.equal(identifyProviderFromApiKey('AIzaSyTest1234567890')[0].providerId, 'google_gemini');
+    assert.equal(identifyProviderFromApiKey('gsk_abc123456789')[0].providerId, 'groq');
+    assert.equal(identifyProviderFromApiKey('sk-or-v1-12345678')[0].providerId, 'openrouter_free');
+    assert.equal(identifyProviderFromApiKey('sk-ant-api03-12345')[0].providerId, 'anthropic');
+
+    assert.equal(maskApiKey('gsk_secret_9876'), '••••9876');
+    const redacted = redactApiSecrets('Failed auth with gsk_secret_1234567890', 'gsk_secret_1234567890');
+    assert.equal(redacted.includes('gsk_secret_1234567890'), false);
+
+    const gemini = { ...BUILT_IN_WEB_PROVIDERS.find((p) => p.id === 'google_gemini')!, hasKey: true, connectionStatus: 'CONNECTED' as const };
+    const openai = { ...BUILT_IN_WEB_PROVIDERS.find((p) => p.id === 'openai')!, hasKey: true, isEnabled: true, connectionStatus: 'CONNECTED' as const };
+
+    const paidPricedFreeModel: AiProviderModel = {
+      id: 'google_gemini::gemini-2.5-flash',
+      providerId: 'google_gemini',
+      modelId: 'gemini-2.5-flash',
+      displayName: 'Gemini 2.5 Flash',
+      modelFamily: 'Gemini 2.5',
+      contextWindow: 1048576,
+      maxOutputTokens: 65536,
+      inputPricePerMillionUsd: 0.15,
+      outputPricePerMillionUsd: 0.6,
+      freeTierEligible: true,
+      isFreeVerified: true,
+      isEnabled: true,
+      isDefault: true,
+      isDiscovered: true,
+      supportedEndpoint: ':generateContent',
+      supportsStreaming: false,
+      supportsJsonMode: true,
+      supportsTools: false,
+      supportsVision: false,
+      supportsAudio: false,
+      supportsEmbeddings: false,
+      supportsReasoning: true,
+      paidUsageApproved: false,
+      paidMaxSpendUsd: 0,
+      paidSpentUsd: 0,
+      lastVerifiedAt: null,
+      lastTestError: null,
+      unavailableReason: null,
+    };
+
+    const paidModel: AiProviderModel = {
+      ...paidPricedFreeModel,
+      id: 'openai::gpt-4o-mini',
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      displayName: 'GPT-4o Mini',
+      freeTierEligible: false,
+      isFreeVerified: false,
+    };
+
+    const freeEval = evaluateModelPolicy(gemini, paidPricedFreeModel);
+    assert.equal(freeEval.status, 'READY_FREE_QUOTA');
+    assert.equal(freeEval.eligibleForRouting, true);
+
+    const paidEvalBlocked = evaluateModelPolicy(openai, paidModel);
+    assert.equal(paidEvalBlocked.status, 'PAID_APPROVAL_REQUIRED');
+    assert.equal(paidEvalBlocked.eligibleForRouting, false);
+
+    const creditEnt: AiProviderEntitlement = {
+      id: 'e1',
+      providerId: 'openai',
+      planType: 'PREPAID_CREDITS',
+      planName: 'OpenAI Credits',
+      verificationStatus: 'USER_DECLARED_NOT_VERIFIED',
+      includedModelsCsv: '*',
+      creditsRemainingUsd: 12,
+      resetPeriod: 'NONE',
+      validUntil: null,
+    };
+    const creditEval = evaluateModelPolicy(openai, paidModel, [creditEnt]);
+    assert.equal(creditEval.status, 'READY_CREDITS');
+    assert.equal(creditEval.eligibleForRouting, true);
+
+    // Smart routing prefers READY_FREE_QUOTA over READY_CREDITS
+    const routed = selectSmartRouteCandidate([openai, gemini], [paidModel, paidPricedFreeModel], [creditEnt]);
+    assert.equal(routed?.provider.id, 'google_gemini');
+    assert.equal(routed?.policy.status, 'READY_FREE_QUOTA');
   });
 });

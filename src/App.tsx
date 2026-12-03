@@ -6,6 +6,7 @@ import {
   FolderArchive,
   FolderKanban,
   Gauge,
+  KeyRound,
   LayoutDashboard,
   Menu,
   PlusCircle,
@@ -33,6 +34,7 @@ import {
   QuotaMonitorView,
   SettingsView,
 } from './components/SystemViews';
+import { AiProvidersView } from './components/AiProvidersView';
 
 interface NavEntry {
   id: ScreenId;
@@ -45,6 +47,7 @@ const SIDEBAR_ITEMS: NavEntry[] = [
   { id: 'projects', labelKey: 'navProjects', icon: FolderKanban },
   { id: 'new_project', labelKey: 'navNewProject', icon: PlusCircle },
   { id: 'assistant', labelKey: 'navAssistant', icon: Bot },
+  { id: 'ai_providers', labelKey: 'navAiProviders', icon: KeyRound },
   { id: 'agents', labelKey: 'navAgents', icon: Cpu },
   { id: 'resources', labelKey: 'navResources', icon: ShieldCheck },
   { id: 'quota', labelKey: 'navQuota', icon: Gauge },
@@ -310,6 +313,25 @@ export default function App() {
               onUpdateTaskStatus={store.updateTaskStatus}
               onDeleteTask={store.deleteTask}
               onExportMarkdown={store.exportProjectMarkdown}
+            />
+          )}
+
+          {screen === 'ai_providers' && (
+            <AiProvidersView
+              lang={lang}
+              providers={store.aiProviders}
+              models={store.aiModels}
+              entitlements={store.aiEntitlements}
+              onOnboardKey={store.onboardWebApiKey}
+              onRemoveKey={store.removeWebApiKey}
+              onTestConnection={store.testWebProviderConnection}
+              onRefreshModels={store.refreshWebProviderModels}
+              onAddEntitlement={store.addWebEntitlement}
+              onDeleteEntitlement={store.deleteWebEntitlement}
+              onTogglePaidPolicy={store.toggleWebPaidPolicy}
+              onDisableAllPaid={store.disableAllWebPaidUsage}
+              onToggleModelEnabled={store.toggleWebModelEnabled}
+              onUpdateModelPricing={store.updateWebModelPricing}
             />
           )}
 

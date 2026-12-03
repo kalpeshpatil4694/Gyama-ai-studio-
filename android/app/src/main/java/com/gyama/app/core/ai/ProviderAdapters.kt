@@ -89,11 +89,15 @@ class HttpUrlConnectionAiHttpClient(
                 }
 
                 val code = conn.responseCode
-                if (code in 300..399) {
+                if (code in 300..399 && code != 304) {
                     throw SecurityException("err_provider_redirect_blocked")
                 }
 
-                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val stream = when {
+                    code == 304 -> null
+                    code in 200..299 -> conn.inputStream
+                    else -> conn.errorStream
+                }
                 val responseText = stream?.use { readBoundedUtf8(it, maxResponseBytes) }.orEmpty()
 
                 val normalizedHeaders = linkedMapOf<String, String>()
@@ -115,7 +119,7 @@ class HttpUrlConnectionAiHttpClient(
     }
 
     companion object {
-        const val MAX_RESPONSE_BYTES = 1_048_576 // 1 MiB ceiling
+        const val MAX_RESPONSE_BYTES = 2_097_152 // 2 MiB ceiling for large /models catalogs
 
         internal fun readBoundedUtf8(stream: InputStream, maxBytes: Int): String {
             val out = ByteArrayOutputStream()
@@ -134,6 +138,12 @@ class HttpUrlConnectionAiHttpClient(
         }
     }
 }
+
+data class ModelCapabilityTestResult(
+    val healthResult: HealthCheckResult,
+    val jsonModeSupported: Boolean? = null,
+    val basicTextSucceeded: Boolean = false
+)
 
 interface AiProviderAdapter {
     fun supports(format: ApiFormat): Boolean
@@ -157,6 +167,91 @@ interface AiProviderAdapter {
         model: AiModelEntity
     ): HealthCheckResult
 
+    /**
+     * Safe model execution & capability probe.
+     * Refuses billable or unknown-cost execution unless [allowBillableExecution] is explicitly true.
+     */
+    suspend fun testModelExecution(
+        provider: AiProviderEntity,
+        apiKey: String,
+        model: AiModelEntity,
+        policyEvaluation: ModelPolicyEvaluation,
+        allowBillableExecution: Boolean = false,
+        testJsonCapability: Boolean = false
+    ): ModelCapabilityTestResult {
+        if (policyEvaluation.isBillable && !allowBillableExecution && !policyEvaluation.eligibleForAutoRouting) {
+            return ModelCapabilityTestResult(
+                healthResult = HealthCheckResult(
+                    status = ProviderHealthStatus.UNKNOWN_STATUS,
+                    message = "Model '${model.modelId}' may incur charges. Explicit confirmation required before running a generation test.",
+                    stage = ConnectionCheckStage.FAILED,
+                    configValid = true
+                ),
+                basicTextSucceeded = false
+            )
+        }
+        val res = sendChat(
+            provider = provider,
+            apiKey = apiKey,
+            modelId = model.modelId,
+            request = AiRequest(prompt = "Reply with OK.", maxTokens = 8, allowBillableExecution = allowBillableExecution)
+        )
+        return res.fold(
+            onSuccess = { resp ->
+                var jsonSupported: Boolean? = null
+                if (testJsonCapability) {
+                    val jsonRes = sendChat(
+                        provider = provider,
+                        apiKey = apiKey,
+                        modelId = model.modelId,
+                        request = AiRequest(
+                            prompt = "Return {\"ok\":true} as valid JSON.",
+                            maxTokens = 24,
+                            requireJsonMode = true,
+                            allowBillableExecution = allowBillableExecution
+                        )
+                    )
+                    jsonSupported = jsonRes.isSuccess
+                }
+                ModelCapabilityTestResult(
+                    healthResult = HealthCheckResult(
+                        status = ProviderHealthStatus.CONNECTED,
+                        message = "Model '${model.modelId}' verified with minimal execution.",
+                        httpCode = 200,
+                        quotaHeader = resp.providerQuotaHeader,
+                        parsedQuota = resp.parsedQuota,
+                        stage = ConnectionCheckStage.INFERENCE_VERIFIED,
+                        configValid = true,
+                        apiReachable = true,
+                        credentialsAccepted = true,
+                        modelDiscoverySucceeded = provider.supportsModelDiscovery,
+                        inferenceSucceeded = true
+                    ),
+                    jsonModeSupported = jsonSupported,
+                    basicTextSucceeded = true
+                )
+            },
+            onFailure = { ex ->
+                val aiEx = ex as? AiProviderException
+                ModelCapabilityTestResult(
+                    healthResult = HealthCheckResult(
+                        status = aiEx?.healthStatus ?: ProviderHealthStatus.NETWORK_ERROR,
+                        message = ApiKeyManager.redactSecrets(ex.message ?: "Model execution test failed.", apiKey),
+                        httpCode = aiEx?.httpCode,
+                        quotaHeader = aiEx?.quotaHeader,
+                        parsedQuota = aiEx?.parsedQuota,
+                        stage = ConnectionCheckStage.FAILED,
+                        configValid = true,
+                        apiReachable = aiEx?.httpCode != null,
+                        credentialsAccepted = aiEx?.healthStatus != ProviderHealthStatus.INVALID_KEY,
+                        inferenceSucceeded = false
+                    ),
+                    basicTextSucceeded = false
+                )
+            }
+        )
+    }
+
     suspend fun discoverModels(
         provider: AiProviderEntity,
         apiKey: String
@@ -171,10 +266,17 @@ interface AiProviderAdapter {
 }
 
 object AdapterCommon {
-    fun buildHeaders(provider: AiProviderEntity, apiKey: String): Map<String, String> {
+    fun buildHeaders(
+        provider: AiProviderEntity,
+        apiKey: String,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): Map<String, String> {
         val headers = linkedMapOf<String, String>()
         val extra = parseNonSecretHeaders(provider.nonSecretHeadersJson)
         ProviderSecurityValidator.stripSecretHeaders(extra).forEach { (k, v) ->
+            headers[k] = v
+        }
+        ProviderSecurityValidator.stripSecretHeaders(extraHeaders).forEach { (k, v) ->
             headers[k] = v
         }
         when (provider.authType) {
@@ -225,35 +327,78 @@ object AdapterCommon {
     }
 
     /**
-     * Extracts ONLY genuine provider-supplied rate limit / quota / reset headers.
+     * Parses genuine provider-supplied rate limit / quota / reset headers (OpenAI-style and Anthropic-style).
      * Never invents quota numbers or reset dates.
      */
-    fun extractQuotaSummary(headers: Map<String, String>): String? {
-        val reqRem = headers["x-ratelimit-remaining-requests"]
-        val reqLim = headers["x-ratelimit-limit-requests"]
-        val reqReset = headers["x-ratelimit-reset-requests"]
-        val tokRem = headers["x-ratelimit-remaining-tokens"]
-        val tokLim = headers["x-ratelimit-limit-tokens"]
-        val tokReset = headers["x-ratelimit-reset-tokens"]
-        val retryAfter = headers["retry-after"]
+    fun parseRateLimitHeaders(headers: Map<String, String>, nowMillis: Long = System.currentTimeMillis()): ParsedRateLimitHeaders? {
+        val reqRem = (headers["x-ratelimit-remaining-requests"]
+            ?: headers["anthropic-ratelimit-requests-remaining"])?.trim()?.toIntOrNull()
+        val reqLim = (headers["x-ratelimit-limit-requests"]
+            ?: headers["anthropic-ratelimit-requests-limit"])?.trim()?.toIntOrNull()
+        val reqReset = (headers["x-ratelimit-reset-requests"]
+            ?: headers["anthropic-ratelimit-requests-reset"])?.trim()
+        val tokRem = (headers["x-ratelimit-remaining-tokens"]
+            ?: headers["anthropic-ratelimit-tokens-remaining"])?.trim()?.toLongOrNull()
+        val tokLim = (headers["x-ratelimit-limit-tokens"]
+            ?: headers["anthropic-ratelimit-tokens-limit"])?.trim()?.toLongOrNull()
+        val tokReset = (headers["x-ratelimit-reset-tokens"]
+            ?: headers["anthropic-ratelimit-tokens-reset"])?.trim()
+        val retryAfter = headers["retry-after"]?.trim()?.toLongOrNull()
+
         val parts = mutableListOf<String>()
-        if (!reqRem.isNullOrBlank()) {
-            parts += if (!reqLim.isNullOrBlank()) "Requests: $reqRem/$reqLim" else "Requests remaining: $reqRem"
+        if (reqRem != null) {
+            parts += if (reqLim != null) "Requests: $reqRem/$reqLim" else "Requests remaining: $reqRem"
         }
         if (!reqReset.isNullOrBlank()) {
             parts += "Req reset: $reqReset"
         }
-        if (!tokRem.isNullOrBlank()) {
-            parts += if (!tokLim.isNullOrBlank()) "Tokens: $tokRem/$tokLim" else "Tokens remaining: $tokRem"
+        if (tokRem != null) {
+            parts += if (tokLim != null) "Tokens: $tokRem/$tokLim" else "Tokens remaining: $tokRem"
         }
         if (!tokReset.isNullOrBlank()) {
             parts += "Tok reset: $tokReset"
         }
-        if (!retryAfter.isNullOrBlank()) {
+        if (retryAfter != null) {
             parts += "Retry-After: ${retryAfter}s"
         }
-        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+        if (parts.isEmpty() && reqLim == null && tokLim == null) return null
+
+        val resetMillis = retryAfter?.let { nowMillis + it * 1000L }
+            ?: parseDurationToResetMillis(reqReset ?: tokReset, nowMillis)
+
+        return ParsedRateLimitHeaders(
+            limitRequests = reqLim,
+            remainingRequests = reqRem,
+            resetRequestsRaw = reqReset,
+            limitTokens = tokLim,
+            remainingTokens = tokRem,
+            resetTokensRaw = tokReset,
+            retryAfterSeconds = retryAfter,
+            resetAtMillis = resetMillis,
+            summaryText = parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+        )
     }
+
+    private fun parseDurationToResetMillis(raw: String?, nowMillis: Long): Long? {
+        val clean = raw?.trim()?.lowercase() ?: return null
+        if (clean.isEmpty()) return null
+        if (clean.endsWith("ms")) {
+            val ms = clean.removeSuffix("ms").toLongOrNull() ?: return null
+            return nowMillis + ms
+        }
+        if (clean.endsWith("s") && !clean.contains("m") && !clean.contains("h")) {
+            val sec = clean.removeSuffix("s").toDoubleOrNull() ?: return null
+            return nowMillis + (sec * 1000L).toLong()
+        }
+        if (clean.endsWith("m") && !clean.contains("h")) {
+            val min = clean.removeSuffix("m").toDoubleOrNull() ?: return null
+            return nowMillis + (min * 60_000L).toLong()
+        }
+        return null
+    }
+
+    fun extractQuotaSummary(headers: Map<String, String>): String? =
+        parseRateLimitHeaders(headers)?.summaryText
 
     fun classifyHttpError(code: Int, body: String, rawSecret: String? = null): Pair<ProviderHealthStatus, String> {
         val errorMessage = ApiKeyManager.redactSecrets(extractJsonErrorMessage(body), rawSecret)
@@ -261,10 +406,13 @@ object AdapterCommon {
         return when (code) {
             401, 403 -> ProviderHealthStatus.INVALID_KEY to
                 (errorMessage.ifBlank { "Authentication failed (HTTP $code). Verify your API key." })
+            402 -> ProviderHealthStatus.QUOTA_EXHAUSTED to
+                (errorMessage.ifBlank { "Insufficient credits or billing required (HTTP 402)." })
             404 -> ProviderHealthStatus.MODEL_UNAVAILABLE to
                 (errorMessage.ifBlank { "Endpoint or model not found (HTTP 404)." })
             429 -> {
-                val isQuota = lower.contains("quota") || lower.contains("exhausted") || lower.contains("insufficient")
+                val isQuota = lower.contains("quota") || lower.contains("exhausted") ||
+                    lower.contains("insufficient") || lower.contains("credit") || lower.contains("billing")
                 val status = if (isQuota) ProviderHealthStatus.QUOTA_EXHAUSTED else ProviderHealthStatus.RATE_LIMITED
                 status to (errorMessage.ifBlank { "Rate limit or free quota reached (HTTP 429)." })
             }
@@ -272,6 +420,21 @@ object AdapterCommon {
                 (errorMessage.ifBlank { "Provider server error (HTTP $code)." })
             else -> ProviderHealthStatus.UNKNOWN_STATUS to
                 (errorMessage.ifBlank { "Unexpected HTTP $code response." })
+        }
+    }
+
+    fun classifyErrorCategory(status: ProviderHealthStatus, httpCode: Int?, bodyOrMsg: String): String {
+        val lower = bodyOrMsg.lowercase()
+        return when {
+            status == ProviderHealthStatus.INVALID_KEY || httpCode == 401 || httpCode == 403 -> "AUTH_INVALID_KEY"
+            httpCode == 402 || lower.contains("insufficient_quota") || lower.contains("credit") -> "INSUFFICIENT_CREDITS"
+            lower.contains("billing") -> "BILLING_DISABLED"
+            status == ProviderHealthStatus.QUOTA_EXHAUSTED -> "QUOTA_EXHAUSTED"
+            status == ProviderHealthStatus.RATE_LIMITED || httpCode == 429 -> "RATE_LIMIT_429"
+            status == ProviderHealthStatus.MODEL_UNAVAILABLE || httpCode == 404 -> "MODEL_UNAVAILABLE"
+            httpCode != null && httpCode >= 500 -> "PROVIDER_OUTAGE"
+            status == ProviderHealthStatus.NETWORK_ERROR -> "NETWORK_OR_SECURITY"
+            else -> "UNKNOWN_ERROR"
         }
     }
 
@@ -297,6 +460,34 @@ object AdapterCommon {
         }.getOrDefault("").take(220)
     }
 
+    fun inferModelFamily(modelId: String): String {
+        val id = modelId.lowercase()
+        return when {
+            id.contains("gemini-2.5") -> "Gemini 2.5"
+            id.contains("gemini-2.0") -> "Gemini 2.0"
+            id.contains("gemini-1.5") -> "Gemini 1.5"
+            id.contains("gemma-3") -> "Gemma 3"
+            id.contains("gemma") -> "Gemma"
+            id.contains("claude-4") || id.contains("claude-sonnet-4") || id.contains("claude-opus-4") -> "Claude 4"
+            id.contains("claude-3-7") || id.contains("claude-3.7") -> "Claude 3.7"
+            id.contains("claude-3-5") || id.contains("claude-3.5") -> "Claude 3.5"
+            id.contains("claude") -> "Claude"
+            id.contains("gpt-4o") -> "GPT-4o"
+            id.contains("gpt-4.1") -> "GPT-4.1"
+            id.contains("gpt-5") -> "GPT-5"
+            id.contains("o1") || id.contains("o3") || id.contains("o4") -> "OpenAI Reasoning"
+            id.contains("llama-4") || id.contains("llama4") -> "Llama 4"
+            id.contains("llama-3.3") || id.contains("llama3.3") -> "Llama 3.3"
+            id.contains("llama-3.1") || id.contains("llama3.1") -> "Llama 3.1"
+            id.contains("llama") -> "Llama"
+            id.contains("deepseek") -> "DeepSeek"
+            id.contains("qwen") -> "Qwen"
+            id.contains("mistral") || id.contains("mixtral") -> "Mistral"
+            id.contains("phi-") -> "Phi"
+            else -> ""
+        }
+    }
+
     fun systemPromptForTask(taskType: AiTaskType): String = when (taskType) {
         AiTaskType.GENERAL_CHAT ->
             "You are GYAMA, a concise, honest software and product development assistant for founder Kalpesh Patil. Reply clearly in the user's language (Marathi or English)."
@@ -313,7 +504,7 @@ object AdapterCommon {
 
 /**
  * Adapter for OpenAI-compatible REST endpoints (Groq, Cerebras, OpenRouter, Mistral,
- * GitHub Models, and compatible custom HTTPS providers).
+ * GitHub Models, NVIDIA NIM, SambaNova, HuggingFace, OpenAI, DeepSeek, and compatible custom HTTPS providers).
  */
 class OpenAiCompatibleAdapter(
     private val httpClient: AiHttpClient
@@ -335,7 +526,28 @@ class OpenAiCompatibleAdapter(
             )
         }
 
-        // Only issue non-billable GET /models check here; never auto-issue inference on unknown-cost providers
+        // Non-billable OpenRouter account key/credit query when applicable
+        var openRouterPlan: String? = null
+        var openRouterCreditsUsd: Double? = null
+        if (FreeCostPolicyValidator.isOpenRouterProvider(provider.id, provider.baseUrl)) {
+            val keyInfoUrl = AdapterCommon.resolveEndpoint(provider.baseUrl, "/auth/key")
+            httpClient.get(keyInfoUrl, AdapterCommon.buildHeaders(provider, apiKey)).onSuccess { keyResp ->
+                if (keyResp.statusCode in 200..299) {
+                    runCatching {
+                        val data = JSONObject(keyResp.body).optJSONObject("data")
+                        if (data != null) {
+                            val isFreeTier = data.optBoolean("is_free_tier", false)
+                            val limitRemaining = if (data.isNull("limit_remaining")) null else data.optDouble("limit_remaining")
+                            openRouterPlan = if (isFreeTier) "OpenRouter Free Tier" else "OpenRouter Account Key"
+                            if (limitRemaining != null && !limitRemaining.isNaN()) {
+                                openRouterCreditsUsd = limitRemaining
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (!provider.supportsModelDiscovery || provider.modelsEndpoint.isBlank()) {
             return HealthCheckResult(
                 status = ProviderHealthStatus.NOT_CONNECTED,
@@ -345,12 +557,19 @@ class OpenAiCompatibleAdapter(
                 apiReachable = false,
                 credentialsAccepted = false,
                 modelDiscoverySucceeded = false,
-                inferenceSucceeded = false
+                inferenceSucceeded = false,
+                accountPlanName = openRouterPlan,
+                creditsRemainingUsd = openRouterCreditsUsd
             )
         }
 
         val url = AdapterCommon.resolveEndpoint(provider.baseUrl, provider.modelsEndpoint)
-        val response = httpClient.get(url, AdapterCommon.buildHeaders(provider, apiKey))
+        val condHeaders = buildMap {
+            if (provider.catalogVersionTag.startsWith("W/") || provider.catalogVersionTag.startsWith("\"")) {
+                put("If-None-Match", provider.catalogVersionTag)
+            }
+        }
+        val response = httpClient.get(url, AdapterCommon.buildHeaders(provider, apiKey, condHeaders))
             .getOrElse { ex ->
                 val (status, msg) = AdapterCommon.classifyNetworkException(ex, apiKey)
                 return HealthCheckResult(
@@ -362,7 +581,32 @@ class OpenAiCompatibleAdapter(
                 )
             }
 
-        val quota = AdapterCommon.extractQuotaSummary(response.headers)
+        val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
+        val quota = parsedQuota?.summaryText
+        val etag = response.headers["etag"]
+        val lastMod = response.headers["last-modified"]
+
+        if (response.statusCode == 304) {
+            return HealthCheckResult(
+                status = ProviderHealthStatus.CONNECTED,
+                message = "Credentials & catalog cache verified (HTTP 304 Not Modified).",
+                httpCode = 304,
+                quotaHeader = quota,
+                parsedQuota = parsedQuota,
+                stage = ConnectionCheckStage.MODELS_DISCOVERED,
+                configValid = true,
+                apiReachable = true,
+                credentialsAccepted = true,
+                modelDiscoverySucceeded = true,
+                inferenceSucceeded = false,
+                accountPlanName = openRouterPlan,
+                creditsRemainingUsd = openRouterCreditsUsd,
+                etag = etag ?: provider.catalogVersionTag,
+                lastModified = lastMod,
+                notModified = true
+            )
+        }
+
         if (response.statusCode in 200..299) {
             val validJson = runCatching { JSONObject(response.body).optJSONArray("data") != null }.getOrDefault(false)
             return HealthCheckResult(
@@ -374,12 +618,17 @@ class OpenAiCompatibleAdapter(
                 },
                 httpCode = response.statusCode,
                 quotaHeader = quota,
+                parsedQuota = parsedQuota,
                 stage = if (validJson) ConnectionCheckStage.MODELS_DISCOVERED else ConnectionCheckStage.CREDENTIALS_ACCEPTED,
                 configValid = true,
                 apiReachable = true,
                 credentialsAccepted = true,
                 modelDiscoverySucceeded = validJson,
-                inferenceSucceeded = false
+                inferenceSucceeded = false,
+                accountPlanName = openRouterPlan,
+                creditsRemainingUsd = openRouterCreditsUsd,
+                etag = etag,
+                lastModified = lastMod
             )
         }
 
@@ -389,6 +638,7 @@ class OpenAiCompatibleAdapter(
             message = msg,
             httpCode = response.statusCode,
             quotaHeader = quota,
+            parsedQuota = parsedQuota,
             stage = ConnectionCheckStage.API_REACHABLE,
             configValid = true,
             apiReachable = true,
@@ -424,6 +674,7 @@ class OpenAiCompatibleAdapter(
                     message = "Free inference verified with ${model.modelId}.",
                     httpCode = 200,
                     quotaHeader = resp.providerQuotaHeader,
+                    parsedQuota = resp.parsedQuota,
                     stage = ConnectionCheckStage.INFERENCE_VERIFIED,
                     configValid = true,
                     apiReachable = true,
@@ -439,6 +690,7 @@ class OpenAiCompatibleAdapter(
                     message = ApiKeyManager.redactSecrets(ex.message ?: "Inference test failed.", apiKey),
                     httpCode = aiEx?.httpCode,
                     quotaHeader = aiEx?.quotaHeader,
+                    parsedQuota = aiEx?.parsedQuota,
                     stage = ConnectionCheckStage.FAILED,
                     configValid = true,
                     apiReachable = aiEx?.httpCode != null,
@@ -468,6 +720,7 @@ class OpenAiCompatibleAdapter(
                 return Result.failure(AiProviderException(status, msg))
             }
 
+        val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
         if (response.statusCode !in 200..299) {
             val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
             return Result.failure(
@@ -475,7 +728,8 @@ class OpenAiCompatibleAdapter(
                     healthStatus = status,
                     message = msg,
                     httpCode = response.statusCode,
-                    quotaHeader = AdapterCommon.extractQuotaSummary(response.headers)
+                    quotaHeader = parsedQuota?.summaryText,
+                    parsedQuota = parsedQuota
                 )
             )
         }
@@ -486,37 +740,104 @@ class OpenAiCompatibleAdapter(
                 ?: return Result.failure(
                     AiProviderException(ProviderHealthStatus.UNKNOWN_STATUS, "Malformed model list response: missing 'data' array.")
                 )
+            val isOpenRouter = FreeCostPolicyValidator.isOpenRouterProvider(provider.id, provider.baseUrl)
             val models = mutableListOf<DiscoveredModel>()
             for (i in 0 until data.length()) {
                 val obj = data.optJSONObject(i) ?: continue
                 val id = obj.optString("id", "").trim()
                 if (id.isEmpty()) continue
-                if (FreeCostPolicyValidator.isOpenRouterProvider(provider.id, provider.baseUrl) &&
-                    !id.lowercase().endsWith(":free")
-                ) {
-                    continue
-                }
+
                 val name = obj.optString("name", "").trim().ifEmpty { id }
-                val ctx = obj.optInt("context_window", obj.optInt("context_length", 0)).takeIf { it > 0 }
+                val topProvider = obj.optJSONObject("top_provider")
+                val ctx = obj.optInt("context_window", 0).takeIf { it > 0 }
+                    ?: obj.optInt("context_length", 0).takeIf { it > 0 }
+                    ?: obj.optInt("max_context_length", 0).takeIf { it > 0 }
+                    ?: topProvider?.optInt("context_length", 0)?.takeIf { it > 0 }
+
+                val maxOut = obj.optInt("max_completion_tokens", 0).takeIf { it > 0 }
+                    ?: obj.optInt("max_output_tokens", 0).takeIf { it > 0 }
+                    ?: topProvider?.optInt("max_completion_tokens", 0)?.takeIf { it > 0 }
+
+                // Parse OpenRouter or structured pricing (per-token USD -> per-1M USD)
+                val pricingObj = obj.optJSONObject("pricing")
+                val inputPerToken = pricingObj?.optString("prompt", "")?.toDoubleOrNull()
+                val outputPerToken = pricingObj?.optString("completion", "")?.toDoubleOrNull()
+                val inputPerMillion = inputPerToken?.let { it * 1_000_000.0 }
+                val outputPerMillion = outputPerToken?.let { it * 1_000_000.0 }
+
+                // Parse explicit capability metadata only when returned by provider
+                val supportedParams = obj.optJSONArray("supported_parameters")
+                val paramSet = buildSet {
+                    if (supportedParams != null) {
+                        for (p in 0 until supportedParams.length()) {
+                            add(supportedParams.optString(p).lowercase())
+                        }
+                    }
+                }
+                val capsObj = obj.optJSONObject("capabilities")
+                val archObj = obj.optJSONObject("architecture")
+                val modality = archObj?.optString("modality", "")?.lowercase().orEmpty()
+
+                val supportsJson = if (paramSet.isNotEmpty()) {
+                    "response_format" in paramSet || "structured_outputs" in paramSet
+                } else {
+                    true
+                }
+                val supportsTools = "tools" in paramSet || (capsObj?.optBoolean("function_calling", false) == true)
+                val supportsVision = modality.contains("image") || (capsObj?.optBoolean("vision", false) == true)
+                val supportsAudio = modality.contains("audio") || (capsObj?.optBoolean("audio", false) == true)
+                val supportsEmbeddings = id.lowercase().contains("embed") || modality.contains("embedding")
+                val supportsReasoning = "reasoning" in paramSet ||
+                    "include_reasoning" in paramSet ||
+                    id.lowercase().contains("reason") ||
+                    id.lowercase().contains("-r1") ||
+                    id.lowercase().startsWith("o1") ||
+                    id.lowercase().startsWith("o3")
+                val supportsStreaming = "stream" in paramSet || (capsObj?.optBoolean("streaming", false) == true)
+
                 val isFreeVerified = FreeCostPolicyValidator.isKnownVerifiedFreeModel(
                     providerId = provider.id,
                     baseUrl = provider.baseUrl,
                     modelId = id,
                     isBuiltIn = provider.isBuiltIn
                 )
-                // Capability accuracy: Vision, Tools, and Streaming are NOT implemented in GYAMA yet
+
+                val freeEligible: Boolean? = when {
+                    isOpenRouter && id.lowercase().endsWith(":free") -> true
+                    isOpenRouter && (inputPerMillion != null && inputPerMillion > 0.0) -> false
+                    isFreeVerified -> true
+                    provider.freeTierStatus == FreeTierStatus.PAID_ONLY -> false
+                    else -> null
+                }
+
                 models += DiscoveredModel(
+                    providerId = provider.id,
                     modelId = id,
                     displayName = name,
+                    modelFamily = AdapterCommon.inferModelFamily(id),
                     contextWindow = ctx,
-                    supportsJsonMode = true,
-                    supportsVision = false,
-                    supportsTools = false,
-                    supportsStreaming = false,
-                    isFreeVerified = isFreeVerified
+                    maxOutputTokens = maxOut,
+                    inputPricePerMillionUsd = inputPerMillion,
+                    outputPricePerMillionUsd = outputPerMillion,
+                    isFreeTierEligible = freeEligible,
+                    accountAccessStatus = "DISCOVERED",
+                    supportedEndpoint = "/chat/completions",
+                    supportsJsonMode = supportsJson,
+                    supportsVision = supportsVision,
+                    supportsTools = supportsTools,
+                    supportsStreaming = supportsStreaming,
+                    supportsAudio = supportsAudio,
+                    supportsEmbeddings = supportsEmbeddings,
+                    supportsReasoning = supportsReasoning,
+                    isFreeVerified = isFreeVerified,
+                    metadataSource = "${provider.displayName} /models"
                 )
             }
-            Result.success(models.distinctBy { it.modelId }.take(60))
+            // Prioritize free-verified models first while keeping all discovered models visible (up to 120)
+            val sorted = models.distinctBy { it.modelId }
+                .sortedByDescending { it.isFreeVerified }
+                .take(120)
+            Result.success(sorted)
         } catch (_: JSONException) {
             Result.failure(
                 AiProviderException(ProviderHealthStatus.UNKNOWN_STATUS, "Malformed JSON returned by provider /models endpoint.")
@@ -553,11 +874,12 @@ class OpenAiCompatibleAdapter(
                 return Result.failure(AiProviderException(status, msg))
             }
 
-        val quotaHeader = AdapterCommon.extractQuotaSummary(response.headers)
+        val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
+        val quotaHeader = parsedQuota?.summaryText
         if (response.statusCode !in 200..299) {
             val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
             return Result.failure(
-                AiProviderException(status, msg, response.statusCode, quotaHeader)
+                AiProviderException(status, msg, response.statusCode, quotaHeader, parsedQuota)
             )
         }
 
@@ -582,7 +904,8 @@ class OpenAiCompatibleAdapter(
                     promptTokens = usage?.optInt("prompt_tokens", -1)?.takeIf { it >= 0 },
                     completionTokens = usage?.optInt("completion_tokens", -1)?.takeIf { it >= 0 },
                     totalTokens = usage?.optInt("total_tokens", -1)?.takeIf { it >= 0 },
-                    providerQuotaHeader = quotaHeader
+                    providerQuotaHeader = quotaHeader,
+                    parsedQuota = parsedQuota
                 )
             )
         } catch (_: JSONException) {
@@ -628,7 +951,8 @@ class GeminiCompatibleAdapter(
                     apiReachable = false
                 )
             }
-        val quota = AdapterCommon.extractQuotaSummary(response.headers)
+        val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
+        val quota = parsedQuota?.summaryText
         if (response.statusCode in 200..299) {
             val validJson = runCatching { JSONObject(response.body).optJSONArray("models") != null }.getOrDefault(false)
             return HealthCheckResult(
@@ -640,12 +964,15 @@ class GeminiCompatibleAdapter(
                 },
                 httpCode = response.statusCode,
                 quotaHeader = quota,
+                parsedQuota = parsedQuota,
                 stage = if (validJson) ConnectionCheckStage.MODELS_DISCOVERED else ConnectionCheckStage.CREDENTIALS_ACCEPTED,
                 configValid = true,
                 apiReachable = true,
                 credentialsAccepted = true,
                 modelDiscoverySucceeded = validJson,
-                inferenceSucceeded = false
+                inferenceSucceeded = false,
+                etag = response.headers["etag"],
+                lastModified = response.headers["last-modified"]
             )
         }
         val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
@@ -654,6 +981,7 @@ class GeminiCompatibleAdapter(
             message = msg,
             httpCode = response.statusCode,
             quotaHeader = quota,
+            parsedQuota = parsedQuota,
             stage = ConnectionCheckStage.API_REACHABLE,
             configValid = true,
             apiReachable = true,
@@ -688,6 +1016,7 @@ class GeminiCompatibleAdapter(
                     message = "Free inference verified with ${model.modelId}.",
                     httpCode = 200,
                     quotaHeader = resp.providerQuotaHeader,
+                    parsedQuota = resp.parsedQuota,
                     stage = ConnectionCheckStage.INFERENCE_VERIFIED,
                     configValid = true,
                     apiReachable = true,
@@ -703,6 +1032,7 @@ class GeminiCompatibleAdapter(
                     message = ApiKeyManager.redactSecrets(ex.message ?: "Inference test failed.", apiKey),
                     httpCode = aiEx?.httpCode,
                     quotaHeader = aiEx?.quotaHeader,
+                    parsedQuota = aiEx?.parsedQuota,
                     stage = ConnectionCheckStage.FAILED,
                     configValid = true,
                     apiReachable = aiEx?.httpCode != null,
@@ -723,10 +1053,11 @@ class GeminiCompatibleAdapter(
                 val (status, msg) = AdapterCommon.classifyNetworkException(ex, apiKey)
                 return Result.failure(AiProviderException(status, msg))
             }
+        val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
         if (response.statusCode !in 200..299) {
             val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
             return Result.failure(
-                AiProviderException(status, msg, response.statusCode, AdapterCommon.extractQuotaSummary(response.headers))
+                AiProviderException(status, msg, response.statusCode, parsedQuota?.summaryText, parsedQuota)
             )
         }
 
@@ -741,39 +1072,52 @@ class GeminiCompatibleAdapter(
                 val obj = arr.optJSONObject(i) ?: continue
                 val methods = obj.optJSONArray("supportedGenerationMethods")
                 var canGenerate = false
+                var canEmbed = false
                 if (methods != null) {
                     for (j in 0 until methods.length()) {
-                        if (methods.optString(j) == "generateContent") {
-                            canGenerate = true
-                            break
-                        }
+                        val m = methods.optString(j)
+                        if (m == "generateContent") canGenerate = true
+                        if (m == "embedContent") canEmbed = true
                     }
                 }
-                if (!canGenerate) continue
+                if (!canGenerate && !canEmbed) continue
                 val rawName = obj.optString("name", "").trim()
                 val cleanId = rawName.removePrefix("models/")
                 if (cleanId.isEmpty()) continue
                 val displayName = obj.optString("displayName", "").trim().ifEmpty { cleanId }
                 val inputLimit = obj.optInt("inputTokenLimit", 0).takeIf { it > 0 }
+                val outputLimit = obj.optInt("outputTokenLimit", 0).takeIf { it > 0 }
                 val isFreeVerified = FreeCostPolicyValidator.isKnownVerifiedFreeModel(
                     providerId = provider.id,
                     baseUrl = provider.baseUrl,
                     modelId = cleanId,
                     isBuiltIn = provider.isBuiltIn
                 )
-                // Capability accuracy: Vision, Tools, and Streaming are NOT implemented in GYAMA yet
+                val thinkingSupported = obj.optBoolean("thinking", false) ||
+                    cleanId.lowercase().contains("2.5") ||
+                    cleanId.lowercase().contains("thinking")
                 discovered += DiscoveredModel(
+                    providerId = provider.id,
                     modelId = cleanId,
                     displayName = displayName,
+                    modelFamily = AdapterCommon.inferModelFamily(cleanId),
                     contextWindow = inputLimit,
-                    supportsJsonMode = true,
+                    maxOutputTokens = outputLimit,
+                    isFreeTierEligible = if (isFreeVerified) true else null,
+                    accountAccessStatus = "DISCOVERED",
+                    supportedEndpoint = if (canGenerate) "/models/$cleanId:generateContent" else "/models/$cleanId:embedContent",
+                    supportsJsonMode = canGenerate,
                     supportsVision = false,
                     supportsTools = false,
                     supportsStreaming = false,
-                    isFreeVerified = isFreeVerified
+                    supportsAudio = false,
+                    supportsEmbeddings = canEmbed,
+                    supportsReasoning = thinkingSupported,
+                    isFreeVerified = isFreeVerified,
+                    metadataSource = "Gemini /models"
                 )
             }
-            Result.success(discovered.distinctBy { it.modelId }.take(50))
+            Result.success(discovered.distinctBy { it.modelId }.take(80))
         } catch (_: JSONException) {
             Result.failure(
                 AiProviderException(ProviderHealthStatus.UNKNOWN_STATUS, "Malformed JSON returned by Gemini /models endpoint.")
@@ -828,11 +1172,12 @@ class GeminiCompatibleAdapter(
                 return Result.failure(AiProviderException(status, msg))
             }
 
-        val quotaHeader = AdapterCommon.extractQuotaSummary(response.headers)
+        val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
+        val quotaHeader = parsedQuota?.summaryText
         if (response.statusCode !in 200..299) {
             val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
             return Result.failure(
-                AiProviderException(status, msg, response.statusCode, quotaHeader)
+                AiProviderException(status, msg, response.statusCode, quotaHeader, parsedQuota)
             )
         }
 
@@ -868,13 +1213,217 @@ class GeminiCompatibleAdapter(
                     promptTokens = usage?.optInt("promptTokenCount", -1)?.takeIf { it >= 0 },
                     completionTokens = usage?.optInt("candidatesTokenCount", -1)?.takeIf { it >= 0 },
                     totalTokens = usage?.optInt("totalTokenCount", -1)?.takeIf { it >= 0 },
-                    providerQuotaHeader = quotaHeader
+                    providerQuotaHeader = quotaHeader,
+                    parsedQuota = parsedQuota
                 )
             )
         } catch (_: JSONException) {
             Result.failure(
                 AiProviderException(ProviderHealthStatus.UNKNOWN_STATUS, "Malformed JSON returned by Gemini generateContent endpoint.")
             )
+        }
+    }
+}
+
+/**
+ * Adapter for Anthropic Messages API (https://api.anthropic.com/v1).
+ */
+class AnthropicCompatibleAdapter(
+    private val httpClient: AiHttpClient
+) : AiProviderAdapter {
+
+    override fun supports(format: ApiFormat): Boolean = format == ApiFormat.ANTHROPIC_COMPATIBLE
+
+    private fun anthropicHeaders(provider: AiProviderEntity, apiKey: String): Map<String, String> =
+        AdapterCommon.buildHeaders(provider, apiKey, mapOf("anthropic-version" to "2023-06-01"))
+
+    override suspend fun testConnection(
+        provider: AiProviderEntity,
+        apiKey: String
+    ): HealthCheckResult {
+        val urlValidation = ProviderSecurityValidator.validateHttpsUrl(provider.baseUrl)
+        if (!urlValidation.isValid) {
+            return HealthCheckResult(
+                status = ProviderHealthStatus.UNKNOWN_STATUS,
+                message = "Invalid provider HTTPS configuration.",
+                stage = ConnectionCheckStage.FAILED,
+                configValid = false
+            )
+        }
+        val url = AdapterCommon.resolveEndpoint(provider.baseUrl, provider.modelsEndpoint.ifBlank { "/models" })
+        val response = httpClient.get(url, anthropicHeaders(provider, apiKey))
+            .getOrElse { ex ->
+                val (status, msg) = AdapterCommon.classifyNetworkException(ex, apiKey)
+                return HealthCheckResult(
+                    status = status,
+                    message = msg,
+                    stage = ConnectionCheckStage.FAILED,
+                    configValid = true,
+                    apiReachable = false
+                )
+            }
+        val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
+        if (response.statusCode in 200..299) {
+            val validJson = runCatching { JSONObject(response.body).optJSONArray("data") != null }.getOrDefault(false)
+            return HealthCheckResult(
+                status = ProviderHealthStatus.CONNECTED,
+                message = "Anthropic credentials accepted & /models reachable (HTTP ${response.statusCode}).",
+                httpCode = response.statusCode,
+                quotaHeader = parsedQuota?.summaryText,
+                parsedQuota = parsedQuota,
+                stage = if (validJson) ConnectionCheckStage.MODELS_DISCOVERED else ConnectionCheckStage.CREDENTIALS_ACCEPTED,
+                configValid = true,
+                apiReachable = true,
+                credentialsAccepted = true,
+                modelDiscoverySucceeded = validJson,
+                inferenceSucceeded = false
+            )
+        }
+        val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
+        return HealthCheckResult(
+            status = status,
+            message = msg,
+            httpCode = response.statusCode,
+            quotaHeader = parsedQuota?.summaryText,
+            parsedQuota = parsedQuota,
+            stage = ConnectionCheckStage.API_REACHABLE,
+            configValid = true,
+            apiReachable = true,
+            credentialsAccepted = false
+        )
+    }
+
+    override suspend fun testFreeInference(
+        provider: AiProviderEntity,
+        apiKey: String,
+        model: AiModelEntity
+    ): HealthCheckResult = HealthCheckResult(
+        status = ProviderHealthStatus.UNKNOWN_STATUS,
+        message = "Anthropic models are paid by default; confirm credits or explicit spending approval before testing execution.",
+        stage = ConnectionCheckStage.FAILED,
+        configValid = true
+    )
+
+    override suspend fun discoverModels(
+        provider: AiProviderEntity,
+        apiKey: String
+    ): Result<List<DiscoveredModel>> {
+        val url = AdapterCommon.resolveEndpoint(provider.baseUrl, provider.modelsEndpoint.ifBlank { "/models" })
+        val response = httpClient.get(url, anthropicHeaders(provider, apiKey))
+            .getOrElse { ex ->
+                val (status, msg) = AdapterCommon.classifyNetworkException(ex, apiKey)
+                return Result.failure(AiProviderException(status, msg))
+            }
+        val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
+        if (response.statusCode !in 200..299) {
+            val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
+            return Result.failure(AiProviderException(status, msg, response.statusCode, parsedQuota?.summaryText, parsedQuota))
+        }
+
+        return try {
+            val root = JSONObject(response.body)
+            val data = root.optJSONArray("data")
+                ?: return Result.failure(AiProviderException(ProviderHealthStatus.UNKNOWN_STATUS, "Malformed Anthropic /models response."))
+            val models = mutableListOf<DiscoveredModel>()
+            for (i in 0 until data.length()) {
+                val obj = data.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim()
+                if (id.isEmpty()) continue
+                val displayName = obj.optString("display_name", "").trim().ifEmpty { id }
+                models += DiscoveredModel(
+                    providerId = provider.id,
+                    modelId = id,
+                    displayName = displayName,
+                    modelFamily = AdapterCommon.inferModelFamily(id),
+                    contextWindow = obj.optInt("max_tokens", 0).takeIf { it > 0 } ?: 200_000,
+                    isFreeTierEligible = false,
+                    accountAccessStatus = "DISCOVERED",
+                    supportedEndpoint = "/messages",
+                    supportsJsonMode = false,
+                    supportsVision = false,
+                    supportsTools = false,
+                    supportsStreaming = false,
+                    supportsReasoning = id.contains("3-7") || id.contains("4"),
+                    isFreeVerified = false,
+                    metadataSource = "Anthropic /models"
+                )
+            }
+            Result.success(models.distinctBy { it.modelId })
+        } catch (_: JSONException) {
+            Result.failure(AiProviderException(ProviderHealthStatus.UNKNOWN_STATUS, "Malformed JSON returned by Anthropic /models."))
+        }
+    }
+
+    override suspend fun sendChat(
+        provider: AiProviderEntity,
+        apiKey: String,
+        modelId: String,
+        request: AiRequest
+    ): Result<AiResponse> {
+        val url = AdapterCommon.resolveEndpoint(provider.baseUrl, "/messages")
+        val messages = JSONArray().apply {
+            request.history.takeLast(8).forEach { msg ->
+                put(JSONObject().put("role", msg.role).put("content", msg.content))
+            }
+            put(JSONObject().put("role", "user").put("content", request.prompt))
+        }
+        val payload = JSONObject().apply {
+            put("model", modelId)
+            put("max_tokens", request.maxTokens)
+            put("system", AdapterCommon.systemPromptForTask(request.taskType))
+            put("messages", messages)
+        }.toString()
+
+        val response = httpClient.postJson(url, anthropicHeaders(provider, apiKey), payload)
+            .getOrElse { ex ->
+                val (status, msg) = AdapterCommon.classifyNetworkException(ex, apiKey)
+                return Result.failure(AiProviderException(status, msg))
+            }
+        val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
+        if (response.statusCode !in 200..299) {
+            val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
+            return Result.failure(AiProviderException(status, msg, response.statusCode, parsedQuota?.summaryText, parsedQuota))
+        }
+
+        return try {
+            val root = JSONObject(response.body)
+            val contentArr = root.optJSONArray("content")
+            val text = buildString {
+                if (contentArr != null) {
+                    for (i in 0 until contentArr.length()) {
+                        val block = contentArr.optJSONObject(i)
+                        if (block?.optString("type") == "text") {
+                            val t = block.optString("text", "")
+                            if (t.isNotEmpty()) {
+                                if (isNotEmpty()) append("\n")
+                                append(t)
+                            }
+                        }
+                    }
+                }
+            }.trim()
+            if (text.isEmpty()) {
+                return Result.failure(AiProviderException(ProviderHealthStatus.UNKNOWN_STATUS, "Anthropic returned an empty response."))
+            }
+            val usage = root.optJSONObject("usage")
+            val inTok = usage?.optInt("input_tokens", -1)?.takeIf { it >= 0 }
+            val outTok = usage?.optInt("output_tokens", -1)?.takeIf { it >= 0 }
+            val totalTok = if (inTok != null && outTok != null) inTok + outTok else null
+            Result.success(
+                AiResponse(
+                    text = text,
+                    providerId = provider.id,
+                    providerName = provider.displayName,
+                    modelId = modelId,
+                    promptTokens = inTok,
+                    completionTokens = outTok,
+                    totalTokens = totalTok,
+                    providerQuotaHeader = parsedQuota?.summaryText,
+                    parsedQuota = parsedQuota
+                )
+            )
+        } catch (_: JSONException) {
+            Result.failure(AiProviderException(ProviderHealthStatus.UNKNOWN_STATUS, "Malformed JSON returned by Anthropic /messages."))
         }
     }
 }
@@ -891,7 +1440,7 @@ class CustomProtocolFallbackAdapter : AiProviderAdapter {
         apiKey: String
     ): HealthCheckResult = HealthCheckResult(
         status = ProviderHealthStatus.UNKNOWN_STATUS,
-        message = "Custom non-standard protocol is not implemented. Use OpenAI-Compatible or Gemini-Compatible.",
+        message = "Custom non-standard protocol is not implemented. Use OpenAI-Compatible, Gemini-Compatible, or Anthropic-Compatible.",
         stage = ConnectionCheckStage.FAILED,
         configValid = false
     )
@@ -929,7 +1478,8 @@ class AiProviderException(
     val healthStatus: ProviderHealthStatus,
     override val message: String,
     val httpCode: Int? = null,
-    val quotaHeader: String? = null
+    val quotaHeader: String? = null,
+    val parsedQuota: ParsedRateLimitHeaders? = null
 ) : Exception(message)
 
 class ProviderAdapterRegistry(
@@ -944,6 +1494,7 @@ class ProviderAdapterRegistry(
                 listOf(
                     OpenAiCompatibleAdapter(httpClient),
                     GeminiCompatibleAdapter(httpClient),
+                    AnthropicCompatibleAdapter(httpClient),
                     CustomProtocolFallbackAdapter()
                 )
             )

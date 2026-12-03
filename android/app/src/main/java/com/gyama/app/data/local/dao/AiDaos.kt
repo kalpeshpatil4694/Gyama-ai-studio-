@@ -6,10 +6,13 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import com.gyama.app.core.ai.AiTaskType
 import com.gyama.app.data.local.entity.AiApiKeyEntity
 import com.gyama.app.data.local.entity.AiChatMessageEntity
+import com.gyama.app.data.local.entity.AiEntitlementEntity
 import com.gyama.app.data.local.entity.AiModelEntity
 import com.gyama.app.data.local.entity.AiProviderEntity
+import com.gyama.app.data.local.entity.AiQuotaUsageEntity
 import com.gyama.app.data.local.entity.OperationalKnowledgeEntity
 import kotlinx.coroutines.flow.Flow
 
@@ -44,6 +47,9 @@ interface AiApiKeyDao {
 
     @Query("SELECT * FROM ai_api_keys WHERE providerId = :providerId ORDER BY createdAt DESC")
     suspend fun getKeysForProvider(providerId: String): List<AiApiKeyEntity>
+
+    @Query("SELECT * FROM ai_api_keys ORDER BY createdAt DESC")
+    suspend fun getAllKeysSnapshot(): List<AiApiKeyEntity>
 
     @Query("SELECT * FROM ai_api_keys WHERE id = :id")
     suspend fun getKeyById(id: String): AiApiKeyEntity?
@@ -86,6 +92,57 @@ interface AiModelDao {
 }
 
 @Dao
+interface AiEntitlementDao {
+    @Query("SELECT * FROM ai_entitlements ORDER BY updatedAt DESC")
+    fun observeAllEntitlements(): Flow<List<AiEntitlementEntity>>
+
+    @Query("SELECT * FROM ai_entitlements WHERE providerId = :providerId ORDER BY updatedAt DESC")
+    suspend fun getEntitlementsForProvider(providerId: String): List<AiEntitlementEntity>
+
+    @Query("SELECT * FROM ai_entitlements ORDER BY updatedAt DESC")
+    suspend fun getAllEntitlementsSnapshot(): List<AiEntitlementEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertEntitlement(entitlement: AiEntitlementEntity): Long
+
+    @Update
+    suspend fun updateEntitlement(entitlement: AiEntitlementEntity)
+
+    @Delete
+    suspend fun deleteEntitlement(entitlement: AiEntitlementEntity)
+}
+
+@Dao
+interface AiQuotaUsageDao {
+    @Query("SELECT * FROM ai_quota_usage ORDER BY updatedAt DESC")
+    fun observeAllQuotaUsage(): Flow<List<AiQuotaUsageEntity>>
+
+    @Query("SELECT * FROM ai_quota_usage ORDER BY updatedAt DESC")
+    suspend fun getAllQuotaUsageSnapshot(): List<AiQuotaUsageEntity>
+
+    @Query("SELECT * FROM ai_quota_usage WHERE providerId = :providerId ORDER BY updatedAt DESC")
+    suspend fun getQuotaUsageForProvider(providerId: String): List<AiQuotaUsageEntity>
+
+    @Query(
+        "SELECT * FROM ai_quota_usage WHERE providerId = :providerId AND keyId = :keyId " +
+            "AND modelId = :modelId AND periodKey = :periodKey AND taskType = :taskType LIMIT 1"
+    )
+    suspend fun findUsageRecord(
+        providerId: String,
+        keyId: String,
+        modelId: String,
+        periodKey: String,
+        taskType: AiTaskType
+    ): AiQuotaUsageEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertUsage(usage: AiQuotaUsageEntity): Long
+
+    @Query("DELETE FROM ai_quota_usage WHERE providerId = :providerId")
+    suspend fun deleteUsageForProvider(providerId: String)
+}
+
+@Dao
 interface AiChatDao {
     @Query("SELECT * FROM ai_chat_messages ORDER BY createdAt ASC, id ASC")
     fun observeMessages(): Flow<List<AiChatMessageEntity>>
@@ -104,6 +161,9 @@ interface AiChatDao {
 interface OperationalKnowledgeDao {
     @Query("SELECT * FROM operational_knowledge ORDER BY createdAt DESC LIMIT 100")
     fun observeKnowledge(): Flow<List<OperationalKnowledgeEntity>>
+
+    @Query("SELECT * FROM operational_knowledge ORDER BY createdAt DESC LIMIT 100")
+    suspend fun getKnowledgeSnapshot(): List<OperationalKnowledgeEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(entry: OperationalKnowledgeEntity): Long

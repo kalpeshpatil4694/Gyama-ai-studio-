@@ -1,5 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AiProviderEntitlement,
+  AiProviderModel,
+  AiProviderState,
   AppLanguage,
   GyamaProject,
   GyamaSettings,
@@ -10,6 +13,12 @@ import {
   ProjectStatus,
   TaskStatus,
 } from '../types/gyama';
+import {
+  BUILT_IN_WEB_PROVIDERS,
+  identifyProviderFromApiKey,
+  maskApiKey,
+  redactApiSecrets,
+} from '../core/aiProviderIntelligence';
 
 const STORAGE_KEYS = {
   projects: 'gyama_v1_projects',
@@ -158,6 +167,11 @@ export function useGyamaStore() {
       strictLocalOnly: true,
     })
   );
+  // Session-only in-memory key vault (raw keys NEVER persisted to localStorage or exports)
+  const sessionSecretsRef = useRef<Map<string, string>>(new Map());
+  const [aiProviders, setAiProviders] = useState<AiProviderState[]>(() => BUILT_IN_WEB_PROVIDERS);
+  const [aiModels, setAiModels] = useState<AiProviderModel[]>([]);
+  const [aiEntitlements, setAiEntitlements] = useState<AiProviderEntitlement[]>([]);
 
   useEffect(() => safeWrite(STORAGE_KEYS.projects, projects), [projects]);
   useEffect(() => safeWrite(STORAGE_KEYS.notifications, notifications), [notifications]);
@@ -510,12 +524,261 @@ export function useGyamaStore() {
     setSettings((prev) => ({ ...prev, darkTheme }));
   }, []);
 
+  const testWebProviderConnection = useCallback(
+    async (providerId: string): Promise<string> => {
+      const provider = aiProviders.find((p) => p.id === providerId);
+      const secret = sessionSecretsRef.current.get(providerId);
+      if (!provider || !secret) {
+        setAiProviders((prev) =>
+          prev.map((p) =>
+            p.id === providerId
+              ? { ...p, hasKey: false, connectionStatus: 'NOT_CONNECTED', lastError: 'Add an API key first.' }
+              : p
+          )
+        );
+        return 'Add an API key first to test connection.';
+      }
+      try {
+        const url = `${provider.baseUrl.replace(/\/$/, '')}${provider.modelsEndpoint || '/models'}`;
+        const headers: Record<string, string> = {};
+        if (provider.apiFormat === 'GEMINI_COMPATIBLE') {
+          headers['x-goog-api-key'] = secret;
+        } else if (provider.apiFormat === 'ANTHROPIC_COMPATIBLE') {
+          headers['x-api-key'] = secret;
+          headers['anthropic-version'] = '2023-06-01';
+        } else {
+          headers['Authorization'] = `Bearer ${secret}`;
+        }
+        const resp = await fetch(url, { method: 'GET', headers });
+        const reqRem = resp.headers.get('x-ratelimit-remaining-requests');
+        const tokRem = resp.headers.get('x-ratelimit-remaining-tokens');
+        const nextStatus = resp.ok
+          ? 'CONNECTED'
+          : resp.status === 401 || resp.status === 403
+            ? 'INVALID_KEY'
+            : resp.status === 429
+              ? 'RATE_LIMITED'
+              : 'ERROR';
+        setAiProviders((prev) =>
+          prev.map((p) =>
+            p.id === providerId
+              ? {
+                  ...p,
+                  connectionStatus: nextStatus,
+                  remainingRequests: reqRem !== null ? Number(reqRem) : p.remainingRequests,
+                  remainingTokens: tokRem !== null ? Number(tokRem) : p.remainingTokens,
+                  lastError: resp.ok ? null : `HTTP ${resp.status}`,
+                }
+              : p
+          )
+        );
+        return resp.ok
+          ? `${provider.displayName}: CONNECTED (HTTP ${resp.status})`
+          : `${provider.displayName}: ${nextStatus} (HTTP ${resp.status})`;
+      } catch (err) {
+        const safeErr = redactApiSecrets(err instanceof Error ? err.message : 'Network error', secret);
+        setAiProviders((prev) =>
+          prev.map((p) => (p.id === providerId ? { ...p, connectionStatus: 'ERROR', lastError: safeErr } : p))
+        );
+        return `${provider.displayName}: ${safeErr}`;
+      }
+    },
+    [aiProviders]
+  );
+
+  const refreshWebProviderModels = useCallback(
+    async (providerId: string): Promise<string> => {
+      const provider = aiProviders.find((p) => p.id === providerId);
+      const secret = sessionSecretsRef.current.get(providerId);
+      if (!provider || !secret) return 'Add an API key first.';
+      try {
+        const url = `${provider.baseUrl.replace(/\/$/, '')}${provider.modelsEndpoint || '/models'}`;
+        const headers: Record<string, string> = {};
+        if (provider.apiFormat === 'GEMINI_COMPATIBLE') headers['x-goog-api-key'] = secret;
+        else if (provider.apiFormat === 'ANTHROPIC_COMPATIBLE') {
+          headers['x-api-key'] = secret;
+          headers['anthropic-version'] = '2023-06-01';
+        } else headers['Authorization'] = `Bearer ${secret}`;
+        const resp = await fetch(url, { method: 'GET', headers });
+        if (!resp.ok) {
+          return `${provider.displayName}: discovery failed (HTTP ${resp.status})`;
+        }
+        const json = (await resp.json()) as Record<string, unknown>;
+        const rawList = Array.isArray(json.data)
+          ? (json.data as Array<Record<string, unknown>>)
+          : Array.isArray(json.models)
+            ? (json.models as Array<Record<string, unknown>>)
+            : [];
+        const discovered: AiProviderModel[] = rawList
+          .map((item, idx): AiProviderModel | null => {
+            const rawId = String(item.id ?? item.name ?? '').replace(/^models\//, '').trim();
+            if (!rawId) return null;
+            const pricing = item.pricing as Record<string, unknown> | undefined;
+            const inPrice = pricing?.prompt !== undefined ? Number(pricing.prompt) * 1_000_000 : null;
+            const outPrice = pricing?.completion !== undefined ? Number(pricing.completion) * 1_000_000 : null;
+            const isFreeOpenRouter = provider.id === 'openrouter_free' && rawId.endsWith(':free');
+            const freeVerified =
+              isFreeOpenRouter ||
+              (provider.freeTierStatus === 'FREE_VERIFIED' &&
+                (rawId.includes('flash') || rawId.includes('llama') || rawId.includes('gemma')));
+            return {
+              id: `${provider.id}::${rawId}`,
+              providerId: provider.id,
+              modelId: rawId,
+              displayName: String(item.displayName ?? item.display_name ?? item.name ?? rawId),
+              modelFamily: '',
+              contextWindow: Number(item.context_window ?? item.context_length ?? item.inputTokenLimit ?? 0) || null,
+              maxOutputTokens: Number(item.max_output_tokens ?? item.outputTokenLimit ?? 0) || null,
+              inputPricePerMillionUsd: inPrice !== null && !Number.isNaN(inPrice) ? inPrice : null,
+              outputPricePerMillionUsd: outPrice !== null && !Number.isNaN(outPrice) ? outPrice : null,
+              freeTierEligible: freeVerified ? true : provider.freeTierStatus === 'PAID_ONLY' ? false : null,
+              isFreeVerified: freeVerified,
+              isEnabled: true,
+              isDefault: idx === 0,
+              isDiscovered: true,
+              supportedEndpoint: provider.apiFormat === 'GEMINI_COMPATIBLE' ? ':generateContent' : '/chat/completions',
+              supportsStreaming: false,
+              supportsJsonMode: true,
+              supportsTools: false,
+              supportsVision: false,
+              supportsAudio: false,
+              supportsEmbeddings: false,
+              supportsReasoning: false,
+              paidUsageApproved: false,
+              paidMaxSpendUsd: 0,
+              paidSpentUsd: 0,
+              lastVerifiedAt: Date.now(),
+              lastTestError: null,
+              unavailableReason: null,
+            };
+          })
+          .filter((x): x is AiProviderModel => x !== null)
+          .slice(0, 60);
+
+        setAiModels((prev) => {
+          const map = new Map(prev.map((m) => [`${m.providerId}::${m.modelId}`, m]));
+          discovered.forEach((m) => map.set(m.id, m));
+          return Array.from(map.values());
+        });
+        setAiProviders((prev) =>
+          prev.map((p) =>
+            p.id === providerId
+              ? { ...p, connectionStatus: 'CONNECTED', lastRefreshAt: Date.now(), lastError: null }
+              : p
+          )
+        );
+        return `Discovered ${discovered.length} model(s) from ${provider.displayName}.`;
+      } catch (err) {
+        return `Discovery error: ${redactApiSecrets(err instanceof Error ? err.message : 'Unknown', secret)}`;
+      }
+    },
+    [aiProviders]
+  );
+
+  const onboardWebApiKey = useCallback(
+    async (explicitProviderId: string | null, rawKey: string): Promise<string> => {
+      const clean = rawKey.trim();
+      if (clean.length < 8) return 'Invalid API key (minimum 8 characters).';
+      const targetId = explicitProviderId || identifyProviderFromApiKey(clean)[0]?.providerId || 'google_gemini';
+      sessionSecretsRef.current.set(targetId, clean);
+      setAiProviders((prev) =>
+        prev.map((p) =>
+          p.id === targetId
+            ? { ...p, hasKey: true, isEnabled: true, maskedKeyHint: maskApiKey(clean) }
+            : p
+        )
+      );
+      const testMsg = await testWebProviderConnection(targetId);
+      const discMsg = await refreshWebProviderModels(targetId);
+      return `${testMsg} · ${discMsg}`;
+    },
+    [testWebProviderConnection, refreshWebProviderModels]
+  );
+
+  const removeWebApiKey = useCallback((providerId: string) => {
+    sessionSecretsRef.current.delete(providerId);
+    setAiProviders((prev) =>
+      prev.map((p) =>
+        p.id === providerId
+          ? { ...p, hasKey: false, maskedKeyHint: null, connectionStatus: 'NOT_CONNECTED', lastError: null }
+          : p
+      )
+    );
+  }, []);
+
+  const addWebEntitlement = useCallback(
+    (
+      providerId: string,
+      planType: AiProviderEntitlement['planType'],
+      planName: string,
+      creditsUsd: number | null
+    ) => {
+      const ent: AiProviderEntitlement = {
+        id: `ent_${Date.now()}_${Math.random()}`,
+        providerId,
+        planType,
+        planName,
+        verificationStatus: 'USER_DECLARED_NOT_VERIFIED',
+        includedModelsCsv: '*',
+        creditsRemainingUsd: creditsUsd,
+        resetPeriod: 'MONTHLY',
+        validUntil: null,
+      };
+      setAiEntitlements((prev) => [ent, ...prev]);
+    },
+    []
+  );
+
+  const deleteWebEntitlement = useCallback((id: string) => {
+    setAiEntitlements((prev) => prev.filter((e) => e.id !== id));
+  }, []);
+
+  const toggleWebPaidPolicy = useCallback((providerId: string, enabled: boolean, maxSpendUsd: number) => {
+    setAiProviders((prev) =>
+      prev.map((p) =>
+        p.id === providerId
+          ? { ...p, paidUsageEnabled: enabled && maxSpendUsd > 0, paidMaxSpendUsd: Math.max(0, maxSpendUsd) }
+          : p
+      )
+    );
+  }, []);
+
+  const disableAllWebPaidUsage = useCallback(() => {
+    setAiProviders((prev) => prev.map((p) => ({ ...p, paidUsageEnabled: false })));
+    setAiModels((prev) => prev.map((m) => ({ ...m, paidUsageApproved: false })));
+  }, []);
+
+  const toggleWebModelEnabled = useCallback((modelId: string, enabled: boolean) => {
+    setAiModels((prev) => prev.map((m) => (m.id === modelId ? { ...m, isEnabled: enabled } : m)));
+  }, []);
+
+  const updateWebModelPricing = useCallback(
+    (modelId: string, inputPrice: number | null, outputPrice: number | null, freeEligible: boolean | null) => {
+      setAiModels((prev) =>
+        prev.map((m) =>
+          m.id === modelId
+            ? {
+                ...m,
+                inputPricePerMillionUsd: inputPrice,
+                outputPricePerMillionUsd: outputPrice,
+                freeTierEligible: freeEligible,
+              }
+            : m
+        )
+      );
+    },
+    []
+  );
+
   return {
     projects,
     notifications,
     deliverables,
     assistantNotes,
     settings,
+    aiProviders,
+    aiModels,
+    aiEntitlements,
     createProject,
     updateProject,
     deleteProject,
@@ -533,5 +796,15 @@ export function useGyamaStore() {
     resetAllLocalData,
     setLanguage,
     setDarkTheme,
+    onboardWebApiKey,
+    removeWebApiKey,
+    testWebProviderConnection,
+    refreshWebProviderModels,
+    addWebEntitlement,
+    deleteWebEntitlement,
+    toggleWebPaidPolicy,
+    disableAllWebPaidUsage,
+    toggleWebModelEnabled,
+    updateWebModelPricing,
   };
 }

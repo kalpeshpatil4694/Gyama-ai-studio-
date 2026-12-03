@@ -1,6 +1,11 @@
 package com.gyama.app
 
 import android.app.Application
+import androidx.work.Constraints
+import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkManager
 import com.gyama.app.core.export.BackupExporter
 import com.gyama.app.core.future.OfflineExpansionRegistry
 import com.gyama.app.core.security.ApiKeyManager
@@ -10,6 +15,8 @@ import com.gyama.app.data.local.GyamaDatabase
 import com.gyama.app.data.repository.AiProviderRepository
 import com.gyama.app.data.repository.GyamaRepository
 import com.gyama.app.data.repository.SettingsRepository
+import com.gyama.app.worker.CatalogRefreshWorker
+import java.util.concurrent.TimeUnit
 
 /**
  * Lightweight manual dependency container.
@@ -38,5 +45,23 @@ class GyamaApplication : Application() {
         securePrefs = SecurePrefs(this)
         apiKeyManager = ApiKeyManager(EncryptedSecretKeyStore(securePrefs))
         aiProviderRepository = AiProviderRepository(database, apiKeyManager)
+        scheduleControlledCatalogRefresh()
+    }
+
+    private fun scheduleControlledCatalogRefresh() {
+        runCatching {
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(NetworkType.CONNECTED)
+                .setRequiresBatteryNotLow(true)
+                .build()
+            val work = PeriodicWorkRequestBuilder<CatalogRefreshWorker>(12, TimeUnit.HOURS)
+                .setConstraints(constraints)
+                .build()
+            WorkManager.getInstance(this).enqueueUniquePeriodicWork(
+                "gyama_catalog_refresh",
+                ExistingPeriodicWorkPolicy.KEEP,
+                work
+            )
+        }
     }
 }

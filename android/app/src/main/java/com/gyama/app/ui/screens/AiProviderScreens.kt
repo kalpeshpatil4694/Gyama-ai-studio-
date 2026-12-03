@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -37,6 +36,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -65,19 +65,28 @@ import androidx.compose.ui.unit.dp
 import com.gyama.app.core.ai.ApiFormat
 import com.gyama.app.core.ai.AuthType
 import com.gyama.app.core.ai.BuiltInProviderCatalog
-import com.gyama.app.core.ai.CostClassification
-import com.gyama.app.core.ai.FreeCostPolicyValidator
+import com.gyama.app.core.ai.EntitlementPlanType
+import com.gyama.app.core.ai.EntitlementVerificationStatus
+import com.gyama.app.core.ai.FreeTierAvailability
 import com.gyama.app.core.ai.FreeTierStatus
+import com.gyama.app.core.ai.ModelAvailabilityStatus
+import com.gyama.app.core.ai.ModelPolicyEvaluation
 import com.gyama.app.core.ai.ProviderHealthStatus
+import com.gyama.app.core.ai.ProviderIdentifier
 import com.gyama.app.core.ai.ProviderSecurityValidator
 import com.gyama.app.core.domain.AppLanguage
 import com.gyama.app.core.localization.AppStrings
 import com.gyama.app.data.local.entity.AiApiKeyEntity
+import com.gyama.app.data.local.entity.AiEntitlementEntity
+import com.gyama.app.data.local.entity.AiModelEntity
 import com.gyama.app.data.repository.AiProviderBundle
 import com.gyama.app.data.repository.CustomProviderInput
 import com.gyama.app.ui.viewmodel.AiActionBanner
 import com.gyama.app.ui.viewmodel.AiProviderUiState
 import com.gyama.app.ui.viewmodel.AiProviderViewModel
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -92,6 +101,20 @@ fun AiProvidersScreen(
     var replaceKeyTarget by remember { mutableStateOf<AiApiKeyEntity?>(null) }
     var addModelForProviderId by remember { mutableStateOf<String?>(null) }
     var expandedProviderId by remember { mutableStateOf<String?>("google_gemini") }
+    var quotaDialogBundle by remember { mutableStateOf<AiProviderBundle?>(null) }
+    var entitlementDialogProviderId by remember { mutableStateOf<String?>(null) }
+    var paidPolicyDialogBundle by remember { mutableStateOf<AiProviderBundle?>(null) }
+    var pricingDialogModel by remember { mutableStateOf<AiModelEntity?>(null) }
+    var billableTestConfirmModel by remember { mutableStateOf<Pair<String, AiModelEntity>?>(null) }
+
+    var universalKeyInput by remember { mutableStateOf("") }
+    var universalKeyNickname by remember { mutableStateOf("") }
+    val detectedCandidates = remember(universalKeyInput) {
+        ProviderIdentifier.identifyFromApiKey(universalKeyInput)
+    }
+    var selectedDetectedProviderId by remember(detectedCandidates) {
+        mutableStateOf(detectedCandidates.firstOrNull()?.providerId)
+    }
 
     if (showAddCustomDialog) {
         AddCustomProviderDialog(
@@ -152,6 +175,95 @@ fun AiProvidersScreen(
         )
     }
 
+    quotaDialogBundle?.let { bundle ->
+        QuotaDetailsDialog(
+            bundle = bundle,
+            lang = lang,
+            onDismiss = { quotaDialogBundle = null }
+        )
+    }
+
+    entitlementDialogProviderId?.let { providerId ->
+        AddEntitlementDialog(
+            lang = lang,
+            onDismiss = { entitlementDialogProviderId = null },
+            onSave = { planType, planName, verificationStatus, modelsCsv, usageSummary, restrictions, resetPeriod, creditsUsd ->
+                aiViewModel.addEntitlement(
+                    providerId = providerId,
+                    planType = planType,
+                    planName = planName,
+                    verificationStatus = verificationStatus,
+                    includedModelsCsv = modelsCsv,
+                    includedUsageSummary = usageSummary,
+                    restrictionsNote = restrictions,
+                    resetPeriod = resetPeriod,
+                    creditsRemainingUsd = creditsUsd
+                )
+                entitlementDialogProviderId = null
+            }
+        )
+    }
+
+    paidPolicyDialogBundle?.let { bundle ->
+        PaidPolicyDialog(
+            bundle = bundle,
+            lang = lang,
+            onDismiss = { paidPolicyDialogBundle = null },
+            onSave = { enabled, maxSpend, period, perTaskLimit ->
+                aiViewModel.setProviderPaidPolicy(
+                    providerId = bundle.provider.id,
+                    enabled = enabled,
+                    maxSpendUsd = maxSpend,
+                    period = period,
+                    perTaskLimitUsd = perTaskLimit
+                )
+                paidPolicyDialogBundle = null
+            }
+        )
+    }
+
+    pricingDialogModel?.let { model ->
+        UpdateModelPricingDialog(
+            model = model,
+            lang = lang,
+            onDismiss = { pricingDialogModel = null },
+            onSave = { inPrice, outPrice, freeEligible ->
+                aiViewModel.updateModelPricing(model, inPrice, outPrice, freeEligible)
+                pricingDialogModel = null
+            }
+        )
+    }
+
+    billableTestConfirmModel?.let { (providerId, model) ->
+        AlertDialog(
+            onDismissRequest = { billableTestConfirmModel = null },
+            title = { Text(AppStrings.get(lang, "ai_billable_test_title")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("${model.displayName} (${model.modelId})", fontWeight = FontWeight.SemiBold)
+                    Text(AppStrings.get(lang, "ai_billable_test_body"))
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    billableTestConfirmModel = null
+                    aiViewModel.testSingleModel(providerId, model, allowBillableExecution = true)
+                }) {
+                    Text(AppStrings.get(lang, "ai_confirm_paid_test"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { billableTestConfirmModel = null }) {
+                    Text(AppStrings.get(lang, "cancel"))
+                }
+            }
+        )
+    }
+
+    val anyPaidEnabled = aiState.providers.any {
+        it.provider.paidUsageEnabled || it.models.any { m -> m.paidUsageApproved }
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -180,18 +292,105 @@ fun AiProvidersScreen(
                         modifier = Modifier.padding(12.dp)
                     )
                 }
+
+                // Universal One-Key Onboarding Card
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = AppStrings.get(lang, "ai_universal_key_title"),
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = AppStrings.get(lang, "ai_universal_key_sub"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        OutlinedTextField(
+                            value = universalKeyInput,
+                            onValueChange = { universalKeyInput = it },
+                            label = { Text(AppStrings.get(lang, "ai_key_secret_hint")) },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        OutlinedTextField(
+                            value = universalKeyNickname,
+                            onValueChange = { universalKeyNickname = it },
+                            label = { Text(AppStrings.get(lang, "ai_key_nickname")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (detectedCandidates.isNotEmpty()) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                detectedCandidates.forEach { cand ->
+                                    FilterChip(
+                                        selected = selectedDetectedProviderId == cand.providerId,
+                                        onClick = { selectedDetectedProviderId = cand.providerId },
+                                        label = { Text("${cand.displayName} (${cand.confidence})") }
+                                    )
+                                }
+                            }
+                        }
+                        Button(
+                            onClick = {
+                                aiViewModel.submitUniversalApiKey(
+                                    rawSecret = universalKeyInput,
+                                    nickname = universalKeyNickname,
+                                    explicitProviderId = selectedDetectedProviderId
+                                ) { detectedId ->
+                                    if (detectedId != null) {
+                                        expandedProviderId = detectedId
+                                        universalKeyInput = ""
+                                        universalKeyNickname = ""
+                                    }
+                                }
+                            },
+                            enabled = !aiState.isOnboardingKey && universalKeyInput.trim().length >= 8 && aiState.isSecureStorageAvailable,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            if (aiState.isOnboardingKey) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            Text(AppStrings.get(lang, "ai_universal_onboard_btn"))
+                        }
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Button(
+                    OutlinedButton(
                         onClick = { showAddCustomDialog = true },
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(AppStrings.get(lang, "ai_add_custom_provider"))
+                    }
+                    if (anyPaidEnabled) {
+                        Button(
+                            onClick = { aiViewModel.disableAllPaidUsageImmediately() },
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                        ) {
+                            Text(AppStrings.get(lang, "ai_kill_paid_btn"))
+                        }
                     }
                 }
             }
@@ -250,6 +449,18 @@ fun AiProvidersScreen(
                 onTestFreeInference = { aiViewModel.testFreeInference(bundle.provider.id) },
                 onDiscoverModels = { aiViewModel.discoverModels(bundle.provider.id) },
                 onAddManualModel = { addModelForProviderId = bundle.provider.id },
+                onOpenQuota = { quotaDialogBundle = bundle },
+                onOpenEntitlements = { entitlementDialogProviderId = bundle.provider.id },
+                onDeleteEntitlement = { aiViewModel.deleteEntitlement(it) },
+                onOpenPaidPolicy = { paidPolicyDialogBundle = bundle },
+                onTestModel = { model, eval ->
+                    if (eval.isBillable || eval.status == ModelAvailabilityStatus.UNKNOWN_CHECKING) {
+                        billableTestConfirmModel = bundle.provider.id to model
+                    } else {
+                        aiViewModel.testSingleModel(bundle.provider.id, model, allowBillableExecution = false)
+                    }
+                },
+                onUpdateModelPricing = { pricingDialogModel = it },
                 onToggleModel = { model, enabled -> aiViewModel.toggleModelEnabled(model, enabled) },
                 onSetDefaultModel = { aiViewModel.setDefaultModel(it) },
                 onDeleteModel = { aiViewModel.deleteModel(it) },
@@ -282,14 +493,21 @@ private fun ProviderCard(
     onTestFreeInference: () -> Unit,
     onDiscoverModels: () -> Unit,
     onAddManualModel: () -> Unit,
-    onToggleModel: (com.gyama.app.data.local.entity.AiModelEntity, Boolean) -> Unit,
-    onSetDefaultModel: (com.gyama.app.data.local.entity.AiModelEntity) -> Unit,
-    onDeleteModel: (com.gyama.app.data.local.entity.AiModelEntity) -> Unit,
+    onOpenQuota: () -> Unit,
+    onOpenEntitlements: () -> Unit,
+    onDeleteEntitlement: (AiEntitlementEntity) -> Unit,
+    onOpenPaidPolicy: () -> Unit,
+    onTestModel: (AiModelEntity, ModelPolicyEvaluation) -> Unit,
+    onUpdateModelPricing: (AiModelEntity) -> Unit,
+    onToggleModel: (AiModelEntity, Boolean) -> Unit,
+    onSetDefaultModel: (AiModelEntity) -> Unit,
+    onDeleteModel: (AiModelEntity) -> Unit,
     onOpenUrl: (String) -> Unit
 ) {
     val p = bundle.provider
     val guide = BuiltInProviderCatalog.getGuide(p.id) ?: BuiltInProviderCatalog.defaultCustomGuide()
     var showGuide by remember(p.id) { mutableStateOf(false) }
+    val effectiveHealth = bundle.effectiveHealthStatus
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -309,7 +527,6 @@ private fun ProviderCard(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Header row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -323,13 +540,18 @@ private fun ProviderCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${p.freeTierStatus.name}  ·  ${p.healthStatus.name}  ·  ${bundle.activeKeyCount} key(s)  ·  ${bundle.verifiedFreeModelCount}/${bundle.enabledModelCount} free model(s)",
+                        text = "${effectiveHealth.name}  ·  ${bundle.activeKeyCount} key(s)  ·  ${p.freeTierStatus.name}",
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (p.healthStatus == ProviderHealthStatus.CONNECTED) {
+                        color = if (effectiveHealth == ProviderHealthStatus.CONNECTED) {
                             MaterialTheme.colorScheme.primary
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
                         }
+                    )
+                    Text(
+                        text = "Models: ${bundle.models.size} total · ${bundle.readyModelCount} ready · ${bundle.checkingModelCount} checking · ${bundle.blockedOrUnavailableModelCount} blocked",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 IconButton(onClick = onMoveUp, modifier = Modifier.size(32.dp)) {
@@ -346,7 +568,6 @@ private fun ProviderCard(
                 }
             }
 
-            // Enable / Pause / Delete controls
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -374,7 +595,7 @@ private fun ProviderCard(
             if (p.freeTierStatus == FreeTierStatus.UNKNOWN) {
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f)
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
                 ) {
                     Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
@@ -393,24 +614,37 @@ private fun ProviderCard(
                 }
             }
 
-            if (!p.lastError.isNullOrBlank()) {
+            if (!p.lastError.isNullOrBlank() && bundle.activeKeyCount > 0) {
                 Text(
                     text = p.lastError,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
+                )
+            } else if (bundle.activeKeyCount == 0 && p.isEnabled) {
+                Text(
+                    text = AppStrings.get(lang, "ai_add_key_first_hint"),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
             if (isExpanded) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
 
-                // Protocol + Quota docs metadata
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(
                         text = "${p.apiFormat.name} · ${p.authType.name} · ${p.baseUrl}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    if (p.accountPlanName.isNotBlank() || p.accountCreditsRemainingUsd != null) {
+                        val bal = p.accountCreditsRemainingUsd?.let { " · Credits: $${"%.2f".format(it)}" } ?: ""
+                        Text(
+                            text = "Account: ${p.accountPlanName.ifBlank { "Verified" }}$bal",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     if (p.freeQuotaDocs.isNotBlank()) {
                         Text(
                             text = p.freeQuotaDocs,
@@ -418,23 +652,15 @@ private fun ProviderCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    if (p.rateLimitDocs.isNotBlank()) {
+                    if (p.lastCatalogRefreshAt != null) {
                         Text(
-                            text = p.rateLimitDocs,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    if (p.lastVerifiedDate.isNotBlank()) {
-                        Text(
-                            text = "${AppStrings.get(lang, "quota_verified_date")}: ${p.lastVerifiedDate}",
+                            text = "Catalog refreshed: ${formatTimestamp(p.lastCatalogRefreshAt)} (${p.catalogDataSource})",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
 
-                // Official Links & Setup Guide toggle
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -469,10 +695,7 @@ private fun ProviderCard(
                         ) {
                             val steps = if (lang == AppLanguage.MARATHI) guide.stepsMr else guide.stepsEn
                             steps.forEachIndexed { idx, step ->
-                                Text(
-                                    text = "${idx + 1}. $step",
-                                    style = MaterialTheme.typography.bodySmall
-                                )
+                                Text(text = "${idx + 1}. $step", style = MaterialTheme.typography.bodySmall)
                             }
                             Text(
                                 text = if (lang == AppLanguage.MARATHI) guide.zeroCostNoteMr else guide.zeroCostNoteEn,
@@ -483,7 +706,7 @@ private fun ProviderCard(
                     }
                 }
 
-                // Primary Actions: Test Connection, Discover Models, Add Key, Add Model
+                // Primary Actions
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -493,7 +716,10 @@ private fun ProviderCard(
                         Spacer(Modifier.width(6.dp))
                         Text(AppStrings.get(lang, "ai_add_key"))
                     }
-                    OutlinedButton(onClick = onTestProvider, enabled = !isBusy && bundle.isSecureStorageAvailable) {
+                    OutlinedButton(
+                        onClick = onTestProvider,
+                        enabled = !isBusy && bundle.isSecureStorageAvailable && bundle.activeKeyCount > 0
+                    ) {
                         if (isBusy) {
                             CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
                             Spacer(Modifier.width(6.dp))
@@ -506,10 +732,13 @@ private fun ProviderCard(
                         }
                     }
                     if (p.supportsModelDiscovery) {
-                        OutlinedButton(onClick = onDiscoverModels, enabled = !isBusy && bundle.isSecureStorageAvailable) {
+                        OutlinedButton(
+                            onClick = onDiscoverModels,
+                            enabled = !isBusy && bundle.isSecureStorageAvailable && bundle.activeKeyCount > 0
+                        ) {
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text(AppStrings.get(lang, "ai_discover_models"))
+                            Text(AppStrings.get(lang, "ai_refresh_models"))
                         }
                     }
                     OutlinedButton(onClick = onAddManualModel) {
@@ -517,14 +746,59 @@ private fun ProviderCard(
                         Spacer(Modifier.width(4.dp))
                         Text(AppStrings.get(lang, "ai_add_manual_model"))
                     }
+                    OutlinedButton(onClick = onOpenQuota) {
+                        Text(AppStrings.get(lang, "ai_view_quota"))
+                    }
+                    OutlinedButton(onClick = onOpenEntitlements) {
+                        Text(AppStrings.get(lang, "ai_edit_entitlement"))
+                    }
+                    OutlinedButton(onClick = onOpenPaidPolicy) {
+                        Text(AppStrings.get(lang, "ai_paid_policy"))
+                    }
+                }
+
+                // Entitlements Section
+                if (bundle.entitlements.isNotEmpty()) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                    Text(
+                        text = "Account Entitlements & Credits",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                    bundle.entitlements.forEach { ent ->
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = "${ent.planName} (${ent.planType.name})",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                    Text(
+                                        text = "${ent.verificationStatus.name} · Models: ${ent.includedModelsCsv} · Reset: ${ent.resetPeriod}" +
+                                            (ent.creditsRemainingUsd?.let { " · Balance: $${"%.2f".format(it)}" } ?: ""),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(onClick = { onDeleteEntitlement(ent) }, modifier = Modifier.size(28.dp)) {
+                                    Icon(Icons.Default.Delete, contentDescription = AppStrings.get(lang, "delete"), modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // API Keys List
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-                Text(
-                    text = AppStrings.get(lang, "ai_api_keys_section"),
-                    style = MaterialTheme.typography.labelLarge
-                )
+                Text(text = AppStrings.get(lang, "ai_api_keys_section"), style = MaterialTheme.typography.labelLarge)
                 if (bundle.keys.isEmpty()) {
                     Text(
                         text = "0 keys added.",
@@ -555,7 +829,7 @@ private fun ProviderCard(
                                             fontWeight = FontWeight.Medium
                                         )
                                         Text(
-                                            text = key.healthStatus.name,
+                                            text = if (hasStoredSecret) key.healthStatus.name else "MISSING SECRET",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
@@ -567,10 +841,7 @@ private fun ProviderCard(
                                             )
                                         }
                                     }
-                                    Switch(
-                                        checked = key.isEnabled,
-                                        onCheckedChange = { onToggleKey(key, it) }
-                                    )
+                                    Switch(checked = key.isEnabled, onCheckedChange = { onToggleKey(key, it) })
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     TextButton(onClick = { onTestKey(key) }, enabled = !isBusy) {
@@ -590,85 +861,140 @@ private fun ProviderCard(
 
                 // Models List
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-                Text(
-                    text = AppStrings.get(lang, "ai_models_section"),
-                    style = MaterialTheme.typography.labelLarge
-                )
+                Text(text = AppStrings.get(lang, "ai_models_section"), style = MaterialTheme.typography.labelLarge)
                 bundle.models.forEach { model ->
+                    val eval = bundle.modelEvaluations[model.modelId]
+                        ?: ModelPolicyEvaluation(
+                            status = model.availabilityStatus,
+                            legacyCostClassification = com.gyama.app.core.ai.CostClassification.UNKNOWN_COST,
+                            eligibleForAutoRouting = false,
+                            requiresExplicitPaidApproval = true,
+                            isBillable = false,
+                            publicPricing = com.gyama.app.core.ai.PublicPricingInfo(),
+                            freeTierAvailability = FreeTierAvailability.UNKNOWN,
+                            matchedEntitlement = null,
+                            subscriptionCovered = false,
+                            creditCovered = false,
+                            creditBalanceUsd = null,
+                            estimatedRequestCostUsd = null,
+                            paidUsageAuthorization = com.gyama.app.core.ai.PaidUsageAuthorizationState.DISABLED,
+                            remainingQuotaSummary = "NOT EXPOSED",
+                            explanation = model.statusReason.ifBlank { "Pending verification." }
+                        )
+
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = model.displayName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (model.isDefault) {
+                                            Text(
+                                                text = AppStrings.get(lang, "ai_default_badge"),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
                                     Text(
-                                        text = model.displayName,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
+                                        text = buildString {
+                                            append(model.modelId)
+                                            if (model.modelFamily.isNotBlank()) append(" · ${model.modelFamily}")
+                                            if (model.contextWindow != null) append(" · ${model.contextWindow / 1000}k ctx") else append(" · ctx: UNKNOWN")
+                                            if (model.maxOutputTokens != null) append(" · ${model.maxOutputTokens / 1000}k out")
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    if (model.isDefault) {
-                                        Text(
-                                            text = AppStrings.get(lang, "ai_default_badge"),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
                                 }
-                                val policy = FreeCostPolicyValidator.evaluate(p, model)
-                                val costBadgeKey = when (policy.classification) {
-                                    CostClassification.FREE_VERIFIED, CostClassification.FREE_LIMITED -> "ai_verified_free_badge"
-                                    CostClassification.PAID_ONLY -> "ai_paid_blocked_badge"
-                                    CostClassification.UNKNOWN_COST -> "ai_unverified_blocked_badge"
-                                }
-                                val caps = buildList {
-                                    add(model.modelId)
-                                    if (model.contextWindow != null) add("${model.contextWindow / 1000}k ctx")
-                                    if (model.supportsJsonMode) add("JSON")
-                                }.joinToString(" · ")
-                                Text(
-                                    text = caps,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Text(
-                                    text = AppStrings.get(lang, costBadgeKey),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = if (policy.eligibleForAutoRouting) {
-                                        MaterialTheme.colorScheme.primary
-                                    } else {
-                                        MaterialTheme.colorScheme.error
-                                    }
-                                )
-                            }
-                            if (!model.isDefault) {
-                                TextButton(onClick = { onSetDefaultModel(model) }) {
-                                    Text(AppStrings.get(lang, "ai_set_default"))
+                                Switch(checked = model.isEnabled, onCheckedChange = { onToggleModel(model, it) })
+                                IconButton(onClick = { onDeleteModel(model) }, modifier = Modifier.size(30.dp)) {
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        contentDescription = AppStrings.get(lang, "delete"),
+                                        modifier = Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
                                 }
                             }
-                            Switch(
-                                checked = model.isEnabled,
-                                onCheckedChange = { onToggleModel(model, it) }
+
+                            Text(
+                                text = statusLabel(eval.status),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (eval.eligibleForAutoRouting) {
+                                    MaterialTheme.colorScheme.primary
+                                } else if (eval.status == ModelAvailabilityStatus.UNKNOWN_CHECKING) {
+                                    MaterialTheme.colorScheme.tertiary
+                                } else {
+                                    MaterialTheme.colorScheme.error
+                                }
                             )
-                            IconButton(onClick = { onDeleteModel(model) }, modifier = Modifier.size(30.dp)) {
-                                Icon(
-                                    Icons.Default.Delete,
-                                    contentDescription = AppStrings.get(lang, "delete"),
-                                    modifier = Modifier.size(16.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                            Text(
+                                text = eval.explanation,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = "Pricing: ${eval.publicPricing.formatSummary()} · Free Quota: ${eval.freeTierAvailability.name} · ${eval.remainingQuotaSummary}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            val capList = buildList {
+                                if (model.supportsJsonMode) add("JSON")
+                                if (model.supportsStreaming) add("Stream")
+                                if (model.supportsTools) add("Tools")
+                                if (model.supportsVision) add("Vision")
+                                if (model.supportsAudio) add("Audio")
+                                if (model.supportsEmbeddings) add("Embed")
+                                if (model.supportsReasoning) add("Reasoning")
+                            }
+                            Text(
+                                text = "Capabilities: ${if (capList.isEmpty()) "Text / UNKNOWN" else capList.joinToString(", ")}" +
+                                    (model.lastVerifiedAt?.let { " · Verified: ${formatTimestamp(it)}" } ?: ""),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (bundle.activeKeyCount > 0) {
+                                    TextButton(onClick = { onTestModel(model, eval) }, enabled = !isBusy) {
+                                        Text(AppStrings.get(lang, "ai_test_model"))
+                                    }
+                                }
+                                TextButton(onClick = { onUpdateModelPricing(model) }) {
+                                    Text(AppStrings.get(lang, "ai_update_pricing"))
+                                }
+                                if (!model.isDefault) {
+                                    TextButton(onClick = { onSetDefaultModel(model) }) {
+                                        Text(AppStrings.get(lang, "ai_set_default"))
+                                    }
+                                }
                             }
                         }
                     }
@@ -676,6 +1002,313 @@ private fun ProviderCard(
             }
         }
     }
+}
+
+private fun statusLabel(status: ModelAvailabilityStatus): String = when (status) {
+    ModelAvailabilityStatus.READY_FREE_QUOTA -> "READY · FREE QUOTA"
+    ModelAvailabilityStatus.READY_SUBSCRIPTION -> "READY · SUBSCRIPTION"
+    ModelAvailabilityStatus.READY_CREDITS -> "READY · CREDITS"
+    ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED -> "PAID · APPROVAL REQUIRED"
+    ModelAvailabilityStatus.UNKNOWN_CHECKING -> "UNKNOWN · CHECKING"
+    ModelAvailabilityStatus.UNAVAILABLE -> "UNAVAILABLE"
+    ModelAvailabilityStatus.INVALID_KEY -> "INVALID KEY"
+    ModelAvailabilityStatus.RATE_LIMITED -> "RATE LIMITED"
+    ModelAvailabilityStatus.UNSUPPORTED_CAPABILITY -> "UNSUPPORTED CAPABILITY"
+}
+
+private fun formatTimestamp(ts: Long): String =
+    SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(ts))
+
+@Composable
+private fun QuotaDetailsDialog(
+    bundle: AiProviderBundle,
+    lang: AppLanguage,
+    onDismiss: () -> Unit
+) {
+    val snap = bundle.quotaSnapshot
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("${bundle.provider.displayName} — Quota") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (snap == null) {
+                    Text("NOT EXPOSED")
+                } else {
+                    listOf(
+                        snap.rpmLimit,
+                        snap.rpdLimit,
+                        snap.tpmLimit,
+                        snap.tpdLimit,
+                        snap.remainingRequests,
+                        snap.remainingTokens
+                    ).forEach { metric ->
+                        Text(
+                            text = "${metric.label}: ${metric.valueText} [${metric.sourceType.name}]",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    snap.resetAtMillis?.let { resetMs ->
+                        Text(
+                            text = "Reset: ${formatTimestamp(resetMs)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                if (bundle.provider.rateLimitDocs.isNotBlank()) {
+                    HorizontalDivider()
+                    Text(
+                        text = bundle.provider.rateLimitDocs,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(AppStrings.get(lang, "dismiss")) }
+        }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun AddEntitlementDialog(
+    lang: AppLanguage,
+    onDismiss: () -> Unit,
+    onSave: (
+        EntitlementPlanType,
+        String,
+        EntitlementVerificationStatus,
+        String,
+        String,
+        String,
+        String,
+        Double?
+    ) -> Unit
+) {
+    var planType by remember { mutableStateOf(EntitlementPlanType.FREE_PLAN) }
+    var planName by remember { mutableStateOf("") }
+    var verificationStatus by remember { mutableStateOf(EntitlementVerificationStatus.USER_DECLARED_NOT_VERIFIED) }
+    var modelsCsv by remember { mutableStateOf("*") }
+    var usageSummary by remember { mutableStateOf("") }
+    var restrictions by remember { mutableStateOf("") }
+    var resetPeriod by remember { mutableStateOf("MONTHLY") }
+    var creditsRaw by remember { mutableStateOf("") }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(AppStrings.get(lang, "ai_edit_entitlement")) },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text("Plan Type", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    EntitlementPlanType.entries.forEach { t ->
+                        FilterChip(
+                            selected = planType == t,
+                            onClick = { planType = t },
+                            label = { Text(t.name) }
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = planName,
+                    onValueChange = { planName = it },
+                    label = { Text("Plan Name (e.g. Developer Pro, Free Plan)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = modelsCsv,
+                    onValueChange = { modelsCsv = it },
+                    label = { Text("Included Models (* for all, or comma-separated IDs)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = creditsRaw,
+                    onValueChange = { creditsRaw = it },
+                    label = { Text("Credit Balance USD (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = usageSummary,
+                    onValueChange = { usageSummary = it },
+                    label = { Text("Included Usage / Notes") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = restrictions,
+                    onValueChange = { restrictions = it },
+                    label = { Text("Known Restrictions") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "Manual declarations are recorded honestly as USER_DECLARED_NOT_VERIFIED. Website plans (e.g. ChatGPT Plus) do not pay for API calls.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                onSave(
+                    planType,
+                    planName.ifBlank { planType.name },
+                    verificationStatus,
+                    modelsCsv,
+                    usageSummary,
+                    restrictions,
+                    resetPeriod,
+                    creditsRaw.trim().toDoubleOrNull()
+                )
+            }) {
+                Text(AppStrings.get(lang, "save_project"))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(AppStrings.get(lang, "cancel")) }
+        }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PaidPolicyDialog(
+    bundle: AiProviderBundle,
+    lang: AppLanguage,
+    onDismiss: () -> Unit,
+    onSave: (Boolean, Double, String, Double) -> Unit
+) {
+    val p = bundle.provider
+    var enabled by remember { mutableStateOf(p.paidUsageEnabled) }
+    var confirmed by remember { mutableStateOf(p.paidUsageEnabled) }
+    var maxSpendRaw by remember { mutableStateOf(if (p.paidMaxSpendUsd > 0.0) p.paidMaxSpendUsd.toString() else "5.00") }
+    var perTaskRaw by remember { mutableStateOf(if (p.paidPerTaskLimitUsd > 0.0) p.paidPerTaskLimitUsd.toString() else "0.25") }
+    var period by remember { mutableStateOf(p.paidPeriod.ifBlank { "MONTHLY" }) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("${p.displayName} — Paid Policy") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Default policy: NO UNAUTHORIZED PAID USAGE. Spent so far: $${"%.4f".format(p.paidSpentUsd)}",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                if (!p.paidHardCapSupportedByProvider) {
+                    Text(
+                        text = "Limitation: This provider cannot enforce a hard spending cap via API. GYAMA tracks local estimates only — keep paid usage disabled unless you set a hard limit in the provider's web billing console.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Text("Authorize Paid Usage", style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = enabled, onCheckedChange = { enabled = it })
+                }
+                OutlinedTextField(
+                    value = maxSpendRaw,
+                    onValueChange = { maxSpendRaw = it },
+                    label = { Text("Maximum Spend Limit (USD)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = perTaskRaw,
+                    onValueChange = { perTaskRaw = it },
+                    label = { Text("Per-Task Spend Limit (USD, optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("DAILY", "MONTHLY").forEach { per ->
+                        FilterChip(selected = period == per, onClick = { period = per }, label = { Text(per) })
+                    }
+                }
+                if (enabled) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = confirmed, onCheckedChange = { confirmed = it })
+                        Text("I explicitly authorize paid API charges up to this cap.", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val cap = maxSpendRaw.trim().toDoubleOrNull() ?: 0.0
+                    val perTask = perTaskRaw.trim().toDoubleOrNull() ?: 0.0
+                    onSave(enabled && confirmed && cap > 0.0, cap, period, perTask)
+                },
+                enabled = !enabled || confirmed
+            ) {
+                Text(AppStrings.get(lang, "save_project"))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(AppStrings.get(lang, "cancel")) }
+        }
+    )
+}
+
+@Composable
+private fun UpdateModelPricingDialog(
+    model: AiModelEntity,
+    lang: AppLanguage,
+    onDismiss: () -> Unit,
+    onSave: (Double?, Double?, Boolean?) -> Unit
+) {
+    var inputRaw by remember { mutableStateOf(model.inputPricePerMillionUsd?.toString() ?: "") }
+    var outputRaw by remember { mutableStateOf(model.outputPricePerMillionUsd?.toString() ?: "") }
+    var freeEligible by remember { mutableStateOf(model.freeTierEligible) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("${AppStrings.get(lang, "ai_update_pricing")}: ${model.modelId}") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = inputRaw,
+                    onValueChange = { inputRaw = it },
+                    label = { Text("Input Price USD / 1M tokens") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = outputRaw,
+                    onValueChange = { outputRaw = it },
+                    label = { Text("Output Price USD / 1M tokens") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(selected = freeEligible == true, onClick = { freeEligible = true }, label = { Text("Free Quota Eligible") })
+                    FilterChip(selected = freeEligible == false, onClick = { freeEligible = false }, label = { Text("Paid Only") })
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                onSave(
+                    inputRaw.trim().toDoubleOrNull(),
+                    outputRaw.trim().toDoubleOrNull(),
+                    freeEligible
+                )
+            }) {
+                Text(AppStrings.get(lang, "save_project"))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text(AppStrings.get(lang, "cancel")) }
+        }
+    )
 }
 
 @Composable
@@ -992,7 +1625,9 @@ fun OperationalKnowledgeScreen(
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "${AppStrings.taskTypeLabel(lang, entry.taskType)} · ${if (entry.succeeded) "SUCCESS" else "FAILED"}",
+                                    text = "${AppStrings.taskTypeLabel(lang, entry.taskType)} · ${if (entry.succeeded) "SUCCESS" else "FAILED"}" +
+                                        (if (entry.errorCategory.isNotBlank()) " · ${entry.errorCategory}" else "") +
+                                        (entry.httpStatus?.let { " (HTTP $it)" } ?: ""),
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (entry.succeeded) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
                                 )
@@ -1013,6 +1648,13 @@ fun OperationalKnowledgeScreen(
                             }
                         }
                         Text(text = entry.summary, style = MaterialTheme.typography.bodyMedium)
+                        if (entry.recoveryAction.isNotBlank()) {
+                            Text(
+                                text = "Recovery: ${entry.recoveryAction}" + (entry.recoverySucceeded?.let { " (${if (it) "OK" else "BLOCKED"})" } ?: ""),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                         if (!entry.failureReason.isNullOrBlank()) {
                             Text(
                                 text = entry.failureReason,

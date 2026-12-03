@@ -11,15 +11,20 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 import com.gyama.app.core.ai.AiTaskType
 import com.gyama.app.core.ai.ApiFormat
 import com.gyama.app.core.ai.AuthType
+import com.gyama.app.core.ai.EntitlementPlanType
+import com.gyama.app.core.ai.EntitlementVerificationStatus
 import com.gyama.app.core.ai.FreeTierStatus
+import com.gyama.app.core.ai.ModelAvailabilityStatus
 import com.gyama.app.core.ai.ProviderHealthStatus
 import com.gyama.app.core.domain.ProjectPriority
 import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
 import com.gyama.app.data.local.dao.AiApiKeyDao
 import com.gyama.app.data.local.dao.AiChatDao
+import com.gyama.app.data.local.dao.AiEntitlementDao
 import com.gyama.app.data.local.dao.AiModelDao
 import com.gyama.app.data.local.dao.AiProviderDao
+import com.gyama.app.data.local.dao.AiQuotaUsageDao
 import com.gyama.app.data.local.dao.DeliverableDao
 import com.gyama.app.data.local.dao.NotificationDao
 import com.gyama.app.data.local.dao.OperationalKnowledgeDao
@@ -27,8 +32,10 @@ import com.gyama.app.data.local.dao.ProjectDao
 import com.gyama.app.data.local.dao.TaskDao
 import com.gyama.app.data.local.entity.AiApiKeyEntity
 import com.gyama.app.data.local.entity.AiChatMessageEntity
+import com.gyama.app.data.local.entity.AiEntitlementEntity
 import com.gyama.app.data.local.entity.AiModelEntity
 import com.gyama.app.data.local.entity.AiProviderEntity
+import com.gyama.app.data.local.entity.AiQuotaUsageEntity
 import com.gyama.app.data.local.entity.DeliverableFileEntity
 import com.gyama.app.data.local.entity.NotificationEntity
 import com.gyama.app.data.local.entity.OperationalKnowledgeEntity
@@ -67,6 +74,18 @@ class GyamaConverters {
     @TypeConverter fun fromAiTaskType(value: AiTaskType): String = value.name
     @TypeConverter fun toAiTaskType(value: String): AiTaskType =
         runCatching { AiTaskType.valueOf(value) }.getOrDefault(AiTaskType.GENERAL_CHAT)
+
+    @TypeConverter fun fromModelAvailabilityStatus(value: ModelAvailabilityStatus): String = value.name
+    @TypeConverter fun toModelAvailabilityStatus(value: String): ModelAvailabilityStatus =
+        runCatching { ModelAvailabilityStatus.valueOf(value) }.getOrDefault(ModelAvailabilityStatus.UNKNOWN_CHECKING)
+
+    @TypeConverter fun fromEntitlementPlanType(value: EntitlementPlanType): String = value.name
+    @TypeConverter fun toEntitlementPlanType(value: String): EntitlementPlanType =
+        runCatching { EntitlementPlanType.valueOf(value) }.getOrDefault(EntitlementPlanType.OTHER)
+
+    @TypeConverter fun fromEntitlementVerificationStatus(value: EntitlementVerificationStatus): String = value.name
+    @TypeConverter fun toEntitlementVerificationStatus(value: String): EntitlementVerificationStatus =
+        runCatching { EntitlementVerificationStatus.valueOf(value) }.getOrDefault(EntitlementVerificationStatus.USER_DECLARED_NOT_VERIFIED)
 }
 
 @Database(
@@ -78,10 +97,12 @@ class GyamaConverters {
         AiProviderEntity::class,
         AiApiKeyEntity::class,
         AiModelEntity::class,
+        AiEntitlementEntity::class,
+        AiQuotaUsageEntity::class,
         AiChatMessageEntity::class,
         OperationalKnowledgeEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 @TypeConverters(GyamaConverters::class)
@@ -91,10 +112,12 @@ abstract class GyamaDatabase : RoomDatabase() {
     abstract fun notificationDao(): NotificationDao
     abstract fun deliverableDao(): DeliverableDao
 
-    // Phase 2.1 Multi-AI DAOs
+    // Phase 2.1 + Universal Provider Intelligence DAOs
     abstract fun aiProviderDao(): AiProviderDao
     abstract fun aiApiKeyDao(): AiApiKeyDao
     abstract fun aiModelDao(): AiModelDao
+    abstract fun aiEntitlementDao(): AiEntitlementDao
+    abstract fun aiQuotaUsageDao(): AiQuotaUsageDao
     abstract fun aiChatDao(): AiChatDao
     abstract fun operationalKnowledgeDao(): OperationalKnowledgeDao
 
@@ -102,10 +125,6 @@ abstract class GyamaDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: GyamaDatabase? = null
 
-        /**
-         * Non-destructive migration from Phase 1 (v1) to Phase 2.1 (v2).
-         * Preserves all existing projects, tasks, notifications, and deliverable files.
-         */
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
@@ -223,6 +242,120 @@ abstract class GyamaDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Non-destructive migration from v2 to v3 adding universal provider intelligence,
+         * rich model metadata, entitlements, quota usage tracking, and failure recovery fields.
+         */
+        val MIGRATION_2_3: Migration = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // ai_providers additions
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `lastCatalogRefreshAt` INTEGER")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `lastCatalogFailedAt` INTEGER")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `catalogDataSource` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `catalogVersionTag` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `nextScheduledRefreshAt` INTEGER")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `accountPlanName` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `accountCreditsRemainingUsd` REAL")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `paidUsageEnabled` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `paidMaxSpendUsd` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `paidSpentUsd` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `paidPeriod` TEXT NOT NULL DEFAULT 'MONTHLY'")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `paidPerTaskLimitUsd` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `paidHardCapSupportedByProvider` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `rpmLimit` INTEGER")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `rpdLimit` INTEGER")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `tpmLimit` INTEGER")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `tpdLimit` INTEGER")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `monthlyRequestLimit` INTEGER")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `monthlyTokenLimit` INTEGER")
+                db.execSQL("ALTER TABLE `ai_providers` ADD COLUMN `quotaResetAt` INTEGER")
+
+                // ai_models additions
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `modelFamily` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `maxOutputTokens` INTEGER")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `inputPricePerMillionUsd` REAL")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `outputPricePerMillionUsd` REAL")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `freeTierEligible` INTEGER")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `accountAccessStatus` TEXT NOT NULL DEFAULT 'UNKNOWN'")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `supportedEndpoint` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `supportsAudio` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `supportsEmbeddings` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `supportsReasoning` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `availabilityStatus` TEXT NOT NULL DEFAULT 'UNKNOWN_CHECKING'")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `statusReason` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `paidUsageApproved` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `paidMaxSpendUsd` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `paidSpentUsd` REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `lastVerifiedAt` INTEGER")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `capabilityTestSummary` TEXT NOT NULL DEFAULT ''")
+
+                // operational_knowledge additions
+                db.execSQL("ALTER TABLE `operational_knowledge` ADD COLUMN `errorCategory` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `operational_knowledge` ADD COLUMN `httpStatus` INTEGER")
+                db.execSQL("ALTER TABLE `operational_knowledge` ADD COLUMN `safeErrorCode` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `operational_knowledge` ADD COLUMN `recoveryAction` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `operational_knowledge` ADD COLUMN `recoverySucceeded` INTEGER")
+
+                // New entitlements table
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_entitlements` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `providerId` TEXT NOT NULL,
+                        `planType` TEXT NOT NULL,
+                        `planName` TEXT NOT NULL,
+                        `verificationSource` TEXT NOT NULL,
+                        `verificationStatus` TEXT NOT NULL,
+                        `validFrom` INTEGER,
+                        `validUntil` INTEGER,
+                        `includedModelsCsv` TEXT NOT NULL,
+                        `includedUsageSummary` TEXT NOT NULL,
+                        `restrictionsNote` TEXT NOT NULL,
+                        `resetPeriod` TEXT NOT NULL,
+                        `creditsRemainingUsd` REAL,
+                        `spendLimitUsd` REAL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        FOREIGN KEY(`providerId`) REFERENCES `ai_providers`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_entitlements_providerId` ON `ai_entitlements` (`providerId`)")
+
+                // New quota usage table
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_quota_usage` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `providerId` TEXT NOT NULL,
+                        `keyId` TEXT NOT NULL,
+                        `modelId` TEXT NOT NULL,
+                        `periodKey` TEXT NOT NULL,
+                        `taskType` TEXT NOT NULL,
+                        `requestCount` INTEGER NOT NULL,
+                        `promptTokens` INTEGER NOT NULL,
+                        `completionTokens` INTEGER NOT NULL,
+                        `totalTokens` INTEGER NOT NULL,
+                        `estimatedCostUsd` REAL NOT NULL,
+                        `providerRemainingRequests` INTEGER,
+                        `providerLimitRequests` INTEGER,
+                        `providerRemainingTokens` INTEGER,
+                        `providerLimitTokens` INTEGER,
+                        `resetAtMillis` INTEGER,
+                        `lastErrorCode` TEXT,
+                        `cooldownUntilMillis` INTEGER,
+                        `updatedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS `index_ai_quota_usage_providerId_keyId_modelId_periodKey_taskType` " +
+                        "ON `ai_quota_usage` (`providerId`, `keyId`, `modelId`, `periodKey`, `taskType`)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_quota_usage_providerId` ON `ai_quota_usage` (`providerId`)")
+            }
+        }
+
         fun getInstance(context: Context): GyamaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -230,7 +363,7 @@ abstract class GyamaDatabase : RoomDatabase() {
                     GyamaDatabase::class.java,
                     "gyama_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

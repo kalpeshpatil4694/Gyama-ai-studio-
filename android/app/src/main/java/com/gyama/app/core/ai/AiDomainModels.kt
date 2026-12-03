@@ -1,7 +1,9 @@
 package com.gyama.app.core.ai
 
+import com.gyama.app.data.local.entity.AiEntitlementEntity
 import com.gyama.app.data.local.entity.AiModelEntity
 import com.gyama.app.data.local.entity.AiProviderEntity
+import com.gyama.app.data.local.entity.AiQuotaUsageEntity
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -10,6 +12,7 @@ import java.net.URI
 enum class ApiFormat {
     OPENAI_COMPATIBLE,
     GEMINI_COMPATIBLE,
+    ANTHROPIC_COMPATIBLE,
     CUSTOM_ADAPTER
 }
 
@@ -34,6 +37,58 @@ enum class CostClassification {
     FREE_LIMITED,
     UNKNOWN_COST,
     PAID_ONLY
+}
+
+enum class ModelAvailabilityStatus {
+    READY_FREE_QUOTA,
+    READY_SUBSCRIPTION,
+    READY_CREDITS,
+    PAID_APPROVAL_REQUIRED,
+    UNKNOWN_CHECKING,
+    UNAVAILABLE,
+    INVALID_KEY,
+    RATE_LIMITED,
+    UNSUPPORTED_CAPABILITY
+}
+
+enum class QuotaSourceType {
+    DOCUMENTED_LIMIT,
+    ACCOUNT_VERIFIED_LIMIT,
+    LIVE_REMAINING_QUOTA,
+    ESTIMATED_USAGE,
+    NOT_EXPOSED,
+    UNKNOWN
+}
+
+enum class EntitlementPlanType {
+    FREE_PLAN,
+    PRO_DEVELOPER_PLAN,
+    SUBSCRIPTION,
+    PROMOTIONAL_CREDITS,
+    PREPAID_CREDITS,
+    ORGANIZATION_PLAN,
+    OTHER
+}
+
+enum class EntitlementVerificationStatus {
+    API_VERIFIED,
+    USER_DECLARED_NOT_VERIFIED,
+    EXPIRED,
+    REVOKED
+}
+
+enum class FreeTierAvailability {
+    VERIFIED_FREE,
+    LIMITED_FREE_QUOTA,
+    PAID_ONLY_PUBLIC,
+    UNKNOWN
+}
+
+enum class PaidUsageAuthorizationState {
+    DISABLED,
+    ENABLED_WITH_CAP,
+    CAP_REACHED,
+    PROVIDER_NO_HARD_CAP_BLOCKED
 }
 
 enum class ProviderHealthStatus {
@@ -76,7 +131,24 @@ data class AiRequest(
     val requireJsonMode: Boolean = false,
     val requireVision: Boolean = false,
     val requireTools: Boolean = false,
+    val requireStreaming: Boolean = false,
+    val requireAudio: Boolean = false,
+    val requireEmbeddings: Boolean = false,
+    val requireReasoning: Boolean = false,
+    val allowBillableExecution: Boolean = false,
     val maxTokens: Int = 1024
+)
+
+data class ParsedRateLimitHeaders(
+    val limitRequests: Int? = null,
+    val remainingRequests: Int? = null,
+    val resetRequestsRaw: String? = null,
+    val limitTokens: Long? = null,
+    val remainingTokens: Long? = null,
+    val resetTokensRaw: String? = null,
+    val retryAfterSeconds: Long? = null,
+    val resetAtMillis: Long? = null,
+    val summaryText: String? = null
 )
 
 data class AiResponse(
@@ -87,18 +159,31 @@ data class AiResponse(
     val promptTokens: Int? = null,
     val completionTokens: Int? = null,
     val totalTokens: Int? = null,
-    val providerQuotaHeader: String? = null
+    val providerQuotaHeader: String? = null,
+    val parsedQuota: ParsedRateLimitHeaders? = null
 )
 
 data class DiscoveredModel(
     val modelId: String,
     val displayName: String,
+    val providerId: String = "",
+    val modelFamily: String = "",
     val contextWindow: Int? = null,
+    val maxOutputTokens: Int? = null,
+    val inputPricePerMillionUsd: Double? = null,
+    val outputPricePerMillionUsd: Double? = null,
+    val isFreeTierEligible: Boolean? = null,
+    val accountAccessStatus: String = "UNKNOWN",
+    val supportedEndpoint: String = "",
     val supportsJsonMode: Boolean = false,
     val supportsVision: Boolean = false,
     val supportsTools: Boolean = false,
     val supportsStreaming: Boolean = false,
-    val isFreeVerified: Boolean = false
+    val supportsAudio: Boolean = false,
+    val supportsEmbeddings: Boolean = false,
+    val supportsReasoning: Boolean = false,
+    val isFreeVerified: Boolean = false,
+    val metadataSource: String = "PROVIDER_DISCOVERY"
 )
 
 data class HealthCheckResult(
@@ -111,7 +196,13 @@ data class HealthCheckResult(
     val apiReachable: Boolean = false,
     val credentialsAccepted: Boolean = false,
     val modelDiscoverySucceeded: Boolean = false,
-    val inferenceSucceeded: Boolean = false
+    val inferenceSucceeded: Boolean = false,
+    val parsedQuota: ParsedRateLimitHeaders? = null,
+    val accountPlanName: String? = null,
+    val creditsRemainingUsd: Double? = null,
+    val etag: String? = null,
+    val lastModified: String? = null,
+    val notModified: Boolean = false
 )
 
 data class ProviderValidationResult(
@@ -126,6 +217,192 @@ data class FreeCostEvaluation(
     val reason: String
 )
 
+data class PublicPricingInfo(
+    val inputPricePerMillionUsd: Double? = null,
+    val outputPricePerMillionUsd: Double? = null,
+    val isPricingKnown: Boolean = false,
+    val isPubliclyZeroCost: Boolean = false
+) {
+    fun formatSummary(): String = when {
+        isPubliclyZeroCost -> "$0 / 1M tok"
+        inputPricePerMillionUsd != null && outputPricePerMillionUsd != null ->
+            "$${"%.3f".format(inputPricePerMillionUsd)} in / $${"%.3f".format(outputPricePerMillionUsd)} out per 1M"
+        inputPricePerMillionUsd != null ->
+            "$${"%.3f".format(inputPricePerMillionUsd)} in per 1M"
+        else -> "UNKNOWN"
+    }
+}
+
+data class QuotaMetricValue(
+    val label: String,
+    val valueText: String,
+    val sourceType: QuotaSourceType
+)
+
+data class QuotaSnapshot(
+    val rpmLimit: QuotaMetricValue,
+    val rpdLimit: QuotaMetricValue,
+    val tpmLimit: QuotaMetricValue,
+    val tpdLimit: QuotaMetricValue,
+    val remainingRequests: QuotaMetricValue,
+    val remainingTokens: QuotaMetricValue,
+    val resetAtMillis: Long? = null,
+    val isExhausted: Boolean = false,
+    val isRateLimited: Boolean = false
+)
+
+data class ModelPolicyEvaluation(
+    val status: ModelAvailabilityStatus,
+    val legacyCostClassification: CostClassification,
+    val eligibleForAutoRouting: Boolean,
+    val requiresExplicitPaidApproval: Boolean,
+    val isBillable: Boolean,
+    val publicPricing: PublicPricingInfo,
+    val freeTierAvailability: FreeTierAvailability,
+    val matchedEntitlement: AiEntitlementEntity?,
+    val subscriptionCovered: Boolean,
+    val creditCovered: Boolean,
+    val creditBalanceUsd: Double?,
+    val estimatedRequestCostUsd: Double?,
+    val paidUsageAuthorization: PaidUsageAuthorizationState,
+    val remainingQuotaSummary: String,
+    val explanation: String
+)
+
+data class ProviderIdentificationCandidate(
+    val providerId: String,
+    val displayName: String,
+    val confidence: String, // "HIGH", "MEDIUM", "LOW"
+    val reason: String
+)
+
+/**
+ * Identifies candidate providers from an API key prefix/pattern without logging or leaking secrets.
+ */
+object ProviderIdentifier {
+    fun identifyFromApiKey(rawSecret: String): List<ProviderIdentificationCandidate> {
+        val trimmed = rawSecret.trim()
+        if (trimmed.isEmpty()) return emptyList()
+
+        return when {
+            trimmed.startsWith("AIza") -> listOf(
+                ProviderIdentificationCandidate(
+                    providerId = "google_gemini",
+                    displayName = "Google Gemini (AI Studio)",
+                    confidence = "HIGH",
+                    reason = "Matches Google API key prefix (AIza...)."
+                )
+            )
+            trimmed.startsWith("gsk_") -> listOf(
+                ProviderIdentificationCandidate(
+                    providerId = "groq",
+                    displayName = "Groq Cloud",
+                    confidence = "HIGH",
+                    reason = "Matches Groq API key prefix (gsk_...)."
+                )
+            )
+            trimmed.startsWith("csk-") -> listOf(
+                ProviderIdentificationCandidate(
+                    providerId = "cerebras",
+                    displayName = "Cerebras Inference",
+                    confidence = "HIGH",
+                    reason = "Matches Cerebras API key prefix (csk-...)."
+                )
+            )
+            trimmed.startsWith("sk-or-") -> listOf(
+                ProviderIdentificationCandidate(
+                    providerId = "openrouter_free",
+                    displayName = "OpenRouter",
+                    confidence = "HIGH",
+                    reason = "Matches OpenRouter API key prefix (sk-or-...)."
+                )
+            )
+            trimmed.startsWith("sk-ant-") -> listOf(
+                ProviderIdentificationCandidate(
+                    providerId = "anthropic",
+                    displayName = "Anthropic Claude",
+                    confidence = "HIGH",
+                    reason = "Matches Anthropic API key prefix (sk-ant-...)."
+                )
+            )
+            trimmed.startsWith("github_pat_") || trimmed.startsWith("ghp_") -> listOf(
+                ProviderIdentificationCandidate(
+                    providerId = "github_models",
+                    displayName = "GitHub Models (Free Tier)",
+                    confidence = "HIGH",
+                    reason = "Matches GitHub Personal Access Token prefix."
+                )
+            )
+            trimmed.startsWith("hf_") -> listOf(
+                ProviderIdentificationCandidate(
+                    providerId = "huggingface",
+                    displayName = "Hugging Face Inference",
+                    confidence = "HIGH",
+                    reason = "Matches Hugging Face token prefix (hf_...)."
+                )
+            )
+            trimmed.startsWith("nvapi-") -> listOf(
+                ProviderIdentificationCandidate(
+                    providerId = "nvidia_nim",
+                    displayName = "NVIDIA NIM",
+                    confidence = "HIGH",
+                    reason = "Matches NVIDIA NIM key prefix (nvapi-...)."
+                )
+            )
+            trimmed.startsWith("fw_") -> listOf(
+                ProviderIdentificationCandidate(
+                    providerId = "together",
+                    displayName = "Together AI",
+                    confidence = "LOW",
+                    reason = "Matches generic token format; verify endpoint."
+                )
+            )
+            trimmed.startsWith("sk-proj-") -> listOf(
+                ProviderIdentificationCandidate(
+                    providerId = "openai",
+                    displayName = "OpenAI",
+                    confidence = "HIGH",
+                    reason = "Matches OpenAI project key prefix (sk-proj-...)."
+                )
+            )
+            trimmed.startsWith("sk-") -> listOf(
+                ProviderIdentificationCandidate(
+                    providerId = "openai",
+                    displayName = "OpenAI",
+                    confidence = "MEDIUM",
+                    reason = "Matches sk-... format (OpenAI or DeepSeek)."
+                ),
+                ProviderIdentificationCandidate(
+                    providerId = "deepseek",
+                    displayName = "DeepSeek",
+                    confidence = "MEDIUM",
+                    reason = "DeepSeek keys also use sk-... prefix."
+                )
+            )
+            else -> listOf(
+                ProviderIdentificationCandidate(
+                    providerId = "mistral_free",
+                    displayName = "Mistral AI",
+                    confidence = "LOW",
+                    reason = "Unprefixed key; Mistral, SambaNova, and Together use unprefixed keys."
+                ),
+                ProviderIdentificationCandidate(
+                    providerId = "sambanova",
+                    displayName = "SambaNova Cloud",
+                    confidence = "LOW",
+                    reason = "Unprefixed key candidate."
+                ),
+                ProviderIdentificationCandidate(
+                    providerId = "together",
+                    displayName = "Together AI",
+                    confidence = "LOW",
+                    reason = "Unprefixed key candidate."
+                )
+            )
+        }
+    }
+}
+
 interface DnsResolver {
     fun resolveAll(host: String): List<InetAddress>
 }
@@ -136,15 +413,7 @@ object SystemDnsResolver : DnsResolver {
 }
 
 /**
- * Strict Zero-Cost Policy Validator.
- *
- * Guarantees:
- * - Only explicitly verified free models (`isFreeVerified == true`) on verified free-tier providers
- *   can be eligible for automatic routing.
- * - `isFreeVerified == false` models are NEVER eligible for automatic routing.
- * - Paid and unknown-cost models are blocked by default.
- * - OpenRouter models MUST explicitly end with `:free` regardless of provider status.
- * - Manual model IDs undergo the exact same verification rules as catalog models.
+ * Strict Zero-Cost Policy Validator (preserved for backward compatibility and strict free-tier guards).
  */
 object FreeCostPolicyValidator {
 
@@ -152,6 +421,7 @@ object FreeCostPolicyValidator {
         "google_gemini" to setOf(
             "gemini-2.5-flash",
             "gemini-2.5-flash-lite",
+            "gemini-2.5-pro",
             "gemini-2.0-flash",
             "gemini-2.0-flash-lite",
             "gemini-1.5-flash",
@@ -162,7 +432,8 @@ object FreeCostPolicyValidator {
             "llama-3.1-8b-instant",
             "gemma2-9b-it",
             "mixtral-8x7b-32768",
-            "qwen-qwq-32b"
+            "qwen-qwq-32b",
+            "qwen/qwen3-32b"
         ),
         "cerebras" to setOf(
             "llama-3.3-70b",
@@ -177,11 +448,23 @@ object FreeCostPolicyValidator {
             "gpt-4o-mini",
             "llama-3.3-70b-instruct",
             "phi-4"
+        ),
+        "nvidia_nim" to setOf(
+            "meta/llama-3.3-70b-instruct",
+            "qwen/qwen2.5-coder-32b-instruct"
+        ),
+        "sambanova" to setOf(
+            "meta-llama-3.3-70b-instruct",
+            "meta-llama-3.1-8b-instruct"
+        ),
+        "huggingface" to setOf(
+            "meta-llama/llama-3.3-70b-instruct",
+            "qwen/qwen2.5-72b-instruct"
         )
     )
 
     private val VERIFIED_FREE_PREFIXES_BY_PROVIDER: Map<String, List<String>> = mapOf(
-        "google_gemini" to listOf("gemma-3-"),
+        "google_gemini" to listOf("gemma-3-", "gemini-2.0-flash", "gemini-2.5-flash"),
         "groq" to listOf("deepseek-r1-distill-", "meta-llama/llama-4-scout")
     )
 
@@ -189,10 +472,6 @@ object FreeCostPolicyValidator {
         providerId.equals("openrouter_free", ignoreCase = true) ||
             baseUrl.lowercase().contains("openrouter.ai")
 
-    /**
-     * Validates whether a given model ID for a provider is verified as strictly zero-cost.
-     * Custom providers always return false because their billing cannot be verified offline.
-     */
     fun isKnownVerifiedFreeModel(
         providerId: String,
         baseUrl: String,
@@ -202,12 +481,10 @@ object FreeCostPolicyValidator {
         val cleanId = modelId.trim().removePrefix("models/").lowercase()
         if (cleanId.isEmpty()) return false
 
-        // OpenRouter requires explicit ":free" model suffix unconditionally
         if (isOpenRouterProvider(providerId, baseUrl)) {
             return cleanId.endsWith(":free")
         }
 
-        // Custom providers cannot be verified as zero-cost automatically
         if (!isBuiltIn) return false
 
         val exactMatches = VERIFIED_FREE_EXACT_BY_PROVIDER[providerId].orEmpty()
@@ -255,7 +532,6 @@ object FreeCostPolicyValidator {
             )
         }
 
-        // Re-verify against catalog/policy rules so manually tampered or custom models cannot bypass
         if (!isKnownVerifiedFreeModel(provider.id, provider.baseUrl, model.modelId, provider.isBuiltIn)) {
             return FreeCostEvaluation(
                 classification = CostClassification.UNKNOWN_COST,
@@ -279,10 +555,365 @@ object FreeCostPolicyValidator {
 }
 
 /**
+ * Universal Model & Account Entitlement Policy Engine.
+ * Evaluates actual provider/account entitlement, free quota, subscription coverage,
+ * credit balance, rate-limit cooldowns, and explicit paid authorization independently.
+ */
+object ModelPolicyEngine {
+
+    fun evaluateModel(
+        provider: AiProviderEntity,
+        model: AiModelEntity,
+        entitlements: List<AiEntitlementEntity> = emptyList(),
+        usageRecords: List<AiQuotaUsageEntity> = emptyList(),
+        hasValidKey: Boolean = true,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ModelPolicyEvaluation {
+        val publicPricing = PublicPricingInfo(
+            inputPricePerMillionUsd = model.inputPricePerMillionUsd,
+            outputPricePerMillionUsd = model.outputPricePerMillionUsd,
+            isPricingKnown = model.inputPricePerMillionUsd != null || model.outputPricePerMillionUsd != null,
+            isPubliclyZeroCost = (model.inputPricePerMillionUsd == 0.0 && (model.outputPricePerMillionUsd ?: 0.0) == 0.0) ||
+                FreeCostPolicyValidator.isKnownVerifiedFreeModel(provider.id, provider.baseUrl, model.modelId, provider.isBuiltIn)
+        )
+
+        val freeTierAvail = when {
+            FreeCostPolicyValidator.isOpenRouterProvider(provider.id, provider.baseUrl) &&
+                !model.modelId.trim().lowercase().endsWith(":free") -> FreeTierAvailability.PAID_ONLY_PUBLIC
+            provider.freeTierStatus == FreeTierStatus.PAID_ONLY && model.freeTierEligible != true ->
+                FreeTierAvailability.PAID_ONLY_PUBLIC
+            model.freeTierEligible == true ||
+                FreeCostPolicyValidator.isKnownVerifiedFreeModel(provider.id, provider.baseUrl, model.modelId, provider.isBuiltIn) ->
+                if (provider.freeTierStatus == FreeTierStatus.FREE_LIMITED) FreeTierAvailability.LIMITED_FREE_QUOTA
+                else FreeTierAvailability.VERIFIED_FREE
+            model.freeTierEligible == false -> FreeTierAvailability.PAID_ONLY_PUBLIC
+            else -> FreeTierAvailability.UNKNOWN
+        }
+
+        val paidAuthState = computePaidAuthorizationState(provider, model)
+
+        // Check active entitlements matching this provider & model
+        val activeEntitlements = entitlements.filter { ent ->
+            ent.providerId == provider.id &&
+                (ent.verificationStatus == EntitlementVerificationStatus.API_VERIFIED ||
+                    ent.verificationStatus == EntitlementVerificationStatus.USER_DECLARED_NOT_VERIFIED) &&
+                (ent.validUntil == null || ent.validUntil > nowMillis) &&
+                entitlementCoversModel(ent, model.modelId)
+        }
+        val matchedSub = activeEntitlements.firstOrNull {
+            it.planType == EntitlementPlanType.SUBSCRIPTION ||
+                it.planType == EntitlementPlanType.PRO_DEVELOPER_PLAN ||
+                it.planType == EntitlementPlanType.ORGANIZATION_PLAN
+        }
+        val matchedCredits = activeEntitlements.firstOrNull {
+            (it.planType == EntitlementPlanType.PREPAID_CREDITS ||
+                it.planType == EntitlementPlanType.PROMOTIONAL_CREDITS) &&
+                (it.creditsRemainingUsd == null || it.creditsRemainingUsd > 0.0)
+        }
+        val matchedFreePlan = activeEntitlements.firstOrNull {
+            it.planType == EntitlementPlanType.FREE_PLAN
+        }
+
+        val effectiveCreditsUsd = provider.accountCreditsRemainingUsd
+            ?: matchedCredits?.creditsRemainingUsd
+        val hasUsableCredits = (effectiveCreditsUsd != null && effectiveCreditsUsd > 0.0) ||
+            (matchedCredits != null && matchedCredits.creditsRemainingUsd == null)
+
+        // Check live quota cooldowns or exhaustion
+        val modelUsage = usageRecords.filter { it.providerId == provider.id && (it.modelId == model.modelId || it.modelId.isBlank()) }
+        val activeCooldown = modelUsage.maxOfOrNull { it.cooldownUntilMillis ?: 0L } ?: 0L
+        val isRateLimited = activeCooldown > nowMillis ||
+            provider.healthStatus == ProviderHealthStatus.RATE_LIMITED ||
+            model.lastTestStatus == ProviderHealthStatus.RATE_LIMITED
+
+        val quotaRemainingSummary = buildQuotaSummaryText(provider, modelUsage)
+
+        // 1. Key invalid or missing
+        if (!hasValidKey || provider.healthStatus == ProviderHealthStatus.INVALID_KEY) {
+            return ModelPolicyEvaluation(
+                status = ModelAvailabilityStatus.INVALID_KEY,
+                legacyCostClassification = mapLegacyCost(freeTierAvail, publicPricing),
+                eligibleForAutoRouting = false,
+                requiresExplicitPaidApproval = false,
+                isBillable = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC,
+                publicPricing = publicPricing,
+                freeTierAvailability = freeTierAvail,
+                matchedEntitlement = matchedSub ?: matchedCredits ?: matchedFreePlan,
+                subscriptionCovered = matchedSub != null,
+                creditCovered = hasUsableCredits,
+                creditBalanceUsd = effectiveCreditsUsd,
+                estimatedRequestCostUsd = estimateCostUsd(publicPricing, 1000),
+                paidUsageAuthorization = paidAuthState,
+                remainingQuotaSummary = quotaRemainingSummary,
+                explanation = "No valid encrypted API key is active for ${provider.displayName}."
+            )
+        }
+
+        // 2. Model explicitly reported unavailable by provider
+        if (model.lastTestStatus == ProviderHealthStatus.MODEL_UNAVAILABLE ||
+            model.accountAccessStatus.equals("UNAVAILABLE", ignoreCase = true)
+        ) {
+            return ModelPolicyEvaluation(
+                status = ModelAvailabilityStatus.UNAVAILABLE,
+                legacyCostClassification = mapLegacyCost(freeTierAvail, publicPricing),
+                eligibleForAutoRouting = false,
+                requiresExplicitPaidApproval = false,
+                isBillable = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC,
+                publicPricing = publicPricing,
+                freeTierAvailability = freeTierAvail,
+                matchedEntitlement = matchedSub ?: matchedCredits ?: matchedFreePlan,
+                subscriptionCovered = matchedSub != null,
+                creditCovered = hasUsableCredits,
+                creditBalanceUsd = effectiveCreditsUsd,
+                estimatedRequestCostUsd = estimateCostUsd(publicPricing, 1000),
+                paidUsageAuthorization = paidAuthState,
+                remainingQuotaSummary = quotaRemainingSummary,
+                explanation = "Provider reported model '${model.modelId}' is unavailable for this account."
+            )
+        }
+
+        // 3. Rate-limited or quota exhausted
+        if (isRateLimited || provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED ||
+            model.lastTestStatus == ProviderHealthStatus.QUOTA_EXHAUSTED
+        ) {
+            return ModelPolicyEvaluation(
+                status = ModelAvailabilityStatus.RATE_LIMITED,
+                legacyCostClassification = mapLegacyCost(freeTierAvail, publicPricing),
+                eligibleForAutoRouting = false,
+                requiresExplicitPaidApproval = false,
+                isBillable = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC,
+                publicPricing = publicPricing,
+                freeTierAvailability = freeTierAvail,
+                matchedEntitlement = matchedSub ?: matchedCredits ?: matchedFreePlan,
+                subscriptionCovered = matchedSub != null,
+                creditCovered = hasUsableCredits,
+                creditBalanceUsd = effectiveCreditsUsd,
+                estimatedRequestCostUsd = estimateCostUsd(publicPricing, 1000),
+                paidUsageAuthorization = paidAuthState,
+                remainingQuotaSummary = quotaRemainingSummary,
+                explanation = "Rate limit or quota temporarily exhausted for ${provider.displayName}/${model.modelId}."
+            )
+        }
+
+        // 4. Eligible under Free Quota (even if public pricing is paid for pay-as-you-go!)
+        val freePolicyEval = FreeCostPolicyValidator.evaluate(provider, model)
+        val hasFreePlanEntitlement = matchedFreePlan != null &&
+            (provider.isBuiltIn || provider.allowUnknownCostApproval || model.freeTierEligible == true)
+        if (freePolicyEval.eligibleForAutoRouting ||
+            (freeTierAvail == FreeTierAvailability.VERIFIED_FREE && provider.freeTierStatus != FreeTierStatus.PAID_ONLY) ||
+            (freeTierAvail == FreeTierAvailability.LIMITED_FREE_QUOTA && provider.freeTierStatus != FreeTierStatus.PAID_ONLY) ||
+            hasFreePlanEntitlement
+        ) {
+            val entSource = matchedFreePlan?.verificationStatus?.name ?: "PROVIDER_FREE_TIER"
+            return ModelPolicyEvaluation(
+                status = ModelAvailabilityStatus.READY_FREE_QUOTA,
+                legacyCostClassification = if (provider.freeTierStatus == FreeTierStatus.FREE_LIMITED) CostClassification.FREE_LIMITED else CostClassification.FREE_VERIFIED,
+                eligibleForAutoRouting = true,
+                requiresExplicitPaidApproval = false,
+                isBillable = false,
+                publicPricing = publicPricing,
+                freeTierAvailability = if (freeTierAvail == FreeTierAvailability.UNKNOWN) FreeTierAvailability.LIMITED_FREE_QUOTA else freeTierAvail,
+                matchedEntitlement = matchedFreePlan,
+                subscriptionCovered = false,
+                creditCovered = hasUsableCredits,
+                creditBalanceUsd = effectiveCreditsUsd,
+                estimatedRequestCostUsd = 0.0,
+                paidUsageAuthorization = paidAuthState,
+                remainingQuotaSummary = quotaRemainingSummary,
+                explanation = "Usable within free quota ($entSource)."
+            )
+        }
+
+        // 5. Eligible under Active Subscription
+        if (matchedSub != null) {
+            return ModelPolicyEvaluation(
+                status = ModelAvailabilityStatus.READY_SUBSCRIPTION,
+                legacyCostClassification = mapLegacyCost(freeTierAvail, publicPricing),
+                eligibleForAutoRouting = true,
+                requiresExplicitPaidApproval = false,
+                isBillable = false,
+                publicPricing = publicPricing,
+                freeTierAvailability = freeTierAvail,
+                matchedEntitlement = matchedSub,
+                subscriptionCovered = true,
+                creditCovered = hasUsableCredits,
+                creditBalanceUsd = effectiveCreditsUsd,
+                estimatedRequestCostUsd = 0.0,
+                paidUsageAuthorization = paidAuthState,
+                remainingQuotaSummary = quotaRemainingSummary,
+                explanation = "Covered by ${matchedSub.planName} (${matchedSub.verificationStatus.name})."
+            )
+        }
+
+        // 6. Eligible under Prepaid/Promotional Credits
+        if (hasUsableCredits) {
+            val balLabel = effectiveCreditsUsd?.let { "$${"%.2f".format(it)} remaining" } ?: "active credits"
+            return ModelPolicyEvaluation(
+                status = ModelAvailabilityStatus.READY_CREDITS,
+                legacyCostClassification = mapLegacyCost(freeTierAvail, publicPricing),
+                eligibleForAutoRouting = true,
+                requiresExplicitPaidApproval = false,
+                isBillable = false,
+                publicPricing = publicPricing,
+                freeTierAvailability = freeTierAvail,
+                matchedEntitlement = matchedCredits,
+                subscriptionCovered = false,
+                creditCovered = true,
+                creditBalanceUsd = effectiveCreditsUsd,
+                estimatedRequestCostUsd = estimateCostUsd(publicPricing, 1000),
+                paidUsageAuthorization = paidAuthState,
+                remainingQuotaSummary = quotaRemainingSummary,
+                explanation = "Covered by account credits ($balLabel)."
+            )
+        }
+
+        // 7. Unknown pricing / unverified custom provider without explicit paid confirmation
+        if (freeTierAvail == FreeTierAvailability.UNKNOWN && !publicPricing.isPricingKnown && !provider.allowUnknownCostApproval) {
+            return ModelPolicyEvaluation(
+                status = ModelAvailabilityStatus.UNKNOWN_CHECKING,
+                legacyCostClassification = CostClassification.UNKNOWN_COST,
+                eligibleForAutoRouting = false,
+                requiresExplicitPaidApproval = true,
+                isBillable = false,
+                publicPricing = publicPricing,
+                freeTierAvailability = FreeTierAvailability.UNKNOWN,
+                matchedEntitlement = null,
+                subscriptionCovered = false,
+                creditCovered = false,
+                creditBalanceUsd = effectiveCreditsUsd,
+                estimatedRequestCostUsd = null,
+                paidUsageAuthorization = paidAuthState,
+                remainingQuotaSummary = quotaRemainingSummary,
+                explanation = "Pricing, quota, and account entitlement are not yet verified. Run model discovery, register an entitlement, or approve paid usage."
+            )
+        }
+
+        // 8. Paid model or explicitly approved custom provider
+        if (paidAuthState == PaidUsageAuthorizationState.ENABLED_WITH_CAP) {
+            return ModelPolicyEvaluation(
+                status = ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED,
+                legacyCostClassification = CostClassification.PAID_ONLY,
+                eligibleForAutoRouting = true,
+                requiresExplicitPaidApproval = false,
+                isBillable = true,
+                publicPricing = publicPricing,
+                freeTierAvailability = freeTierAvail,
+                matchedEntitlement = null,
+                subscriptionCovered = false,
+                creditCovered = false,
+                creditBalanceUsd = effectiveCreditsUsd,
+                estimatedRequestCostUsd = estimateCostUsd(publicPricing, 1000),
+                paidUsageAuthorization = paidAuthState,
+                remainingQuotaSummary = quotaRemainingSummary,
+                explanation = "Paid usage explicitly authorized within spending cap."
+            )
+        }
+
+        val reason = when (paidAuthState) {
+            PaidUsageAuthorizationState.CAP_REACHED ->
+                "Authorized paid spending limit reached. Paid usage stopped."
+            PaidUsageAuthorizationState.PROVIDER_NO_HARD_CAP_BLOCKED ->
+                "Provider cannot enforce a hard spending cap; paid usage remains disabled by default."
+            else ->
+                "Model is billable (${publicPricing.formatSummary()}) and paid usage is disabled by default."
+        }
+
+        return ModelPolicyEvaluation(
+            status = ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED,
+            legacyCostClassification = if (freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC || publicPricing.isPricingKnown) {
+                CostClassification.PAID_ONLY
+            } else {
+                CostClassification.UNKNOWN_COST
+            },
+            eligibleForAutoRouting = false,
+            requiresExplicitPaidApproval = true,
+            isBillable = true,
+            publicPricing = publicPricing,
+            freeTierAvailability = freeTierAvail,
+            matchedEntitlement = null,
+            subscriptionCovered = false,
+            creditCovered = false,
+            creditBalanceUsd = effectiveCreditsUsd,
+            estimatedRequestCostUsd = estimateCostUsd(publicPricing, 1000),
+            paidUsageAuthorization = paidAuthState,
+            remainingQuotaSummary = quotaRemainingSummary,
+            explanation = reason
+        )
+    }
+
+    fun computePaidAuthorizationState(
+        provider: AiProviderEntity,
+        model: AiModelEntity
+    ): PaidUsageAuthorizationState {
+        val providerEnabled = provider.paidUsageEnabled
+        val modelEnabled = model.paidUsageApproved
+        if (!providerEnabled && !modelEnabled) {
+            return PaidUsageAuthorizationState.DISABLED
+        }
+        val cap = if (modelEnabled && model.paidMaxSpendUsd > 0.0) model.paidMaxSpendUsd else provider.paidMaxSpendUsd
+        val spent = if (modelEnabled && model.paidMaxSpendUsd > 0.0) model.paidSpentUsd else provider.paidSpentUsd
+        if (cap <= 0.0) {
+            return PaidUsageAuthorizationState.DISABLED
+        }
+        if (spent >= cap) {
+            return PaidUsageAuthorizationState.CAP_REACHED
+        }
+        return PaidUsageAuthorizationState.ENABLED_WITH_CAP
+    }
+
+    private fun entitlementCoversModel(ent: AiEntitlementEntity, modelId: String): Boolean {
+        val csv = ent.includedModelsCsv.trim()
+        if (csv.isEmpty() || csv == "*") return true
+        val cleanModel = modelId.trim().removePrefix("models/").lowercase()
+        val allowed = csv.split(",").map { it.trim().lowercase() }.filter { it.isNotEmpty() }
+        return allowed.any { pattern ->
+            pattern == "*" || cleanModel == pattern || (pattern.endsWith("*") && cleanModel.startsWith(pattern.dropLast(1)))
+        }
+    }
+
+    private fun estimateCostUsd(pricing: PublicPricingInfo, tokens: Int): Double? {
+        val inPrice = pricing.inputPricePerMillionUsd ?: return null
+        val outPrice = pricing.outputPricePerMillionUsd ?: inPrice
+        val avgPerMillion = (inPrice + outPrice) / 2.0
+        return (tokens / 1_000_000.0) * avgPerMillion
+    }
+
+    private fun mapLegacyCost(avail: FreeTierAvailability, pricing: PublicPricingInfo): CostClassification = when {
+        avail == FreeTierAvailability.VERIFIED_FREE -> CostClassification.FREE_VERIFIED
+        avail == FreeTierAvailability.LIMITED_FREE_QUOTA -> CostClassification.FREE_LIMITED
+        avail == FreeTierAvailability.PAID_ONLY_PUBLIC || pricing.isPricingKnown -> CostClassification.PAID_ONLY
+        else -> CostClassification.UNKNOWN_COST
+    }
+
+    private fun buildQuotaSummaryText(provider: AiProviderEntity, usages: List<AiQuotaUsageEntity>): String {
+        val latest = usages.maxByOrNull { it.updatedAt }
+        val parts = mutableListOf<String>()
+        if (latest?.providerRemainingRequests != null) {
+            val lim = latest.providerLimitRequests?.toString() ?: "?"
+            parts += "Live Req: ${latest.providerRemainingRequests}/$lim"
+        }
+        if (latest?.providerRemainingTokens != null) {
+            val lim = latest.providerLimitTokens?.toString() ?: "?"
+            parts += "Live Tok: ${latest.providerRemainingTokens}/$lim"
+        }
+        if (parts.isEmpty() && provider.providerReportedQuota.isNotBlank()) {
+            parts += provider.providerReportedQuota
+        }
+        if (parts.isEmpty()) {
+            val docParts = mutableListOf<String>()
+            provider.rpmLimit?.let { docParts += "${it} RPM" }
+            provider.rpdLimit?.let { docParts += "${it} RPD" }
+            provider.tpmLimit?.let { docParts += "${it} TPM" }
+            if (docParts.isNotEmpty()) {
+                parts += "Doc Limit: ${docParts.joinToString(", ")} (Live: NOT EXPOSED)"
+            }
+        }
+        return parts.firstOrNull() ?: "Remaining quota: NOT EXPOSED"
+    }
+}
+
+/**
  * Strict input & transport security validator for AI providers, URLs, protocols, DNS, and headers.
- * Enforces HTTPS-only endpoints, rejects credentials in URLs, validates ports, blocks private/loopback/
- * link-local/CGNAT/ULA addresses both lexically and after DNS resolution (SSRF & DNS rebinding defense),
- * blocks CRLF header injection, and restricts execution to implemented protocols only.
  */
 object ProviderSecurityValidator {
 
@@ -317,12 +948,10 @@ object ProviderSecurityValidator {
             return ProviderValidationResult(false, "err_provider_https_only")
         }
 
-        // Reject embedded credentials (e.g., https://trusted.com@127.0.0.1)
         if (!uri.rawUserInfo.isNullOrEmpty() || uri.rawAuthority?.contains("@") == true) {
             return ProviderValidationResult(false, "err_provider_url_invalid")
         }
 
-        // Only standard HTTPS port (443 or omitted -1)
         if (uri.port != -1 && uri.port != 443) {
             return ProviderValidationResult(false, "err_provider_url_invalid")
         }
@@ -359,7 +988,6 @@ object ProviderSecurityValidator {
             val second = h.split(".").getOrNull(1)?.toIntOrNull()
             if (second != null && second in 64..127) return true
         }
-        // Reject integer/hex/octal obfuscated IPv4 literals (e.g., 2130706433, 0x7f000001)
         if (h.all { it.isDigit() } || h.startsWith("0x")) return true
         if (h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80")) return true
         if (h.contains("::ffff:")) return true
@@ -379,20 +1007,18 @@ object ProviderSecurityValidator {
         if (address is Inet4Address && bytes.size == 4) {
             val b0 = bytes[0].toInt() and 0xFF
             val b1 = bytes[1].toInt() and 0xFF
-            if (b0 == 0) return true // 0.0.0.0/8
-            if (b0 == 10) return true // 10.0.0.0/8
-            if (b0 == 127) return true // 127.0.0.0/8
-            if (b0 == 169 && b1 == 254) return true // link-local / cloud metadata
-            if (b0 == 172 && b1 in 16..31) return true // 172.16.0.0/12
-            if (b0 == 192 && b1 == 168) return true // 192.168.0.0/16
-            if (b0 == 100 && b1 in 64..127) return true // CGNAT 100.64.0.0/10
-            if (b0 >= 224) return true // multicast & reserved
+            if (b0 == 0) return true
+            if (b0 == 10) return true
+            if (b0 == 127) return true
+            if (b0 == 169 && b1 == 254) return true
+            if (b0 == 172 && b1 in 16..31) return true
+            if (b0 == 192 && b1 == 168) return true
+            if (b0 == 100 && b1 in 64..127) return true
+            if (b0 >= 224) return true
         }
         if (address is Inet6Address && bytes.size == 16) {
             val b0 = bytes[0].toInt() and 0xFF
-            // Unique local addresses fc00::/7
             if ((b0 and 0xFE) == 0xFC) return true
-            // IPv4-mapped IPv6 ::ffff:0:0/96
             val isV4Mapped = (0..9).all { bytes[it].toInt() == 0 } &&
                 (bytes[10].toInt() and 0xFF) == 0xFF &&
                 (bytes[11].toInt() and 0xFF) == 0xFF
@@ -404,10 +1030,6 @@ object ProviderSecurityValidator {
         return false
     }
 
-    /**
-     * Resolves host via DNS and rejects any host that resolves to loopback, private,
-     * link-local, metadata, CGNAT, or IPv6 unique-local addresses (SSRF / DNS rebinding defense).
-     */
     fun validateResolvedHost(
         host: String,
         dnsResolver: DnsResolver = SystemDnsResolver
@@ -457,10 +1079,12 @@ object ProviderSecurityValidator {
         }
 
     fun isProtocolSupportedForExecution(format: ApiFormat): Boolean =
-        format == ApiFormat.OPENAI_COMPATIBLE || format == ApiFormat.GEMINI_COMPATIBLE
+        format == ApiFormat.OPENAI_COMPATIBLE ||
+            format == ApiFormat.GEMINI_COMPATIBLE ||
+            format == ApiFormat.ANTHROPIC_COMPATIBLE
 
     fun supportedCustomFormats(): List<ApiFormat> =
-        listOf(ApiFormat.OPENAI_COMPATIBLE, ApiFormat.GEMINI_COMPATIBLE)
+        listOf(ApiFormat.OPENAI_COMPATIBLE, ApiFormat.GEMINI_COMPATIBLE, ApiFormat.ANTHROPIC_COMPATIBLE)
 
     fun validateCustomProviderInput(
         displayName: String,

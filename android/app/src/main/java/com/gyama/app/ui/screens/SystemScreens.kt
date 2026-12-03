@@ -152,7 +152,7 @@ fun FreeResourcesScreen(
                 Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(p.displayName, style = MaterialTheme.typography.titleMedium)
                     Text(
-                        text = "${p.freeTierStatus.name}  ·  ${p.healthStatus.name}  ·  ${p.apiFormat.name}",
+                        text = "${p.freeTierStatus.name}  ·  ${bundle.effectiveHealthStatus.name}  ·  ${p.apiFormat.name}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -244,6 +244,7 @@ fun QuotaMonitorScreen(
 
         items(aiState.providers, key = { it.provider.id }) { bundle ->
             val p = bundle.provider
+            val snap = bundle.quotaSnapshot
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -252,7 +253,7 @@ fun QuotaMonitorScreen(
                 Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text(p.displayName, style = MaterialTheme.typography.titleMedium)
                     Text(
-                        text = "${p.healthStatus.name}  ·  ${p.freeTierStatus.name}",
+                        text = "${bundle.effectiveHealthStatus.name}  ·  ${p.freeTierStatus.name}  ·  ${bundle.readyModelCount}/${bundle.models.size} ready",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -260,6 +261,26 @@ fun QuotaMonitorScreen(
                         text = "${AppStrings.get(lang, "quota_requests_est")}: ${p.requestCountEstimate}  ·  ${AppStrings.get(lang, "quota_tokens_rep")}: ${p.totalTokensReported}",
                         style = MaterialTheme.typography.bodySmall
                     )
+                    if (snap != null) {
+                        Text(
+                            text = "Limits: ${snap.rpmLimit.valueText} (${snap.rpmLimit.sourceType.name}) · ${snap.rpdLimit.valueText} (${snap.rpdLimit.sourceType.name})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "Remaining: ${snap.remainingRequests.valueText} [${snap.remainingRequests.sourceType.name}] · Tokens: ${snap.remainingTokens.valueText}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (bundle.entitlements.isNotEmpty()) {
+                        val entSummary = bundle.entitlements.joinToString(", ") { "${it.planName} (${it.verificationStatus.name})" }
+                        Text(
+                            text = "Entitlements: $entSummary",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     if (p.providerReportedQuota.isNotBlank()) {
                         Text(
                             text = p.providerReportedQuota,

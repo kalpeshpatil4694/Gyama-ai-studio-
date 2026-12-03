@@ -1,0 +1,276 @@
+package com.gyama.app.core.ai
+
+import com.gyama.app.data.local.dao.AiQuotaUsageDao
+import com.gyama.app.data.local.entity.AiModelEntity
+import com.gyama.app.data.local.entity.AiProviderEntity
+import com.gyama.app.data.local.entity.AiQuotaUsageEntity
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneOffset
+
+/**
+ * Unified Quota Manager & Reset-Aware Protection Engine.
+ *
+ * Guarantees:
+ * - Never invents provider remaining balances or reset timestamps.
+ * - Explicitly tags every metric as DOCUMENTED_LIMIT, ACCOUNT_VERIFIED_LIMIT,
+ *   LIVE_REMAINING_QUOTA, ESTIMATED_USAGE, NOT_EXPOSED, or UNKNOWN.
+ * - Preserves usage counters when provider/model metadata is refreshed.
+ * - Records cooldown timestamps on HTTP 429 / quota exhaustion to prevent retry storms.
+ */
+class QuotaManager(
+    private val quotaUsageDao: AiQuotaUsageDao? = null
+) {
+
+    fun currentDailyPeriodKey(nowMillis: Long = System.currentTimeMillis()): String =
+        Instant.ofEpochMilli(nowMillis).atZone(ZoneOffset.UTC).toLocalDate().toString()
+
+    fun currentMonthlyPeriodKey(nowMillis: Long = System.currentTimeMillis()): String {
+        val d = Instant.ofEpochMilli(nowMillis).atZone(ZoneOffset.UTC).toLocalDate()
+        return "%04d-%02d".format(d.year, d.monthValue)
+    }
+
+    fun nextUtcDayResetMillis(nowMillis: Long = System.currentTimeMillis()): Long {
+        val nextDay = Instant.ofEpochMilli(nowMillis).atZone(ZoneOffset.UTC).toLocalDate().plusDays(1)
+        return nextDay.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+    }
+
+    suspend fun recordSuccess(
+        provider: AiProviderEntity,
+        keyId: String,
+        modelId: String,
+        taskType: AiTaskType,
+        response: AiResponse,
+        estimatedCostUsd: Double = 0.0,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        val dao = quotaUsageDao ?: return
+        val periodKey = currentDailyPeriodKey(nowMillis)
+        val existing = dao.findUsageRecord(provider.id, keyId, modelId, periodKey, taskType)
+        val parsed = response.parsedQuota
+        val promptTok = (response.promptTokens ?: 0).toLong()
+        val compTok = (response.completionTokens ?: 0).toLong()
+        val totTok = (response.totalTokens ?: (promptTok + compTok).toInt()).toLong()
+
+        val updated = if (existing == null) {
+            AiQuotaUsageEntity(
+                providerId = provider.id,
+                keyId = keyId,
+                modelId = modelId,
+                periodKey = periodKey,
+                taskType = taskType,
+                requestCount = 1,
+                promptTokens = promptTok,
+                completionTokens = compTok,
+                totalTokens = totTok,
+                estimatedCostUsd = estimatedCostUsd,
+                providerRemainingRequests = parsed?.remainingRequests,
+                providerLimitRequests = parsed?.limitRequests,
+                providerRemainingTokens = parsed?.remainingTokens,
+                providerLimitTokens = parsed?.limitTokens,
+                resetAtMillis = parsed?.resetAtMillis ?: provider.quotaResetAt,
+                lastErrorCode = null,
+                cooldownUntilMillis = null,
+                updatedAt = nowMillis
+            )
+        } else {
+            existing.copy(
+                requestCount = existing.requestCount + 1,
+                promptTokens = existing.promptTokens + promptTok,
+                completionTokens = existing.completionTokens + compTok,
+                totalTokens = existing.totalTokens + totTok,
+                estimatedCostUsd = existing.estimatedCostUsd + estimatedCostUsd,
+                providerRemainingRequests = parsed?.remainingRequests ?: existing.providerRemainingRequests,
+                providerLimitRequests = parsed?.limitRequests ?: existing.providerLimitRequests,
+                providerRemainingTokens = parsed?.remainingTokens ?: existing.providerRemainingTokens,
+                providerLimitTokens = parsed?.limitTokens ?: existing.providerLimitTokens,
+                resetAtMillis = parsed?.resetAtMillis ?: existing.resetAtMillis,
+                lastErrorCode = null,
+                cooldownUntilMillis = null,
+                updatedAt = nowMillis
+            )
+        }
+        dao.upsertUsage(updated)
+    }
+
+    suspend fun recordFailure(
+        provider: AiProviderEntity,
+        keyId: String,
+        modelId: String,
+        taskType: AiTaskType,
+        status: ProviderHealthStatus,
+        httpCode: Int?,
+        parsedQuota: ParsedRateLimitHeaders?,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
+        val dao = quotaUsageDao ?: return
+        val periodKey = currentDailyPeriodKey(nowMillis)
+        val existing = dao.findUsageRecord(provider.id, keyId, modelId, periodKey, taskType)
+        val cooldownMillis: Long? = when {
+            status == ProviderHealthStatus.QUOTA_EXHAUSTED ->
+                parsedQuota?.resetAtMillis ?: nextUtcDayResetMillis(nowMillis)
+            status == ProviderHealthStatus.RATE_LIMITED || httpCode == 429 ->
+                parsedQuota?.resetAtMillis ?: (nowMillis + DEFAULT_RATE_LIMIT_COOLDOWN_MS)
+            httpCode != null && httpCode >= 500 ->
+                nowMillis + DEFAULT_OUTAGE_COOLDOWN_MS
+            else -> null
+        }
+
+        val errCode = buildString {
+            append(status.name)
+            if (httpCode != null) append(" ($httpCode)")
+        }
+
+        val updated = (existing ?: AiQuotaUsageEntity(
+            providerId = provider.id,
+            keyId = keyId,
+            modelId = modelId,
+            periodKey = periodKey,
+            taskType = taskType
+        )).copy(
+            providerRemainingRequests = parsedQuota?.remainingRequests ?: existing?.providerRemainingRequests,
+            providerLimitRequests = parsedQuota?.limitRequests ?: existing?.providerLimitRequests,
+            providerRemainingTokens = parsedQuota?.remainingTokens ?: existing?.providerRemainingTokens,
+            providerLimitTokens = parsedQuota?.limitTokens ?: existing?.providerLimitTokens,
+            resetAtMillis = parsedQuota?.resetAtMillis ?: cooldownMillis ?: existing?.resetAtMillis,
+            lastErrorCode = errCode,
+            cooldownUntilMillis = cooldownMillis,
+            updatedAt = nowMillis
+        )
+        dao.upsertUsage(updated)
+    }
+
+    fun buildQuotaSnapshot(
+        provider: AiProviderEntity,
+        usageRecords: List<AiQuotaUsageEntity>,
+        nowMillis: Long = System.currentTimeMillis()
+    ): QuotaSnapshot {
+        val providerUsage = usageRecords.filter { it.providerId == provider.id }
+        val latestWithHeaders = providerUsage
+            .filter { it.providerRemainingRequests != null || it.providerRemainingTokens != null || it.providerLimitRequests != null }
+            .maxByOrNull { it.updatedAt }
+        val latestCooldown = providerUsage
+            .mapNotNull { it.cooldownUntilMillis }
+            .maxOrNull()
+
+        val rpmMetric = when {
+            latestWithHeaders?.providerLimitRequests != null -> QuotaMetricValue(
+                label = "RPM / Req Limit",
+                valueText = "${latestWithHeaders.providerLimitRequests} req",
+                sourceType = QuotaSourceType.ACCOUNT_VERIFIED_LIMIT
+            )
+            provider.rpmLimit != null -> QuotaMetricValue(
+                label = "RPM Limit",
+                valueText = "${provider.rpmLimit} RPM",
+                sourceType = QuotaSourceType.DOCUMENTED_LIMIT
+            )
+            else -> QuotaMetricValue("RPM Limit", "NOT EXPOSED", QuotaSourceType.NOT_EXPOSED)
+        }
+
+        val rpdMetric = if (provider.rpdLimit != null) {
+            QuotaMetricValue("RPD Limit", "${provider.rpdLimit} RPD", QuotaSourceType.DOCUMENTED_LIMIT)
+        } else {
+            QuotaMetricValue("RPD Limit", "NOT EXPOSED", QuotaSourceType.NOT_EXPOSED)
+        }
+
+        val tpmMetric = when {
+            latestWithHeaders?.providerLimitTokens != null -> QuotaMetricValue(
+                label = "TPM / Tok Limit",
+                valueText = "${latestWithHeaders.providerLimitTokens} tok",
+                sourceType = QuotaSourceType.ACCOUNT_VERIFIED_LIMIT
+            )
+            provider.tpmLimit != null -> QuotaMetricValue(
+                label = "TPM Limit",
+                valueText = "${provider.tpmLimit} TPM",
+                sourceType = QuotaSourceType.DOCUMENTED_LIMIT
+            )
+            else -> QuotaMetricValue("TPM Limit", "NOT EXPOSED", QuotaSourceType.NOT_EXPOSED)
+        }
+
+        val tpdMetric = if (provider.tpdLimit != null) {
+            QuotaMetricValue("TPD Limit", "${provider.tpdLimit} TPD", QuotaSourceType.DOCUMENTED_LIMIT)
+        } else {
+            QuotaMetricValue("TPD Limit", "NOT EXPOSED", QuotaSourceType.NOT_EXPOSED)
+        }
+
+        val remainingReqMetric = if (latestWithHeaders?.providerRemainingRequests != null) {
+            val lim = latestWithHeaders.providerLimitRequests?.let { "/$it" } ?: ""
+            QuotaMetricValue(
+                label = "Remaining Requests",
+                valueText = "${latestWithHeaders.providerRemainingRequests}$lim",
+                sourceType = QuotaSourceType.LIVE_REMAINING_QUOTA
+            )
+        } else {
+            val todayKey = currentDailyPeriodKey(nowMillis)
+            val todayReq = providerUsage.filter { it.periodKey == todayKey }.sumOf { it.requestCount }
+            if (todayReq > 0) {
+                QuotaMetricValue(
+                    label = "Remaining Requests",
+                    valueText = "NOT EXPOSED (Local est. today: $todayReq)",
+                    sourceType = QuotaSourceType.ESTIMATED_USAGE
+                )
+            } else {
+                QuotaMetricValue("Remaining Requests", "NOT EXPOSED", QuotaSourceType.NOT_EXPOSED)
+            }
+        }
+
+        val remainingTokMetric = if (latestWithHeaders?.providerRemainingTokens != null) {
+            val lim = latestWithHeaders.providerLimitTokens?.let { "/$it" } ?: ""
+            QuotaMetricValue(
+                label = "Remaining Tokens",
+                valueText = "${latestWithHeaders.providerRemainingTokens}$lim",
+                sourceType = QuotaSourceType.LIVE_REMAINING_QUOTA
+            )
+        } else {
+            QuotaMetricValue("Remaining Tokens", "NOT EXPOSED", QuotaSourceType.NOT_EXPOSED)
+        }
+
+        val resetAt = providerUsage.mapNotNull { it.resetAtMillis }.maxOrNull() ?: provider.quotaResetAt
+        val isRateLimited = latestCooldown != null && latestCooldown > nowMillis
+        val isExhausted = provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED ||
+            (latestWithHeaders?.providerRemainingRequests == 0)
+
+        return QuotaSnapshot(
+            rpmLimit = rpmMetric,
+            rpdLimit = rpdMetric,
+            tpmLimit = tpmMetric,
+            tpdLimit = tpdMetric,
+            remainingRequests = remainingReqMetric,
+            remainingTokens = remainingTokMetric,
+            resetAtMillis = resetAt,
+            isExhausted = isExhausted,
+            isRateLimited = isRateLimited
+        )
+    }
+
+    fun canFinishWithinQuota(
+        provider: AiProviderEntity,
+        model: AiModelEntity,
+        usageRecords: List<AiQuotaUsageEntity>,
+        requestedMaxTokens: Int,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Boolean {
+        val activeCooldown = usageRecords
+            .filter { it.providerId == provider.id && (it.modelId == model.modelId || it.modelId.isBlank()) }
+            .mapNotNull { it.cooldownUntilMillis }
+            .maxOrNull()
+        if (activeCooldown != null && activeCooldown > nowMillis) {
+            return false
+        }
+        val latest = usageRecords
+            .filter { it.providerId == provider.id }
+            .maxByOrNull { it.updatedAt }
+        if (latest?.providerRemainingRequests != null && latest.providerRemainingRequests <= 0) {
+            return false
+        }
+        if (latest?.providerRemainingTokens != null && latest.providerRemainingTokens < requestedMaxTokens) {
+            return false
+        }
+        return true
+    }
+
+    companion object {
+        const val DEFAULT_RATE_LIMIT_COOLDOWN_MS = 60_000L
+        const val DEFAULT_OUTAGE_COOLDOWN_MS = 30_000L
+    }
+}

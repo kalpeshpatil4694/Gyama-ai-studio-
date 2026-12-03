@@ -162,9 +162,9 @@ class SecurityMigrationAndIntegrityTest {
         v1Helper.writableDatabase.close()
         v1Helper.close()
 
-        // Step 2: Open with Room v2 + MIGRATION_1_2
+        // Step 2: Open with Room v3 + MIGRATION_1_2 + MIGRATION_2_3
         val migratedDb = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
-            .addMigrations(GyamaDatabase.MIGRATION_1_2)
+            .addMigrations(GyamaDatabase.MIGRATION_1_2, GyamaDatabase.MIGRATION_2_3)
             .allowMainThreadQueries()
             .build()
 
@@ -342,6 +342,213 @@ class SecurityMigrationAndIntegrityTest {
             assertTrue(vm.uiState.value.actionBanner!!.isError)
         } finally {
             db.close()
+        }
+    }
+
+    // 22. Real SQLite/Room v2 -> v3 non-destructive migration preserves existing AI providers, keys, models & knowledge
+    @Test
+    fun roomMigrationFromV2ToV3PreservesExistingAiProvidersAndModels() = runTest {
+        val dbName = "gyama_migration_v2_v3_${System.currentTimeMillis()}.db"
+        context.deleteDatabase(dbName)
+
+        val v2Helper = object : SQLiteOpenHelper(context, dbName, null, 2) {
+            override fun onCreate(db: SQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `projects` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `name` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `requirements` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `priority` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `tasks` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `projectId` INTEGER NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `notes` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        FOREIGN KEY(`projectId`) REFERENCES `projects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_tasks_projectId` ON `tasks` (`projectId`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `notifications` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `titleEn` TEXT NOT NULL,
+                        `titleMr` TEXT NOT NULL,
+                        `messageEn` TEXT NOT NULL,
+                        `messageMr` TEXT NOT NULL,
+                        `isRead` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `deliverable_files` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `projectId` INTEGER,
+                        `fileName` TEXT NOT NULL,
+                        `filePath` TEXT NOT NULL,
+                        `format` TEXT NOT NULL,
+                        `sizeBytes` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_providers` (
+                        `id` TEXT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `isBuiltIn` INTEGER NOT NULL,
+                        `officialWebsiteUrl` TEXT NOT NULL,
+                        `officialDocsUrl` TEXT NOT NULL,
+                        `apiKeyPageUrl` TEXT NOT NULL,
+                        `baseUrl` TEXT NOT NULL,
+                        `modelsEndpoint` TEXT NOT NULL,
+                        `apiFormat` TEXT NOT NULL,
+                        `authType` TEXT NOT NULL,
+                        `customAuthHeaderName` TEXT NOT NULL,
+                        `nonSecretHeadersJson` TEXT NOT NULL,
+                        `supportsModelDiscovery` INTEGER NOT NULL,
+                        `freeTierStatus` TEXT NOT NULL,
+                        `freeQuotaDocs` TEXT NOT NULL,
+                        `rateLimitDocs` TEXT NOT NULL,
+                        `lastVerifiedDate` TEXT NOT NULL,
+                        `isEnabled` INTEGER NOT NULL,
+                        `isManuallyPaused` INTEGER NOT NULL,
+                        `allowUnknownCostApproval` INTEGER NOT NULL,
+                        `priorityOrder` INTEGER NOT NULL,
+                        `healthStatus` TEXT NOT NULL,
+                        `requestCountEstimate` INTEGER NOT NULL,
+                        `totalTokensReported` INTEGER NOT NULL,
+                        `providerReportedQuota` TEXT NOT NULL,
+                        `lastSuccessAt` INTEGER,
+                        `lastError` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_api_keys` (
+                        `id` TEXT NOT NULL,
+                        `providerId` TEXT NOT NULL,
+                        `nickname` TEXT NOT NULL,
+                        `maskedHint` TEXT NOT NULL,
+                        `isEnabled` INTEGER NOT NULL,
+                        `healthStatus` TEXT NOT NULL,
+                        `lastSuccessAt` INTEGER,
+                        `lastError` TEXT,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`providerId`) REFERENCES `ai_providers`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_api_keys_providerId` ON `ai_api_keys` (`providerId`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_models` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `providerId` TEXT NOT NULL,
+                        `modelId` TEXT NOT NULL,
+                        `displayName` TEXT NOT NULL,
+                        `contextWindow` INTEGER,
+                        `supportsJsonMode` INTEGER NOT NULL,
+                        `supportsVision` INTEGER NOT NULL,
+                        `supportsTools` INTEGER NOT NULL,
+                        `supportsStreaming` INTEGER NOT NULL,
+                        `isFreeVerified` INTEGER NOT NULL,
+                        `isEnabled` INTEGER NOT NULL,
+                        `isDefault` INTEGER NOT NULL,
+                        `isDiscovered` INTEGER NOT NULL,
+                        `lastTestStatus` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        FOREIGN KEY(`providerId`) REFERENCES `ai_providers`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_models_providerId` ON `ai_models` (`providerId`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_ai_models_providerId_modelId` ON `ai_models` (`providerId`, `modelId`)")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_chat_messages` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `role` TEXT NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `providerId` TEXT,
+                        `providerName` TEXT,
+                        `modelId` TEXT,
+                        `taskType` TEXT NOT NULL,
+                        `totalTokens` INTEGER,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `operational_knowledge` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `providerId` TEXT NOT NULL,
+                        `providerName` TEXT NOT NULL,
+                        `modelId` TEXT NOT NULL,
+                        `taskType` TEXT NOT NULL,
+                        `succeeded` INTEGER NOT NULL,
+                        `summary` TEXT NOT NULL,
+                        `failureReason` TEXT,
+                        `isUserVerified` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "INSERT INTO ai_providers (id, displayName, isBuiltIn, officialWebsiteUrl, officialDocsUrl, apiKeyPageUrl, baseUrl, modelsEndpoint, apiFormat, authType, customAuthHeaderName, nonSecretHeadersJson, supportsModelDiscovery, freeTierStatus, freeQuotaDocs, rateLimitDocs, lastVerifiedDate, isEnabled, isManuallyPaused, allowUnknownCostApproval, priorityOrder, healthStatus, requestCountEstimate, totalTokensReported, providerReportedQuota, lastSuccessAt, lastError, createdAt) " +
+                        "VALUES ('groq', 'Groq Cloud', 1, 'https://groq.com', 'https://console.groq.com/docs', 'https://console.groq.com/keys', 'https://api.groq.com/openai/v1', '/models', 'OPENAI_COMPATIBLE', 'BEARER_TOKEN', '', '{}', 1, 'FREE_VERIFIED', 'Free', 'Limits', '2026-04-01', 1, 0, 0, 20, 'CONNECTED', 5, 1200, 'Requests: 25/30', 1000, NULL, 1000)"
+                )
+                db.execSQL(
+                    "INSERT INTO ai_models (id, providerId, modelId, displayName, contextWindow, supportsJsonMode, supportsVision, supportsTools, supportsStreaming, isFreeVerified, isEnabled, isDefault, isDiscovered, lastTestStatus, createdAt) " +
+                        "VALUES (1, 'groq', 'llama-3.3-70b-versatile', 'Llama 3.3 70B', 131072, 1, 0, 0, 0, 1, 1, 1, 0, 'CONNECTED', 1000)"
+                )
+            }
+
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        v2Helper.writableDatabase.close()
+        v2Helper.close()
+
+        val migratedDb = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
+            .addMigrations(GyamaDatabase.MIGRATION_2_3)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            val groq = migratedDb.aiProviderDao().getProviderById("groq")
+            assertNotNull(groq)
+            assertEquals(5, groq!!.requestCountEstimate)
+            assertEquals(1200L, groq.totalTokensReported)
+            val models = migratedDb.aiModelDao().getModelsForProvider("groq")
+            assertEquals(1, models.size)
+            assertEquals("llama-3.3-70b-versatile", models.first().modelId)
+            assertTrue(migratedDb.aiEntitlementDao().getAllEntitlementsSnapshot().isEmpty())
+            assertTrue(migratedDb.aiQuotaUsageDao().getAllQuotaUsageSnapshot().isEmpty())
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
         }
     }
 }
