@@ -1,11 +1,15 @@
 import JSZip from 'jszip';
 
 // Loads all real Native Android project files directly from /android/ at build time
-const rawAndroidModules = import.meta.glob<string>('/android/**/*', {
-  query: '?raw',
-  import: 'default',
-  eager: true,
-});
+// Excludes generated Gradle caches and build outputs if built locally before bundling.
+const rawAndroidModules = import.meta.glob<string>(
+  ['/android/**/*', '!/android/**/build/**', '!/android/.gradle/**', '!/android/**/.gradle/**'],
+  {
+    query: '?raw',
+    import: 'default',
+    eager: true,
+  }
+);
 
 // Load dotfiles and the canonical root GitHub Actions Android CI workflow
 const rawDotModules = import.meta.glob<string>(
