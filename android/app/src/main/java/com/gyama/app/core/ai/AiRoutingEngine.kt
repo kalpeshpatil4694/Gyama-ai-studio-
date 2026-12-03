@@ -90,7 +90,8 @@ class AiRoutingEngine(
         preferredModelId: String? = null,
         entitlements: List<AiEntitlementEntity> = emptyList(),
         usageRecords: List<AiQuotaUsageEntity> = emptyList(),
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        limit: Int = maxAttempts
     ): List<RoutingCandidate> {
         if (!apiKeyManager.isSecureStorageAvailable()) return emptyList()
         // Reject unimplemented runtime capabilities immediately so routing never pretends they work
@@ -194,7 +195,7 @@ class AiRoutingEngine(
                     .thenBy { it.model.avgLatencyMs ?: Long.MAX_VALUE }
                     .thenBy { it.model.displayName }
             )
-            .take(maxAttempts)
+            .take(limit)
     }
 
     private fun reliabilityScore(model: AiModelEntity): Int {
@@ -250,7 +251,8 @@ class AiRoutingEngine(
             preferredModelId = preferredModelId,
             entitlements = entitlements,
             usageRecords = usageRecords,
-            nowMillis = nowMillis
+            nowMillis = nowMillis,
+            limit = Int.MAX_VALUE
         )
 
         if (candidates.isEmpty()) {
@@ -281,6 +283,7 @@ class AiRoutingEngine(
         val allowPaidCandidates = candidates.any { it.policyEvaluation.isBillable }
 
         for (candidate in candidates) {
+            if (attemptedPairs.size >= maxAttempts) break
             val pairKey = "${candidate.provider.id}::${candidate.model.modelId}::${candidate.key.id}"
             if (pairKey in attemptedPairs) continue
             if (candidate.key.id in skippedInvalidKeys) continue

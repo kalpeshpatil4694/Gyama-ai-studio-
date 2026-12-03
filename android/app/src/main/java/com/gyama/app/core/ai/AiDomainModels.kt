@@ -666,9 +666,13 @@ object ModelPolicyEngine {
             (provider.healthStatus == ProviderHealthStatus.RATE_LIMITED && modelUsage.any { (it.cooldownUntilMillis ?: 0L) > nowMillis })
 
         val quotaRemainingSummary = buildQuotaSummaryText(provider, modelUsage)
-        val hasLiveQuota = modelUsage.any { it.providerRemainingRequests != null || it.providerRemainingTokens != null || it.providerLimitRequests != null }
-        val hasDocQuota = provider.rpmLimit != null || provider.rpdLimit != null || provider.tpmLimit != null || provider.tpdLimit != null
-        val quotaExposed = hasLiveQuota || hasDocQuota || provider.providerReportedQuota.isNotBlank()
+        val hasLiveQuota = modelUsage.any {
+            it.providerRemainingRequests != null ||
+                it.providerRemainingTokens != null ||
+                it.providerLimitRequests != null ||
+                it.providerLimitTokens != null
+        }
+        val quotaExposed = hasLiveQuota || provider.providerReportedQuota.isNotBlank()
         val inferenceVerified = model.lastSuccessfulInferenceAt != null
         val estimatedCost = estimateCostUsd(publicPricing, 1000)
 

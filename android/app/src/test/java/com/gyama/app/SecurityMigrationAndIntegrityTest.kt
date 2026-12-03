@@ -727,7 +727,6 @@ class SecurityMigrationAndIntegrityTest {
                         `paidSpentUsd` REAL NOT NULL DEFAULT 0.0,
                         `lastVerifiedAt` INTEGER,
                         `capabilityTestSummary` TEXT NOT NULL DEFAULT '',
-                        PRIMARY KEY(`id`),
                         FOREIGN KEY(`providerId`) REFERENCES `ai_providers`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
                     )
                     """.trimIndent()
@@ -829,8 +828,20 @@ class SecurityMigrationAndIntegrityTest {
                         "VALUES ('openai', 'OpenAI', 1, 'https://openai.com', 'https://platform.openai.com/docs', 'https://platform.openai.com/api-keys', 'https://api.openai.com/v1', '/models', 'OPENAI_COMPATIBLE', 'BEARER_TOKEN', '', '{}', 1, 'PAID_ONLY', 'Paid', 'Limits', '2026-04-01', 1, 0, 0, 50, 'CONNECTED', 3, 900, '', 1000, NULL, 1000, 1, 5.0, 1.25)"
                 )
                 db.execSQL(
-                    "INSERT INTO ai_models (id, providerId, modelId, displayName, contextWindow, supportsJsonMode, supportsVision, supportsTools, supportsStreaming, isFreeVerified, isEnabled, isDefault, isDiscovered, lastTestStatus, createdAt, availabilityStatus) " +
-                        "VALUES (7, 'openai', 'gpt-4o-mini', 'GPT-4o Mini', 128000, 1, 1, 1, 1, 0, 1, 1, 1, 'CONNECTED', 1000, 'PAID_APPROVAL_REQUIRED')"
+                    "INSERT INTO ai_api_keys (id, providerId, nickname, maskedHint, isEnabled, healthStatus, lastSuccessAt, lastError, createdAt) " +
+                        "VALUES ('key_openai_v3', 'openai', 'Work Key', '••••9999', 1, 'CONNECTED', 1000, NULL, 1000)"
+                )
+                db.execSQL(
+                    "INSERT INTO ai_models (id, providerId, modelId, displayName, contextWindow, supportsJsonMode, supportsVision, supportsTools, supportsStreaming, isFreeVerified, isEnabled, isDefault, isDiscovered, lastTestStatus, createdAt, availabilityStatus, paidUsageApproved, paidMaxSpendUsd, paidSpentUsd) " +
+                        "VALUES (7, 'openai', 'gpt-4o-mini', 'GPT-4o Mini', 128000, 1, 1, 1, 1, 0, 1, 1, 1, 'CONNECTED', 1000, 'PAID_APPROVAL_REQUIRED', 1, 3.0, 0.75)"
+                )
+                db.execSQL(
+                    "INSERT INTO ai_entitlements (id, providerId, planType, planName, verificationSource, verificationStatus, validFrom, validUntil, includedModelsCsv, includedUsageSummary, restrictionsNote, resetPeriod, creditsRemainingUsd, spendLimitUsd, createdAt, updatedAt) " +
+                        "VALUES (11, 'openai', 'PREPAID_CREDITS', 'Prepaid Wallet', 'API', 'API_VERIFIED', 1000, NULL, '*', '10 USD credits', '', 'NONE', 8.75, 10.0, 1000, 1000)"
+                )
+                db.execSQL(
+                    "INSERT INTO ai_quota_usage (id, providerId, keyId, modelId, periodKey, taskType, requestCount, promptTokens, completionTokens, totalTokens, estimatedCostUsd, providerRemainingRequests, providerLimitRequests, providerRemainingTokens, providerLimitTokens, resetAtMillis, lastErrorCode, cooldownUntilMillis, updatedAt) " +
+                        "VALUES (19, 'openai', 'key_openai_v3', 'gpt-4o-mini', '2026-12-03', 'GENERAL_CHAT', 4, 400, 200, 600, 1.25, 96, 100, 99400, 100000, NULL, NULL, NULL, 2000)"
                 )
             }
 
@@ -849,13 +860,36 @@ class SecurityMigrationAndIntegrityTest {
             assertTrue(openai.paidUsageEnabled)
             assertEquals(5.0, openai.paidMaxSpendUsd, 0.0001)
             assertEquals(1.25, openai.paidSpentUsd, 0.0001)
+            assertEquals(3, openai.requestCountEstimate)
+            assertEquals(900L, openai.totalTokensReported)
+
+            val keys = migratedDb.aiApiKeyDao().getKeysForProvider("openai")
+            assertEquals(1, keys.size)
+            assertEquals("••••9999", keys.first().maskedHint)
 
             val model = migratedDb.aiModelDao().findByProviderAndModelId("openai", "gpt-4o-mini")!!
+            assertTrue(model.paidUsageApproved)
+            assertEquals(3.0, model.paidMaxSpendUsd, 0.0001)
+            assertEquals(0.75, model.paidSpentUsd, 0.0001)
             assertTrue(model.retryEligible)
             assertTrue(model.isChatCapable)
             assertEquals(0, model.successCount)
+            assertEquals(0, model.failureCount)
             assertEquals("", model.lastErrorCategory)
+            assertEquals(null, model.lastCheckedAt)
             assertEquals(null, model.lastSuccessfulInferenceAt)
+            assertEquals(null, model.avgLatencyMs)
+            assertEquals(null, model.lastLatencyMs)
+
+            val entitlements = migratedDb.aiEntitlementDao().getEntitlementsForProvider("openai")
+            assertEquals(1, entitlements.size)
+            assertEquals(8.75, entitlements.first().creditsRemainingUsd ?: 0.0, 0.0001)
+
+            val usage = migratedDb.aiQuotaUsageDao().getQuotaUsageForProvider("openai")
+            assertEquals(1, usage.size)
+            assertEquals(4, usage.first().requestCount)
+            assertEquals(600L, usage.first().totalTokens)
+            assertEquals(1.25, usage.first().estimatedCostUsd, 0.0001)
         } finally {
             migratedDb.close()
             context.deleteDatabase(dbName)

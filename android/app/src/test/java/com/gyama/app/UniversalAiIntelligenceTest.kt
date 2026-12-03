@@ -31,6 +31,7 @@ import com.gyama.app.ui.viewmodel.ModelIntelligenceFilter
 import com.gyama.app.ui.viewmodel.matchesIntelligenceFilter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -464,8 +465,12 @@ class UniversalAiIntelligenceTest {
                 ModelIntelligenceState.CHECKING,
                 bundleAfterOnboard.modelEvaluations[nonProbedSibling.modelId]?.intelligenceState
             )
-            // Headers omitted quota -> quotaExposed must be false
-            assertFalse(bundleAfterOnboard.modelEvaluations[gptOss.modelId]?.quotaExposed ?: true)
+            // Headers omitted quota -> quotaExposed must be false, while verified-free model stays READY_FREE_QUOTA
+            val gptOssAfterOnboard = bundleAfterOnboard.modelEvaluations[gptOss.modelId]
+            assertFalse(gptOssAfterOnboard?.quotaExposed ?: true)
+            assertEquals(ModelAvailabilityStatus.READY_FREE_QUOTA, gptOssAfterOnboard?.status)
+            assertTrue(gptOssAfterOnboard?.eligibleForAutoRouting ?: false)
+            assertTrue(gptOss.supportsReasoning)
 
             // Now remove llama-3.3-70b-versatile from /models -> must be flagged MODEL_RETIRED / BLOCKED
             includeLegacyModel = false
@@ -517,15 +522,16 @@ class UniversalAiIntelligenceTest {
                 }
 
             override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
-                return when {
-                    jsonBody.contains("\"llama-3.3-70b-versatile\"") ->
+                val requestedModel = runCatching { JSONObject(jsonBody).optString("model") }.getOrDefault("")
+                return when (requestedModel) {
+                    "llama-3.3-70b-versatile" ->
                         Result.success(
                             AiHttpResponse(
                                 400,
                                 """{"error":{"message":"Please reduce the length of the messages; maximum context length exceeded"}}"""
                             )
                         )
-                    jsonBody.contains("\"openai/gpt-oss-120b\"") ->
+                    "openai/gpt-oss-120b" ->
                         Result.success(
                             AiHttpResponse(
                                 200,
@@ -564,6 +570,7 @@ class UniversalAiIntelligenceTest {
             val success = outcome as AiRoutingOutcome.Success
             assertEquals("groq", success.usedProvider.id)
             assertEquals("openai/gpt-oss-120b", success.usedModel.modelId)
+            assertTrue(success.failedAttempts.any { it.modelId == "llama-3.3-70b-versatile" && it.errorCategory == "CONTEXT_LENGTH_EXCEEDED" })
 
             val groqBundle = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
             assertEquals(ProviderHealthStatus.CONNECTED, groqBundle.effectiveHealthStatus)
@@ -574,6 +581,137 @@ class UniversalAiIntelligenceTest {
             assertEquals("CONTEXT_LENGTH_EXCEEDED", failedSmallCtxEval?.lastErrorCategory)
             assertTrue(matchesIntelligenceFilter(gptOssEval, ModelIntelligenceFilter.ACTIVE))
             assertTrue(matchesIntelligenceFilter(orBundle.modelEvaluations["openai/gpt-4o"], ModelIntelligenceFilter.PAID_OR_CREDITS))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun killSwitchSpendCapAndQuotaHeaderExposureEnforceZeroCostAndSafeFallback() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+        var paidCalls = 0
+
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"gpt-4o-mini"}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                if (url.contains("openai.com")) {
+                    paidCalls++
+                    return Result.success(
+                        AiHttpResponse(
+                            200,
+                            """{"choices":[{"message":{"content":"Paid response"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"""
+                        )
+                    )
+                }
+                val model = runCatching { JSONObject(jsonBody).optString("model") }.getOrDefault("")
+                return when {
+                    model == "large-ctx-target" ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"choices":[{"message":{"content":"Large context ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}""",
+                                headers = mapOf("x-ratelimit-remaining-requests" to "42", "x-ratelimit-limit-requests" to "50")
+                            )
+                        )
+                    else ->
+                        Result.success(
+                            AiHttpResponse(
+                                400,
+                                """{"error":{"message":"maximum context length exceeded"}}"""
+                            )
+                        )
+                }
+            }
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+            repo.addApiKey("openai", "OpenAI Paid Key", "sk-proj-paid_cap_12345")
+
+            // Paid usage is OFF by default -> zero network calls to OpenAI
+            val blockedByDefault = repo.sendAiPrompt("Hello paid", AiTaskType.GENERAL_CHAT)
+            assertTrue(blockedByDefault is AiRoutingOutcome.Failure)
+            assertTrue((blockedByDefault as AiRoutingOutcome.Failure).requiresPaidApproval)
+            assertEquals(0, paidCalls)
+
+            // Authorize provider spend cap ($1.00) -> explicit paid call succeeds
+            repo.setProviderPaidPolicy("openai", enabled = true, maxSpendUsd = 1.0)
+            val paidAllowed = repo.sendAiPrompt("Hello authorized", AiTaskType.GENERAL_CHAT, allowBillableExecution = true)
+            assertTrue(paidAllowed is AiRoutingOutcome.Success)
+            assertEquals(1, paidCalls)
+
+            // Simulate cap reached -> blocked cleanly with zero additional paid call
+            val openaiProvider = db.aiProviderDao().getProviderById("openai")!!
+            db.aiProviderDao().updateProvider(openaiProvider.copy(paidSpentUsd = 1.0))
+            val capBlocked = repo.sendAiPrompt("Over cap", AiTaskType.GENERAL_CHAT, allowBillableExecution = true)
+            assertTrue(capBlocked is AiRoutingOutcome.Failure)
+            assertEquals(1, paidCalls)
+
+            // Re-open cap & approve model, then trigger Kill Switch -> must disable both & block immediately
+            db.aiProviderDao().updateProvider(openaiProvider.copy(paidUsageEnabled = true, paidMaxSpendUsd = 5.0, paidSpentUsd = 0.2))
+            val gpt4oMini = db.aiModelDao().findByProviderAndModelId("openai", "gpt-4o-mini")!!
+            repo.setModelPaidApproval(gpt4oMini, approved = true, maxSpendUsd = 3.0)
+            repo.disableAllPaidUsageImmediately()
+
+            val afterKillSwitch = repo.sendAiPrompt("After kill switch", AiTaskType.GENERAL_CHAT, allowBillableExecution = true)
+            assertTrue(afterKillSwitch is AiRoutingOutcome.Failure)
+            assertTrue((afterKillSwitch as AiRoutingOutcome.Failure).requiresPaidApproval)
+            assertEquals(1, paidCalls)
+            assertFalse(db.aiProviderDao().getProviderById("openai")!!.paidUsageEnabled)
+            assertFalse(db.aiModelDao().findByProviderAndModelId("openai", "gpt-4o-mini")!!.paidUsageApproved)
+
+            // Also verify exposed quota headers flip quotaExposed=true while unexposed stays false & large-context beyond 8 small candidates succeeds
+            val engine = AiRoutingEngine(ProviderAdapterRegistry.default(mockHttp), keyManager, repo.quotaManager)
+            keyManager.saveKey("key_big_free", "gsk_big_free_12345678")
+            val groqProv = db.aiProviderDao().getProviderById("groq")!!.copy(isEnabled = true)
+            val smallModels = (1..9).map { idx ->
+                AiModelEntity(
+                    id = 100L + idx,
+                    providerId = "groq",
+                    modelId = "small-ctx-$idx",
+                    displayName = "A Small $idx",
+                    contextWindow = 4096,
+                    isFreeVerified = true,
+                    freeTierEligible = true,
+                    isEnabled = true
+                )
+            }
+            val largeModel = AiModelEntity(
+                id = 200L,
+                providerId = "groq",
+                modelId = "large-ctx-target",
+                displayName = "Z Large Target",
+                contextWindow = 131072,
+                isFreeVerified = true,
+                freeTierEligible = true,
+                isEnabled = true
+            )
+            val failoverOutcome = engine.routeAndExecute(
+                providers = listOf(groqProv),
+                keys = listOf(com.gyama.app.data.local.entity.AiApiKeyEntity("key_big_free", "groq", "Big Free", "••••5678")),
+                models = smallModels + largeModel,
+                request = AiRequest("Needs large context")
+            )
+            assertTrue(failoverOutcome is AiRoutingOutcome.Success)
+            assertEquals("large-ctx-target", (failoverOutcome as AiRoutingOutcome.Success).usedModel.modelId)
+
+            val noHeaderEval = ModelPolicyEngine.evaluateModel(groqProv, largeModel, hasValidKey = true)
+            assertFalse(noHeaderEval.quotaExposed)
+            val withHeaderUsage = com.gyama.app.data.local.entity.AiQuotaUsageEntity(
+                providerId = "groq",
+                keyId = "key_big_free",
+                modelId = "large-ctx-target",
+                periodKey = "2026-12-03",
+                providerRemainingRequests = 42,
+                providerLimitRequests = 50
+            )
+            val withHeaderEval = ModelPolicyEngine.evaluateModel(groqProv, largeModel, usageRecords = listOf(withHeaderUsage), hasValidKey = true)
+            assertTrue(withHeaderEval.quotaExposed)
         } finally {
             db.close()
         }

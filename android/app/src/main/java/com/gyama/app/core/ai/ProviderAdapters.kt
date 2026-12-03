@@ -829,7 +829,9 @@ class OpenAiCompatibleAdapter(
                 val supportsEmbeddings = id.lowercase().contains("embed") || modality.contains("embedding")
                 val supportsReasoning = "reasoning" in paramSet ||
                     "include_reasoning" in paramSet ||
+                    id.lowercase().contains("gpt-oss") ||
                     id.lowercase().contains("reason") ||
+                    id.lowercase().contains("qwq") ||
                     id.lowercase().contains("-r1") ||
                     id.lowercase().startsWith("o1") ||
                     id.lowercase().startsWith("o3")
