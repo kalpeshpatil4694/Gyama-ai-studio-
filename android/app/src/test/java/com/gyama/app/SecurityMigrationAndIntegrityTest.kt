@@ -44,6 +44,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.File
+import java.util.concurrent.Executor
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -285,8 +286,11 @@ class SecurityMigrationAndIntegrityTest {
     // 21. ViewModel exception safety, no stuck loading flags, prompt preservation on failure
     @Test
     fun aiProviderViewModelHandlesErrorsWithoutStuckLoaderAndPreservesPromptOnFailure() = runTest {
+        val directExecutor = Executor(Runnable::run)
         val db = Room.inMemoryDatabaseBuilder(context, GyamaDatabase::class.java)
             .allowMainThreadQueries()
+            .setQueryExecutor(directExecutor)
+            .setTransactionExecutor(directExecutor)
             .build()
         val memoryStore = object : SecretKeyStore {
             private val m = mutableMapOf<String, String>()
