@@ -290,18 +290,19 @@ export function useGyamaStore() {
   const updateTaskStatus = useCallback(
     (projectId: string, taskId: string, newStatus: TaskStatus) => {
       const now = Date.now();
-      let completedTaskTitle = '';
-      let projectTitle = '';
+      const targetProject = projects.find((p) => p.id === projectId);
+      const targetTask = targetProject?.tasks.find((t) => t.id === taskId);
+      const completedTaskTitle =
+        targetTask && newStatus === 'DONE' && targetTask.status !== 'DONE'
+          ? targetTask.title
+          : '';
+      const projectTitle = targetProject?.name ?? '';
 
       setProjects((prev) =>
         prev.map((p) => {
           if (p.id !== projectId) return p;
-          projectTitle = p.name;
           const nextTasks = p.tasks.map((t) => {
             if (t.id !== taskId) return t;
-            if (newStatus === 'DONE' && t.status !== 'DONE') {
-              completedTaskTitle = t.title;
-            }
             return { ...t, status: newStatus, updatedAt: now };
           });
           return {
@@ -322,7 +323,7 @@ export function useGyamaStore() {
         );
       }
     },
-    [pushNotification]
+    [projects, pushNotification]
   );
 
   const deleteTask = useCallback((projectId: string, taskId: string) => {
