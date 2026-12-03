@@ -102,7 +102,7 @@ class GyamaConverters {
         AiChatMessageEntity::class,
         OperationalKnowledgeEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 @TypeConverters(GyamaConverters::class)
@@ -356,6 +356,24 @@ abstract class GyamaDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Non-destructive migration from v3 to v4 adding per-model intelligence,
+         * live inference timestamps, retry eligibility, and latency telemetry.
+         */
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `lastCheckedAt` INTEGER")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `lastSuccessfulInferenceAt` INTEGER")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `lastErrorCategory` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `retryEligible` INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `successCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `failureCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `avgLatencyMs` INTEGER")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `lastLatencyMs` INTEGER")
+                db.execSQL("ALTER TABLE `ai_models` ADD COLUMN `isChatCapable` INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
         fun getInstance(context: Context): GyamaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -363,7 +381,7 @@ abstract class GyamaDatabase : RoomDatabase() {
                     GyamaDatabase::class.java,
                     "gyama_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

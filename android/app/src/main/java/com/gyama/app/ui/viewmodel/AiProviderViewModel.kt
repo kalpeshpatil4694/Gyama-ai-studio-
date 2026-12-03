@@ -7,6 +7,9 @@ import com.gyama.app.core.ai.AiRoutingOutcome
 import com.gyama.app.core.ai.AiTaskType
 import com.gyama.app.core.ai.EntitlementPlanType
 import com.gyama.app.core.ai.EntitlementVerificationStatus
+import com.gyama.app.core.ai.ModelAvailabilityStatus
+import com.gyama.app.core.ai.ModelIntelligenceState
+import com.gyama.app.core.ai.ModelPolicyEvaluation
 import com.gyama.app.core.ai.ProviderHealthStatus
 import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.data.local.entity.AiApiKeyEntity
@@ -26,6 +29,43 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+enum class ModelIntelligenceFilter {
+    ALL,
+    ACTIVE,
+    CHECKING,
+    RATE_LIMITED,
+    UNAVAILABLE,
+    PAID_OR_CREDITS
+}
+
+fun matchesIntelligenceFilter(
+    eval: ModelPolicyEvaluation?,
+    filter: ModelIntelligenceFilter
+): Boolean = when (filter) {
+    ModelIntelligenceFilter.ALL -> true
+    ModelIntelligenceFilter.ACTIVE ->
+        eval?.intelligenceState == ModelIntelligenceState.ACTIVE
+    ModelIntelligenceFilter.CHECKING ->
+        eval == null ||
+            eval.intelligenceState == ModelIntelligenceState.CHECKING ||
+            eval.intelligenceState == ModelIntelligenceState.UNKNOWN_COST ||
+            eval.status == ModelAvailabilityStatus.UNKNOWN_CHECKING
+    ModelIntelligenceFilter.RATE_LIMITED ->
+        eval?.intelligenceState == ModelIntelligenceState.RATE_LIMITED ||
+            eval?.status == ModelAvailabilityStatus.RATE_LIMITED
+    ModelIntelligenceFilter.UNAVAILABLE ->
+        eval?.intelligenceState == ModelIntelligenceState.BLOCKED ||
+            eval?.intelligenceState == ModelIntelligenceState.TEMPORARILY_UNAVAILABLE ||
+            eval?.intelligenceState == ModelIntelligenceState.INVALID_CREDENTIALS ||
+            eval?.intelligenceState == ModelIntelligenceState.UNSUPPORTED_CAPABILITY
+    ModelIntelligenceFilter.PAID_OR_CREDITS ->
+        eval?.intelligenceState == ModelIntelligenceState.PAID_APPROVAL_REQUIRED ||
+            eval?.status == ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED ||
+            eval?.status == ModelAvailabilityStatus.READY_CREDITS ||
+            eval?.status == ModelAvailabilityStatus.READY_SUBSCRIPTION ||
+            eval?.isBillable == true
+}
+
 data class AiActionBanner(
     val isError: Boolean,
     val messageKey: String,
@@ -39,6 +79,7 @@ data class AiProviderUiState(
     val selectedTaskType: AiTaskType = AiTaskType.GENERAL_CHAT,
     val preferredProviderId: String? = null,
     val preferredModelId: String? = null,
+    val selectedIntelligenceFilter: ModelIntelligenceFilter = ModelIntelligenceFilter.ALL,
     val isSendingPrompt: Boolean = false,
     val busyProviderId: String? = null,
     val isOnboardingKey: Boolean = false,
@@ -57,6 +98,38 @@ data class AiProviderUiState(
     val totalTokensReported: Long
         get() = providers.sumOf { it.provider.totalTokensReported }
 
+    val totalModelCount: Int
+        get() = providers.sumOf { it.models.size }
+
+    val activeInferenceCount: Int
+        get() = providers.sumOf { it.activeInferenceModelCount }
+
+    val checkingModelCount: Int
+        get() = providers.sumOf { it.checkingModelCount }
+
+    val rateLimitedModelCount: Int
+        get() = providers.sumOf { it.rateLimitedModelCount }
+
+    val unavailableModelCount: Int
+        get() = providers.sumOf { it.blockedOrUnavailableModelCount }
+
+    val paidOrCreditsModelCount: Int
+        get() = providers.sumOf { bundle ->
+            bundle.models.count { model ->
+                matchesIntelligenceFilter(
+                    bundle.modelEvaluations[model.modelId],
+                    ModelIntelligenceFilter.PAID_OR_CREDITS
+                )
+            }
+        }
+
+    val quotaNotExposedCount: Int
+        get() = providers.sumOf { bundle ->
+            bundle.models.count { model ->
+                bundle.modelEvaluations[model.modelId]?.quotaExposed == false
+            }
+        }
+
     val activeTargetBundle: AiProviderBundle?
         get() = if (preferredProviderId != null) {
             readyProviders.firstOrNull { it.provider.id == preferredProviderId }
@@ -72,6 +145,7 @@ class AiProviderViewModel(
     private val _selectedTaskType = MutableStateFlow(AiTaskType.GENERAL_CHAT)
     private val _preferredProviderId = MutableStateFlow<String?>(null)
     private val _preferredModelId = MutableStateFlow<String?>(null)
+    private val _selectedIntelligenceFilter = MutableStateFlow(ModelIntelligenceFilter.ALL)
     private val _isSending = MutableStateFlow(false)
     private val _busyProviderId = MutableStateFlow<String?>(null)
     private val _isOnboardingKey = MutableStateFlow(false)
@@ -87,13 +161,21 @@ class AiProviderViewModel(
         AiControlTransient(task, prefProv, prefModel, sending, busyProv)
     }
 
+    private val metaFlow = combine(
+        _isOnboardingKey,
+        _banner,
+        _selectedIntelligenceFilter
+    ) { onboarding, banner, filter ->
+        Triple(onboarding, banner, filter)
+    }
+
     val uiState: StateFlow<AiProviderUiState> = combine(
         repository.observeProviderBundles(),
         repository.observeChatMessages(),
         repository.observeOperationalKnowledge(),
         controlFlow,
-        combine(_isOnboardingKey, _banner) { onboarding, banner -> onboarding to banner }
-    ) { providers, chat, knowledge, ctrl, (onboarding, banner) ->
+        metaFlow
+    ) { providers, chat, knowledge, ctrl, meta ->
         AiProviderUiState(
             providers = providers,
             chatMessages = chat,
@@ -101,11 +183,12 @@ class AiProviderViewModel(
             selectedTaskType = ctrl.taskType,
             preferredProviderId = ctrl.preferredProviderId,
             preferredModelId = ctrl.preferredModelId,
+            selectedIntelligenceFilter = meta.third,
             isSendingPrompt = ctrl.isSending,
             busyProviderId = ctrl.busyProviderId,
-            isOnboardingKey = onboarding,
+            isOnboardingKey = meta.first,
             isSecureStorageAvailable = repository.isSecureStorageAvailable(),
-            actionBanner = banner
+            actionBanner = meta.second
         )
     }.stateIn(
         scope = viewModelScope,
@@ -151,6 +234,10 @@ class AiProviderViewModel(
     fun selectPreferredProvider(providerId: String?, modelId: String? = null) {
         _preferredProviderId.value = providerId
         _preferredModelId.value = modelId
+    }
+
+    fun selectIntelligenceFilter(filter: ModelIntelligenceFilter) {
+        _selectedIntelligenceFilter.value = filter
     }
 
     fun submitUniversalApiKey(

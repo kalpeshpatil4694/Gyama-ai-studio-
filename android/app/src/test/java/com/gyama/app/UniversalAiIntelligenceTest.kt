@@ -14,6 +14,7 @@ import com.gyama.app.core.ai.AuthType
 import com.gyama.app.core.ai.EntitlementPlanType
 import com.gyama.app.core.ai.EntitlementVerificationStatus
 import com.gyama.app.core.ai.ModelAvailabilityStatus
+import com.gyama.app.core.ai.ModelIntelligenceState
 import com.gyama.app.core.ai.ModelPolicyEngine
 import com.gyama.app.core.ai.ProviderAdapterRegistry
 import com.gyama.app.core.ai.ProviderHealthStatus
@@ -26,6 +27,8 @@ import com.gyama.app.data.local.entity.AiEntitlementEntity
 import com.gyama.app.data.local.entity.AiModelEntity
 import com.gyama.app.data.repository.AiProviderRepository
 import com.gyama.app.data.repository.CustomProviderInput
+import com.gyama.app.ui.viewmodel.ModelIntelligenceFilter
+import com.gyama.app.ui.viewmodel.matchesIntelligenceFilter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -385,6 +388,192 @@ class UniversalAiIntelligenceTest {
             assertEquals("openrouter_free", ProviderIdentifier.identifyFromApiKey("sk-or-12345").first().providerId)
             assertEquals("github_models", ProviderIdentifier.identifyFromApiKey("github_pat_12345").first().providerId)
             assertEquals("nvidia_nim", ProviderIdentifier.identifyFromApiKey("nvapi-12345").first().providerId)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun dynamicDiscoveryAllowsGptOss120BExcludesNonChatProbesTopModelOnceAndDetectsRetirement() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+
+        var includeLegacyModel = true
+        var inferenceProbeCalls = 0
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> {
+                val payload = if (includeLegacyModel) {
+                    """{"data":[
+                        {"id":"openai/gpt-oss-120b","context_window":131072},
+                        {"id":"llama-3.3-70b-versatile","context_window":131072},
+                        {"id":"whisper-large-v3-turbo"},
+                        {"id":"playai-tts"}
+                    ]}"""
+                } else {
+                    """{"data":[
+                        {"id":"openai/gpt-oss-120b","context_window":131072},
+                        {"id":"whisper-large-v3-turbo"}
+                    ]}"""
+                }
+                return Result.success(AiHttpResponse(200, payload))
+            }
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                inferenceProbeCalls++
+                return Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"choices":[{"message":{"content":"OK"}}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}}"""
+                    )
+                )
+            }
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+
+            val outcome = repo.submitUniversalApiKey("gsk_dynamic_oss_12345", "Groq Dynamic").getOrThrow()
+            assertEquals("groq", outcome.providerId)
+            assertEquals(1, inferenceProbeCalls)
+            assertTrue(outcome.healthCheck.inferenceSucceeded)
+
+            val bundleAfterOnboard = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            val gptOss = bundleAfterOnboard.models.first { it.modelId == "openai/gpt-oss-120b" }
+            assertTrue(gptOss.isChatCapable)
+            assertTrue(gptOss.isFreeVerified)
+            assertEquals(true, gptOss.freeTierEligible)
+
+            val whisper = bundleAfterOnboard.models.first { it.modelId == "whisper-large-v3-turbo" }
+            val tts = bundleAfterOnboard.models.first { it.modelId == "playai-tts" }
+            assertFalse(whisper.isChatCapable)
+            assertFalse(whisper.isEnabled)
+            assertFalse(tts.isChatCapable)
+            assertEquals(
+                ModelIntelligenceState.UNSUPPORTED_CAPABILITY,
+                bundleAfterOnboard.modelEvaluations[whisper.modelId]?.intelligenceState
+            )
+
+            // Verify exactly one model got ACTIVE from the 1-shot probe and non-probed chat model stays CHECKING
+            assertEquals(1, bundleAfterOnboard.activeInferenceModelCount)
+            val nonProbedSibling = bundleAfterOnboard.models.first {
+                it.isChatCapable && it.lastSuccessfulInferenceAt == null
+            }
+            assertEquals(
+                ModelIntelligenceState.CHECKING,
+                bundleAfterOnboard.modelEvaluations[nonProbedSibling.modelId]?.intelligenceState
+            )
+            // Headers omitted quota -> quotaExposed must be false
+            assertFalse(bundleAfterOnboard.modelEvaluations[gptOss.modelId]?.quotaExposed ?: true)
+
+            // Now remove llama-3.3-70b-versatile from /models -> must be flagged MODEL_RETIRED / BLOCKED
+            includeLegacyModel = false
+            repo.discoverModelsForProvider("groq").getOrThrow()
+            val bundleAfterRetire = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            val retired = bundleAfterRetire.models.firstOrNull { it.modelId == "llama-3.3-70b-versatile" }
+            assertNotNull(retired)
+            assertFalse(retired!!.isEnabled)
+            assertEquals("MODEL_RETIRED", retired.lastErrorCategory)
+            assertFalse(retired.retryEligible)
+            assertEquals(
+                ModelIntelligenceState.BLOCKED,
+                bundleAfterRetire.modelEvaluations["llama-3.3-70b-versatile"]?.intelligenceState
+            )
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun singleModelFailuresIsolateHealthySiblingsRecoverContextOverflowAndRespectIntelligenceFilters() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                when {
+                    url.contains("openrouter.ai") ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"data":[
+                                    {"id":"openai/gpt-4o","context_length":128000,"pricing":{"prompt":"0.0000025","completion":"0.00001"}},
+                                    {"id":"openai/gpt-oss-120b:free","context_length":131072,"pricing":{"prompt":"0","completion":"0"}}
+                                ]}"""
+                            )
+                        )
+                    else ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"data":[
+                                    {"id":"llama-3.3-70b-versatile","context_window":8192},
+                                    {"id":"openai/gpt-oss-120b","context_window":131072}
+                                ]}"""
+                            )
+                        )
+                }
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                return when {
+                    jsonBody.contains("\"llama-3.3-70b-versatile\"") ->
+                        Result.success(
+                            AiHttpResponse(
+                                400,
+                                """{"error":{"message":"Please reduce the length of the messages; maximum context length exceeded"}}"""
+                            )
+                        )
+                    jsonBody.contains("\"openai/gpt-oss-120b\"") ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"choices":[{"message":{"content":"Recovered on GPT OSS 120B"}}],"usage":{"prompt_tokens":12,"completion_tokens":8,"total_tokens":20}}"""
+                            )
+                        )
+                    else ->
+                        Result.success(AiHttpResponse(404, """{"error":{"message":"Model not found"}}"""))
+                }
+            }
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+
+            repo.addApiKey("groq", "Groq Key", "gsk_isolate_test_12345")
+            repo.discoverModelsForProvider("groq").getOrThrow()
+            repo.addApiKey("openrouter_free", "OR Key", "sk-or-isolate_12345")
+            repo.discoverModelsForProvider("openrouter_free").getOrThrow()
+
+            // Verify OpenRouter paid non-:free model stays blocked as PAID_APPROVAL_REQUIRED
+            val orBundle = repo.observeProviderBundles().first().first { it.provider.id == "openrouter_free" }
+            assertEquals(
+                ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED,
+                orBundle.modelEvaluations["openai/gpt-4o"]?.status
+            )
+            assertEquals(
+                ModelAvailabilityStatus.READY_FREE_QUOTA,
+                orBundle.modelEvaluations["openai/gpt-oss-120b:free"]?.status
+            )
+
+            // Default Groq model hits CONTEXT_LENGTH_EXCEEDED -> must fail over on SAME provider to larger-context openai/gpt-oss-120b
+            val outcome = repo.sendAiPrompt("Long planning brief", AiTaskType.PROJECT_PLANNING)
+            assertTrue(outcome is AiRoutingOutcome.Success)
+            val success = outcome as AiRoutingOutcome.Success
+            assertEquals("groq", success.usedProvider.id)
+            assertEquals("openai/gpt-oss-120b", success.usedModel.modelId)
+
+            val groqBundle = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            assertEquals(ProviderHealthStatus.CONNECTED, groqBundle.effectiveHealthStatus)
+            val gptOssEval = groqBundle.modelEvaluations["openai/gpt-oss-120b"]
+            val failedSmallCtxEval = groqBundle.modelEvaluations["llama-3.3-70b-versatile"]
+            assertEquals(ModelIntelligenceState.ACTIVE, gptOssEval?.intelligenceState)
+            assertTrue((gptOssEval?.successCount ?: 0) >= 1)
+            assertEquals("CONTEXT_LENGTH_EXCEEDED", failedSmallCtxEval?.lastErrorCategory)
+            assertTrue(matchesIntelligenceFilter(gptOssEval, ModelIntelligenceFilter.ACTIVE))
+            assertTrue(matchesIntelligenceFilter(orBundle.modelEvaluations["openai/gpt-4o"], ModelIntelligenceFilter.PAID_OR_CREDITS))
         } finally {
             db.close()
         }

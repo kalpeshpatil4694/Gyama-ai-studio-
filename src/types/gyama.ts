@@ -30,6 +30,26 @@ export type ModelAvailabilityStatus =
   | 'RATE_LIMITED'
   | 'UNSUPPORTED_CAPABILITY';
 
+export type ModelIntelligenceState =
+  | 'ACTIVE'
+  | 'CHECKING'
+  | 'BLOCKED'
+  | 'TEMPORARILY_UNAVAILABLE'
+  | 'RATE_LIMITED'
+  | 'INVALID_CREDENTIALS'
+  | 'UNKNOWN_COST'
+  | 'QUOTA_NOT_EXPOSED'
+  | 'UNSUPPORTED_CAPABILITY'
+  | 'PAID_APPROVAL_REQUIRED';
+
+export type ModelIntelligenceFilter =
+  | 'ALL'
+  | 'ACTIVE'
+  | 'CHECKING'
+  | 'RATE_LIMITED'
+  | 'UNAVAILABLE'
+  | 'PAID_OR_CREDITS';
+
 export type QuotaSourceType =
   | 'DOCUMENTED_LIMIT'
   | 'ACCOUNT_VERIFIED_LIMIT'
@@ -62,6 +82,7 @@ export interface AiProviderModel {
   isEnabled: boolean;
   isDefault: boolean;
   isDiscovered: boolean;
+  isChatCapable?: boolean;
   supportedEndpoint: string;
   supportsStreaming: boolean;
   supportsJsonMode: boolean;
@@ -74,6 +95,15 @@ export interface AiProviderModel {
   paidMaxSpendUsd: number;
   paidSpentUsd: number;
   lastVerifiedAt: number | null;
+  lastTestStatus?: ProviderConnectionStatus;
+  lastCheckedAt?: number | null;
+  lastSuccessfulInferenceAt?: number | null;
+  lastErrorCategory?: string;
+  retryEligible?: boolean;
+  successCount?: number;
+  failureCount?: number;
+  avgLatencyMs?: number | null;
+  cooldownUntilMillis?: number | null;
   lastTestError: string | null;
   unavailableReason: string | null;
 }

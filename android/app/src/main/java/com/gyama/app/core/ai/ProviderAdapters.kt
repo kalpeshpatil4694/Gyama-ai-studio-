@@ -404,20 +404,24 @@ object AdapterCommon {
         val errorMessage = ApiKeyManager.redactSecrets(extractJsonErrorMessage(body), rawSecret)
         val lower = (errorMessage + " " + body).lowercase()
         return when (code) {
+            400 -> ProviderHealthStatus.UNKNOWN_STATUS to
+                (errorMessage.ifBlank { "Bad request or unsupported model capability (HTTP 400)." })
             401, 403 -> ProviderHealthStatus.INVALID_KEY to
                 (errorMessage.ifBlank { "Authentication failed (HTTP $code). Verify your API key." })
             402 -> ProviderHealthStatus.QUOTA_EXHAUSTED to
                 (errorMessage.ifBlank { "Insufficient credits or billing required (HTTP 402)." })
             404 -> ProviderHealthStatus.MODEL_UNAVAILABLE to
                 (errorMessage.ifBlank { "Endpoint or model not found (HTTP 404)." })
+            408, 504 -> ProviderHealthStatus.NETWORK_ERROR to
+                (errorMessage.ifBlank { "Provider request timeout (HTTP $code)." })
             429 -> {
                 val isQuota = lower.contains("quota") || lower.contains("exhausted") ||
                     lower.contains("insufficient") || lower.contains("credit") || lower.contains("billing")
                 val status = if (isQuota) ProviderHealthStatus.QUOTA_EXHAUSTED else ProviderHealthStatus.RATE_LIMITED
                 status to (errorMessage.ifBlank { "Rate limit or free quota reached (HTTP 429)." })
             }
-            in 500..599 -> ProviderHealthStatus.UNKNOWN_STATUS to
-                (errorMessage.ifBlank { "Provider server error (HTTP $code)." })
+            in 500..599 -> ProviderHealthStatus.NETWORK_ERROR to
+                (errorMessage.ifBlank { "Provider temporary server error (HTTP $code)." })
             else -> ProviderHealthStatus.UNKNOWN_STATUS to
                 (errorMessage.ifBlank { "Unexpected HTTP $code response." })
         }
@@ -431,11 +435,40 @@ object AdapterCommon {
             lower.contains("billing") -> "BILLING_DISABLED"
             status == ProviderHealthStatus.QUOTA_EXHAUSTED -> "QUOTA_EXHAUSTED"
             status == ProviderHealthStatus.RATE_LIMITED || httpCode == 429 -> "RATE_LIMIT_429"
+            lower.contains("context length") || lower.contains("context_length") ||
+                lower.contains("maximum context") || lower.contains("too many tokens") -> "CONTEXT_LENGTH_EXCEEDED"
+            lower.contains("response_format") || lower.contains("json_object") ||
+                lower.contains("json mode") || lower.contains("structured_outputs") -> "UNSUPPORTED_CAPABILITY"
+            httpCode == 400 -> "INVALID_REQUEST"
             status == ProviderHealthStatus.MODEL_UNAVAILABLE || httpCode == 404 -> "MODEL_UNAVAILABLE"
             httpCode != null && httpCode >= 500 -> "PROVIDER_OUTAGE"
             status == ProviderHealthStatus.NETWORK_ERROR -> "NETWORK_OR_SECURITY"
             else -> "UNKNOWN_ERROR"
         }
+    }
+
+    fun isLikelyNonChatModelId(modelId: String): Boolean {
+        val id = modelId.trim().lowercase()
+        if (id.isEmpty()) return true
+        val nonChatMarkers = listOf(
+            "whisper",
+            "playai",
+            "-tts",
+            "tts-",
+            "llama-guard",
+            "prompt-guard",
+            "gpt-oss-safeguard",
+            "moderation",
+            "rerank",
+            "embed",
+            "dall-e",
+            "sora",
+            "imagen",
+            "veo",
+            "transcribe",
+            "realtime"
+        )
+        return id == "tts" || nonChatMarkers.any { id.contains(it) }
     }
 
     fun classifyNetworkException(ex: Throwable, rawSecret: String? = null): Pair<ProviderHealthStatus, String> {
@@ -480,6 +513,8 @@ object AdapterCommon {
             id.contains("llama-3.3") || id.contains("llama3.3") -> "Llama 3.3"
             id.contains("llama-3.1") || id.contains("llama3.1") -> "Llama 3.1"
             id.contains("llama") -> "Llama"
+            id.contains("gpt-oss") -> "GPT-OSS"
+            id.contains("kimi") -> "Kimi"
             id.contains("deepseek") -> "DeepSeek"
             id.contains("qwen") -> "Qwen"
             id.contains("mistral") || id.contains("mixtral") -> "Mistral"
@@ -651,8 +686,13 @@ class OpenAiCompatibleAdapter(
         apiKey: String,
         model: AiModelEntity
     ): HealthCheckResult {
+        val policyEval = ModelPolicyEngine.evaluateModel(provider, model, hasValidKey = true)
         val costEval = FreeCostPolicyValidator.evaluate(provider, model)
-        if (!costEval.eligibleForAutoRouting) {
+        val isZeroCostEligible = !policyEval.isBillable && (
+            costEval.eligibleForAutoRouting ||
+                policyEval.status == ModelAvailabilityStatus.READY_FREE_QUOTA
+            )
+        if (!isZeroCostEligible) {
             return HealthCheckResult(
                 status = ProviderHealthStatus.UNKNOWN_STATUS,
                 message = costEval.reason,
@@ -802,11 +842,27 @@ class OpenAiCompatibleAdapter(
                     isBuiltIn = provider.isBuiltIn
                 )
 
+                val isChatCapable = !AdapterCommon.isLikelyNonChatModelId(id) &&
+                    !supportsEmbeddings &&
+                    !(modality.contains("audio") && !modality.contains("text")) &&
+                    !modality.contains("embedding")
+
+                val providerHasVerifiedFreeTier = provider.freeTierStatus == FreeTierStatus.FREE_VERIFIED ||
+                    provider.freeTierStatus == FreeTierStatus.FREE_LIMITED
+                val hasZeroOrUnlistedPublicPrice = inputPerMillion == null ||
+                    (inputPerMillion == 0.0 && (outputPerMillion ?: 0.0) == 0.0)
+                val hasPositivePrice = (inputPerMillion != null && inputPerMillion > 0.0) ||
+                    (outputPerMillion != null && outputPerMillion > 0.0)
+
                 val freeEligible: Boolean? = when {
+                    !isChatCapable -> false
                     isOpenRouter && id.lowercase().endsWith(":free") -> true
-                    isOpenRouter && (inputPerMillion != null && inputPerMillion > 0.0) -> false
+                    isOpenRouter && hasPositivePrice -> false
+                    isOpenRouter && inputPerMillion == 0.0 && (outputPerMillion ?: 0.0) == 0.0 -> true
+                    isOpenRouter -> false
                     isFreeVerified -> true
                     provider.freeTierStatus == FreeTierStatus.PAID_ONLY -> false
+                    providerHasVerifiedFreeTier && hasZeroOrUnlistedPublicPrice -> true
                     else -> null
                 }
 
@@ -820,9 +876,9 @@ class OpenAiCompatibleAdapter(
                     inputPricePerMillionUsd = inputPerMillion,
                     outputPricePerMillionUsd = outputPerMillion,
                     isFreeTierEligible = freeEligible,
-                    accountAccessStatus = "DISCOVERED",
-                    supportedEndpoint = "/chat/completions",
-                    supportsJsonMode = supportsJson,
+                    accountAccessStatus = if (isChatCapable) "DISCOVERED" else "NON_CHAT",
+                    supportedEndpoint = if (isChatCapable) "/chat/completions" else "",
+                    supportsJsonMode = supportsJson && isChatCapable,
                     supportsVision = supportsVision,
                     supportsTools = supportsTools,
                     supportsStreaming = supportsStreaming,
@@ -830,12 +886,18 @@ class OpenAiCompatibleAdapter(
                     supportsEmbeddings = supportsEmbeddings,
                     supportsReasoning = supportsReasoning,
                     isFreeVerified = isFreeVerified,
+                    isChatCapable = isChatCapable,
                     metadataSource = "${provider.displayName} /models"
                 )
             }
-            // Prioritize free-verified models first while keeping all discovered models visible (up to 120)
+            // Prioritize chat-capable, free-verified & free-eligible models first while keeping discovered models visible (up to 120)
             val sorted = models.distinctBy { it.modelId }
-                .sortedByDescending { it.isFreeVerified }
+                .sortedWith(
+                    compareByDescending<DiscoveredModel> { it.isChatCapable }
+                        .thenByDescending { it.isFreeVerified }
+                        .thenByDescending { it.isFreeTierEligible == true }
+                        .thenBy { it.modelId }
+                )
                 .take(120)
             Result.success(sorted)
         } catch (_: JSONException) {
@@ -868,11 +930,13 @@ class OpenAiCompatibleAdapter(
             }
         }.toString()
 
+        val startedNs = System.nanoTime()
         val response = httpClient.postJson(url, AdapterCommon.buildHeaders(provider, apiKey), payload)
             .getOrElse { ex ->
                 val (status, msg) = AdapterCommon.classifyNetworkException(ex, apiKey)
                 return Result.failure(AiProviderException(status, msg))
             }
+        val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
 
         val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
         val quotaHeader = parsedQuota?.summaryText
@@ -905,7 +969,8 @@ class OpenAiCompatibleAdapter(
                     completionTokens = usage?.optInt("completion_tokens", -1)?.takeIf { it >= 0 },
                     totalTokens = usage?.optInt("total_tokens", -1)?.takeIf { it >= 0 },
                     providerQuotaHeader = quotaHeader,
-                    parsedQuota = parsedQuota
+                    parsedQuota = parsedQuota,
+                    latencyMs = elapsedMs
                 )
             )
         } catch (_: JSONException) {
@@ -994,8 +1059,13 @@ class GeminiCompatibleAdapter(
         apiKey: String,
         model: AiModelEntity
     ): HealthCheckResult {
+        val policyEval = ModelPolicyEngine.evaluateModel(provider, model, hasValidKey = true)
         val costEval = FreeCostPolicyValidator.evaluate(provider, model)
-        if (!costEval.eligibleForAutoRouting) {
+        val isZeroCostEligible = !policyEval.isBillable && (
+            costEval.eligibleForAutoRouting ||
+                policyEval.status == ModelAvailabilityStatus.READY_FREE_QUOTA
+            )
+        if (!isZeroCostEligible) {
             return HealthCheckResult(
                 status = ProviderHealthStatus.UNKNOWN_STATUS,
                 message = costEval.reason,
@@ -1093,6 +1163,15 @@ class GeminiCompatibleAdapter(
                     modelId = cleanId,
                     isBuiltIn = provider.isBuiltIn
                 )
+                val isChatCapable = canGenerate && !AdapterCommon.isLikelyNonChatModelId(cleanId)
+                val freeEligible: Boolean? = when {
+                    !isChatCapable -> false
+                    isFreeVerified -> true
+                    provider.freeTierStatus == FreeTierStatus.PAID_ONLY -> false
+                    provider.freeTierStatus == FreeTierStatus.FREE_VERIFIED ||
+                        provider.freeTierStatus == FreeTierStatus.FREE_LIMITED -> true
+                    else -> null
+                }
                 val thinkingSupported = obj.optBoolean("thinking", false) ||
                     cleanId.lowercase().contains("2.5") ||
                     cleanId.lowercase().contains("thinking")
@@ -1103,10 +1182,10 @@ class GeminiCompatibleAdapter(
                     modelFamily = AdapterCommon.inferModelFamily(cleanId),
                     contextWindow = inputLimit,
                     maxOutputTokens = outputLimit,
-                    isFreeTierEligible = if (isFreeVerified) true else null,
-                    accountAccessStatus = "DISCOVERED",
+                    isFreeTierEligible = freeEligible,
+                    accountAccessStatus = if (isChatCapable) "DISCOVERED" else "NON_CHAT",
                     supportedEndpoint = if (canGenerate) "/models/$cleanId:generateContent" else "/models/$cleanId:embedContent",
-                    supportsJsonMode = canGenerate,
+                    supportsJsonMode = isChatCapable,
                     supportsVision = false,
                     supportsTools = false,
                     supportsStreaming = false,
@@ -1114,6 +1193,7 @@ class GeminiCompatibleAdapter(
                     supportsEmbeddings = canEmbed,
                     supportsReasoning = thinkingSupported,
                     isFreeVerified = isFreeVerified,
+                    isChatCapable = isChatCapable,
                     metadataSource = "Gemini /models"
                 )
             }
@@ -1166,11 +1246,13 @@ class GeminiCompatibleAdapter(
             put("generationConfig", generationConfig)
         }.toString()
 
+        val startedNs = System.nanoTime()
         val response = httpClient.postJson(url, AdapterCommon.buildHeaders(provider, apiKey), payload)
             .getOrElse { ex ->
                 val (status, msg) = AdapterCommon.classifyNetworkException(ex, apiKey)
                 return Result.failure(AiProviderException(status, msg))
             }
+        val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
 
         val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
         val quotaHeader = parsedQuota?.summaryText
@@ -1214,7 +1296,8 @@ class GeminiCompatibleAdapter(
                     completionTokens = usage?.optInt("candidatesTokenCount", -1)?.takeIf { it >= 0 },
                     totalTokens = usage?.optInt("totalTokenCount", -1)?.takeIf { it >= 0 },
                     providerQuotaHeader = quotaHeader,
-                    parsedQuota = parsedQuota
+                    parsedQuota = parsedQuota,
+                    latencyMs = elapsedMs
                 )
             )
         } catch (_: JSONException) {
@@ -1374,11 +1457,13 @@ class AnthropicCompatibleAdapter(
             put("messages", messages)
         }.toString()
 
+        val startedNs = System.nanoTime()
         val response = httpClient.postJson(url, anthropicHeaders(provider, apiKey), payload)
             .getOrElse { ex ->
                 val (status, msg) = AdapterCommon.classifyNetworkException(ex, apiKey)
                 return Result.failure(AiProviderException(status, msg))
             }
+        val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
         val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
         if (response.statusCode !in 200..299) {
             val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
@@ -1419,7 +1504,8 @@ class AnthropicCompatibleAdapter(
                     completionTokens = outTok,
                     totalTokens = totalTok,
                     providerQuotaHeader = parsedQuota?.summaryText,
-                    parsedQuota = parsedQuota
+                    parsedQuota = parsedQuota,
+                    latencyMs = elapsedMs
                 )
             )
         } catch (_: JSONException) {

@@ -14,12 +14,27 @@ import type {
   AiProviderState,
   AppLanguage,
   ModelAvailabilityStatus,
+  ModelIntelligenceFilter,
+  ModelIntelligenceState,
 } from '../types/gyama';
 import {
   evaluateModelPolicy,
   identifyProviderFromApiKey,
+  matchesWebIntelligenceFilter,
   selectSmartRouteCandidate,
 } from '../core/aiProviderIntelligence';
+
+function intelligenceBadgeClasses(state: ModelIntelligenceState): string {
+  switch (state) {
+    case 'ACTIVE':
+      return 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30';
+    case 'CHECKING':
+    case 'UNKNOWN_COST':
+      return 'bg-amber-500/15 text-amber-600 dark:text-amber-400 border-amber-500/30';
+    default:
+      return 'bg-red-500/15 text-red-600 dark:text-red-400 border-red-500/30';
+  }
+}
 
 function statusBadgeClasses(status: ModelAvailabilityStatus): string {
   switch (status) {
@@ -34,6 +49,11 @@ function statusBadgeClasses(status: ModelAvailabilityStatus): string {
   }
 }
 
+function formatTs(ts: number | null | undefined, untestedLabel: string): string {
+  if (!ts) return untestedLabel;
+  return new Date(ts).toLocaleString();
+}
+
 export function AiProvidersView({
   lang,
   providers,
@@ -43,6 +63,7 @@ export function AiProvidersView({
   onRemoveKey,
   onTestConnection,
   onRefreshModels,
+  onVerifyModel,
   onAddEntitlement,
   onDeleteEntitlement,
   onTogglePaidPolicy,
@@ -58,6 +79,7 @@ export function AiProvidersView({
   onRemoveKey: (providerId: string) => void;
   onTestConnection: (providerId: string) => Promise<string>;
   onRefreshModels: (providerId: string) => Promise<string>;
+  onVerifyModel?: (providerId: string, modelId?: string, allowBillable?: boolean) => Promise<string>;
   onAddEntitlement: (
     providerId: string,
     planType: AiProviderEntitlement['planType'],
@@ -79,6 +101,8 @@ export function AiProvidersView({
   const [overrideProviderId, setOverrideProviderId] = useState<string>('');
   const [busyProviderId, setBusyProviderId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [activeFilter, setActiveFilter] = useState<ModelIntelligenceFilter>('ALL');
+  const [pendingBillableTest, setPendingBillableTest] = useState<{ providerId: string; model: AiProviderModel } | null>(null);
   const [entPlanName, setEntPlanName] = useState('');
   const [entPlanType, setEntPlanType] = useState<AiProviderEntitlement['planType']>('FREE_PLAN');
   const [entCredits, setEntCredits] = useState('');
@@ -92,6 +116,50 @@ export function AiProvidersView({
     () => selectSmartRouteCandidate(providers, models, entitlements),
     [providers, models, entitlements]
   );
+
+  const evaluatedEntries = useMemo(() => {
+    const provMap = new Map(providers.map((p) => [p.id, p]));
+    return models
+      .map((model) => {
+        const provider = provMap.get(model.providerId);
+        if (!provider) return null;
+        return {
+          provider,
+          model,
+          policy: evaluateModelPolicy(provider, model, entitlements),
+        };
+      })
+      .filter((x): x is { provider: AiProviderState; model: AiProviderModel; policy: ReturnType<typeof evaluateModelPolicy> } => x !== null);
+  }, [providers, models, entitlements]);
+
+  const filterCounts = useMemo(
+    () => ({
+      ALL: evaluatedEntries.length,
+      ACTIVE: evaluatedEntries.filter((e) => matchesWebIntelligenceFilter(e.policy, 'ACTIVE')).length,
+      CHECKING: evaluatedEntries.filter((e) => matchesWebIntelligenceFilter(e.policy, 'CHECKING')).length,
+      RATE_LIMITED: evaluatedEntries.filter((e) => matchesWebIntelligenceFilter(e.policy, 'RATE_LIMITED')).length,
+      UNAVAILABLE: evaluatedEntries.filter((e) => matchesWebIntelligenceFilter(e.policy, 'UNAVAILABLE')).length,
+      PAID_OR_CREDITS: evaluatedEntries.filter((e) => matchesWebIntelligenceFilter(e.policy, 'PAID_OR_CREDITS')).length,
+      QUOTA_NOT_EXPOSED: evaluatedEntries.filter((e) => !e.policy.quotaExposed).length,
+    }),
+    [evaluatedEntries]
+  );
+
+  const filteredEntries = useMemo(
+    () => evaluatedEntries.filter((e) => matchesWebIntelligenceFilter(e.policy, activeFilter)),
+    [evaluatedEntries, activeFilter]
+  );
+
+  const triggerVerifyModel = async (providerId: string, model: AiProviderModel, policy: ReturnType<typeof evaluateModelPolicy>) => {
+    if (!onVerifyModel) return;
+    if (policy.isBillable || policy.status === 'UNKNOWN_CHECKING') {
+      setPendingBillableTest({ providerId, model });
+      return;
+    }
+    setBusyProviderId(providerId);
+    setStatusMessage(await onVerifyModel(providerId, model.modelId, false));
+    setBusyProviderId(null);
+  };
 
   const handleUniversalSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -195,6 +263,119 @@ export function AiProvidersView({
         </div>
       )}
 
+      {pendingBillableTest && onVerifyModel && (
+        <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/40 space-y-2">
+          <div className="text-xs font-semibold text-amber-700 dark:text-amber-300">
+            {lang === 'mr'
+              ? `सशुल्क/अज्ञात मॉडेल चाचणी: ${pendingBillableTest.model.modelId}`
+              : `Confirm minimal 8-token test for billable/unknown model: ${pendingBillableTest.model.modelId}`}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={async () => {
+                const target = pendingBillableTest;
+                setPendingBillableTest(null);
+                setBusyProviderId(target.providerId);
+                setStatusMessage(await onVerifyModel(target.providerId, target.model.modelId, true));
+                setBusyProviderId(null);
+              }}
+              className="px-3 py-1.5 rounded-lg bg-amber-600 text-white text-xs font-medium cursor-pointer"
+            >
+              {lang === 'mr' ? 'होय, चाचणी चालवा' : 'Run 8-Token Test'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingBillableTest(null)}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs cursor-pointer"
+            >
+              {lang === 'mr' ? 'रद्द करा' : 'Cancel'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Filterable Model Intelligence Dashboard */}
+      <div className="p-4 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="text-sm font-semibold text-slate-900 dark:text-white">
+            {lang === 'mr' ? 'मॉडेल बुद्धिमत्ता सारांश' : 'Model Intelligence Summary'}
+          </div>
+          <div className="text-xs font-mono text-slate-500 dark:text-slate-400">
+            {filterCounts.ALL} total · {filterCounts.ACTIVE} active · {filterCounts.CHECKING} checking ·{' '}
+            {filterCounts.RATE_LIMITED} rate-limited · {filterCounts.UNAVAILABLE} blocked ·{' '}
+            {filterCounts.QUOTA_NOT_EXPOSED} quota not exposed
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {(
+            [
+              ['ALL', lang === 'mr' ? 'सर्व' : 'All', filterCounts.ALL],
+              ['ACTIVE', lang === 'mr' ? 'सक्रिय (Active)' : 'Active', filterCounts.ACTIVE],
+              ['CHECKING', lang === 'mr' ? 'तपासणी / अज्ञात' : 'Checking', filterCounts.CHECKING],
+              ['RATE_LIMITED', lang === 'mr' ? 'रेट-मर्यादित' : 'Rate Limited', filterCounts.RATE_LIMITED],
+              ['UNAVAILABLE', lang === 'mr' ? 'अवरोधित / अनुपलब्ध' : 'Blocked / Unavailable', filterCounts.UNAVAILABLE],
+              ['PAID_OR_CREDITS', lang === 'mr' ? 'सशुल्क / क्रेडिट्स' : 'Paid / Credits', filterCounts.PAID_OR_CREDITS],
+            ] as const
+          ).map(([id, label, count]) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setActiveFilter(id)}
+              className={`px-3 py-1.5 rounded-lg border text-xs font-medium cursor-pointer transition-colors ${
+                activeFilter === id
+                  ? 'bg-blue-600 text-white border-blue-600'
+                  : 'bg-slate-50 dark:bg-[#0B111E] text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
+              }`}
+            >
+              {label} ({count})
+            </button>
+          ))}
+        </div>
+
+        {activeFilter !== 'ALL' && (
+          <div className="pt-2 space-y-2">
+            {filteredEntries.length === 0 ? (
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                {lang === 'mr' ? 'या फिल्टरसाठी कोणतेही मॉडेल आढळले नाही.' : 'No models match this filter.'}
+              </div>
+            ) : (
+              <div className="grid md:grid-cols-2 gap-2.5">
+                {filteredEntries.map(({ provider, model, policy }) => (
+                  <div
+                    key={`filtered_${model.id}`}
+                    className="p-3 rounded-lg bg-slate-50 dark:bg-[#0B111E] border border-slate-200 dark:border-slate-800 space-y-1"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                        {provider.displayName} · {model.displayName}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded border text-[10px] font-mono ${intelligenceBadgeClasses(
+                          policy.intelligenceState
+                        )}`}
+                      >
+                        {policy.intelligenceState}
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                      {model.modelId} · Routing: {policy.eligibleForRouting ? 'Eligible' : 'Blocked'} · Retry:{' '}
+                      {policy.retryEligible ? 'Yes' : 'No'}
+                      {!policy.quotaExposed ? ' · QUOTA NOT EXPOSED' : ''}
+                    </div>
+                    <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                      OK/Fail: {policy.successCount}/{policy.failureCount}
+                      {policy.avgLatencyMs ? ` · ${policy.avgLatencyMs}ms` : ''} · Infer:{' '}
+                      {formatTs(policy.lastSuccessfulInferenceAt, lang === 'mr' ? 'अद्याप नाही' : 'Untested')}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
       {/* Entitlement Registration */}
       <div className="p-5 rounded-xl bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-3">
         <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
@@ -285,13 +466,19 @@ export function AiProvidersView({
       <div className="space-y-4">
         {providers.map((provider) => {
           const pModels = models.filter((m) => m.providerId === provider.id);
-          const evals = pModels.map((m) => ({
+          const allEvals = pModels.map((m) => ({
             model: m,
             policy: evaluateModelPolicy(provider, m, entitlements),
           }));
-          const readyCount = evals.filter((e) => e.policy.eligibleForRouting).length;
-          const checkingCount = evals.filter((e) => e.policy.status === 'UNKNOWN_CHECKING').length;
-          const blockedCount = evals.length - readyCount - checkingCount;
+          const evals =
+            activeFilter === 'ALL'
+              ? allEvals
+              : allEvals.filter((e) => matchesWebIntelligenceFilter(e.policy, activeFilter));
+          if (activeFilter !== 'ALL' && evals.length === 0) return null;
+          const activeCount = allEvals.filter((e) => e.policy.intelligenceState === 'ACTIVE').length;
+          const readyCount = allEvals.filter((e) => e.policy.eligibleForRouting).length;
+          const checkingCount = allEvals.filter((e) => matchesWebIntelligenceFilter(e.policy, 'CHECKING')).length;
+          const blockedCount = allEvals.length - readyCount - checkingCount;
 
           return (
             <div
@@ -314,8 +501,8 @@ export function AiProvidersView({
                     )}
                   </div>
                   <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 font-mono">
-                    Tier: {provider.freeTierStatus} · Models: {pModels.length} discovered · {readyCount} ready ·{' '}
-                    {checkingCount} checking · {blockedCount} blocked
+                    Tier: {provider.freeTierStatus} · Models: {pModels.length} discovered · {activeCount} active ·{' '}
+                    {readyCount} ready · {checkingCount} checking · {blockedCount} blocked
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
@@ -382,7 +569,7 @@ export function AiProvidersView({
                 )}
               </div>
 
-              {pModels.length > 0 && (
+              {evals.length > 0 && (
                 <div className="grid md:grid-cols-2 gap-3">
                   {evals.map(({ model, policy }) => (
                     <div
@@ -406,20 +593,56 @@ export function AiProvidersView({
                           {model.isEnabled ? 'Enabled' : 'Disabled'}
                         </button>
                       </div>
-                      <div
-                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-mono ${statusBadgeClasses(
-                          policy.status
-                        )}`}
-                      >
-                        <CheckCircle2 className="w-3 h-3" />
-                        <span>{policy.status}</span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-mono ${intelligenceBadgeClasses(
+                            policy.intelligenceState
+                          )}`}
+                        >
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>{policy.intelligenceState}</span>
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] font-mono ${statusBadgeClasses(
+                            policy.status
+                          )}`}
+                        >
+                          <span>{policy.status}</span>
+                        </span>
+                        {!policy.quotaExposed && (
+                          <span className="px-2 py-0.5 rounded border border-slate-300 dark:border-slate-700 text-[10px] font-mono text-slate-600 dark:text-slate-400">
+                            QUOTA NOT EXPOSED
+                          </span>
+                        )}
                       </div>
                       <p className="text-xs text-slate-600 dark:text-slate-400">{policy.explanation}</p>
                       <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400 space-y-0.5">
+                        <div>
+                          Routing: {policy.eligibleForRouting ? 'Eligible' : 'Blocked'} · Retry:{' '}
+                          {policy.retryEligible ? 'Yes' : 'No'} · OK/Fail: {policy.successCount}/{policy.failureCount}
+                          {policy.avgLatencyMs ? ` · ${policy.avgLatencyMs}ms` : ''}
+                        </div>
+                        <div>
+                          Infer: {formatTs(policy.lastSuccessfulInferenceAt, lang === 'mr' ? 'अद्याप चाचणी नाही' : 'Untested')}
+                          {policy.lastCheckedAt ? ` · Check: ${formatTs(policy.lastCheckedAt, '-')}` : ''}
+                        </div>
+                        {policy.lastErrorCategory && (
+                          <div className="text-red-600 dark:text-red-400">Error: {policy.lastErrorCategory}</div>
+                        )}
                         <div>Pricing: {policy.pricingSummary} · Free Quota: {policy.freeQuotaEligibility}</div>
                         <div>Entitlement: {policy.entitlementSummary} · {policy.remainingQuotaSummary} [{policy.quotaSource}]</div>
                       </div>
-                      <div className="pt-1 flex items-center gap-2">
+                      <div className="pt-1 flex flex-wrap items-center gap-3">
+                        {onVerifyModel && provider.hasKey && (
+                          <button
+                            type="button"
+                            disabled={busyProviderId !== null}
+                            onClick={() => triggerVerifyModel(provider.id, model, policy)}
+                            className="text-[11px] text-emerald-600 dark:text-emerald-400 hover:underline disabled:opacity-40 cursor-pointer"
+                          >
+                            {lang === 'mr' ? 'चाचणी (8 टोकन)' : 'Verify Inference (8 tok)'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onUpdateModelPricing(model.id, 0, 0, true)}

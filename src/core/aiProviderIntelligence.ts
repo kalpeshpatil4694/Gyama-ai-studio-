@@ -3,6 +3,8 @@ import type {
   AiProviderModel,
   AiProviderState,
   ModelAvailabilityStatus,
+  ModelIntelligenceFilter,
+  ModelIntelligenceState,
   QuotaSourceType,
 } from '../types/gyama.ts';
 
@@ -15,6 +17,16 @@ export interface ProviderDetectionCandidate {
 
 export interface ModelPolicyResult {
   status: ModelAvailabilityStatus;
+  intelligenceState: ModelIntelligenceState;
+  inferenceVerified: boolean;
+  retryEligible: boolean;
+  quotaExposed: boolean;
+  lastCheckedAt: number | null;
+  lastSuccessfulInferenceAt: number | null;
+  lastErrorCategory: string;
+  successCount: number;
+  failureCount: number;
+  avgLatencyMs: number | null;
   eligibleForRouting: boolean;
   requiresPaidApproval: boolean;
   isBillable: boolean;
@@ -243,6 +255,131 @@ function entitlementCoversModel(ent: AiProviderEntitlement, modelId: string): bo
     .some((p) => p === '*' || clean === p || (p.endsWith('*') && clean.startsWith(p.slice(0, -1))));
 }
 
+export function isLikelyNonChatModelId(modelId: string): boolean {
+  const clean = modelId.trim().toLowerCase();
+  if (!clean) return false;
+  return (
+    clean.includes('whisper') ||
+    clean.includes('tts') ||
+    clean.includes('prompt-guard') ||
+    clean.includes('llama-guard') ||
+    clean.includes('safeguard') ||
+    clean.includes('guard') ||
+    clean.includes('embed') ||
+    clean.includes('rerank') ||
+    clean.includes('moderation') ||
+    clean.includes('dall-e') ||
+    clean.includes('imagen') ||
+    clean.includes('veo') ||
+    clean.includes('lyria') ||
+    clean.includes('realtime') ||
+    clean.includes('audio-preview') ||
+    clean.includes('transcribe') ||
+    clean.includes('speech')
+  );
+}
+
+export function classifyDiscoveredWebModel(
+  provider: AiProviderState,
+  rawItem: Record<string, unknown>,
+  existing?: AiProviderModel,
+  idx: number = 0
+): AiProviderModel | null {
+  const rawId = String(rawItem.id ?? rawItem.name ?? '').replace(/^models\//, '').trim();
+  if (!rawId) return null;
+  const cleanLower = rawId.toLowerCase();
+  const genMethods = Array.isArray(rawItem.supportedGenerationMethods)
+    ? (rawItem.supportedGenerationMethods as unknown[]).map((m) => String(m))
+    : null;
+  const geminiChatCapable =
+    genMethods === null || genMethods.some((m) => m === 'generateContent' || m === 'streamGenerateContent');
+  const nonChatById = isLikelyNonChatModelId(rawId);
+  const isChatCapable = geminiChatCapable && !nonChatById;
+
+  const pricing = rawItem.pricing as Record<string, unknown> | undefined;
+  const inPriceRaw = pricing?.prompt !== undefined ? Number(pricing.prompt) * 1_000_000 : null;
+  const outPriceRaw = pricing?.completion !== undefined ? Number(pricing.completion) * 1_000_000 : null;
+  const inPrice = inPriceRaw !== null && Number.isFinite(inPriceRaw) ? inPriceRaw : existing?.inputPricePerMillionUsd ?? null;
+  const outPrice = outPriceRaw !== null && Number.isFinite(outPriceRaw) ? outPriceRaw : existing?.outputPricePerMillionUsd ?? null;
+
+  const isFreeOpenRouter =
+    provider.id === 'openrouter_free' &&
+    (rawId.endsWith(':free') || (inPrice === 0 && (outPrice ?? 0) === 0));
+  const hasPositivePaidPrice = (inPrice !== null && inPrice > 0) || (outPrice !== null && outPrice > 0);
+  const autoFreeOnVerifiedProvider =
+    provider.id !== 'openrouter_free' &&
+    (provider.freeTierStatus === 'FREE_VERIFIED' || provider.freeTierStatus === 'FREE_LIMITED') &&
+    isChatCapable &&
+    !hasPositivePaidPrice;
+
+  const freeVerified = isFreeOpenRouter || autoFreeOnVerifiedProvider || Boolean(existing?.isFreeVerified);
+
+  const family =
+    cleanLower.includes('gpt-oss')
+      ? 'GPT-OSS'
+      : cleanLower.includes('gemini')
+        ? 'Gemini'
+        : cleanLower.includes('llama')
+          ? 'Llama'
+          : cleanLower.includes('qwen')
+            ? 'Qwen'
+            : cleanLower.includes('deepseek')
+              ? 'DeepSeek'
+              : cleanLower.includes('gemma')
+                ? 'Gemma'
+                : cleanLower.includes('kimi')
+                  ? 'Kimi'
+                  : existing?.modelFamily ?? '';
+
+  return {
+    id: `${provider.id}::${rawId}`,
+    providerId: provider.id,
+    modelId: rawId,
+    displayName: String(rawItem.displayName ?? rawItem.display_name ?? rawItem.name ?? rawId),
+    modelFamily: family,
+    contextWindow:
+      Number(rawItem.context_window ?? rawItem.context_length ?? rawItem.inputTokenLimit ?? 0) ||
+      existing?.contextWindow ||
+      null,
+    maxOutputTokens:
+      Number(rawItem.max_output_tokens ?? rawItem.outputTokenLimit ?? 0) ||
+      existing?.maxOutputTokens ||
+      null,
+    inputPricePerMillionUsd: inPrice,
+    outputPricePerMillionUsd: outPrice,
+    freeTierEligible:
+      freeVerified ? true : provider.freeTierStatus === 'PAID_ONLY' ? false : existing?.freeTierEligible ?? null,
+    isFreeVerified: freeVerified,
+    isEnabled: existing ? existing.isEnabled && isChatCapable : isChatCapable,
+    isDefault: existing ? existing.isDefault : idx === 0 && isChatCapable,
+    isDiscovered: true,
+    isChatCapable,
+    supportedEndpoint: provider.apiFormat === 'GEMINI_COMPATIBLE' ? ':generateContent' : '/chat/completions',
+    supportsStreaming: existing?.supportsStreaming ?? isChatCapable,
+    supportsJsonMode: existing?.supportsJsonMode ?? isChatCapable,
+    supportsTools: existing?.supportsTools ?? false,
+    supportsVision: existing?.supportsVision ?? (cleanLower.includes('vision') || cleanLower.includes('gemini')),
+    supportsAudio: cleanLower.includes('whisper') || cleanLower.includes('tts') || cleanLower.includes('audio'),
+    supportsEmbeddings: cleanLower.includes('embed'),
+    supportsReasoning: cleanLower.includes('gpt-oss') || cleanLower.includes('r1') || cleanLower.includes('qwq') || cleanLower.includes('thinking'),
+    paidUsageApproved: existing?.paidUsageApproved ?? false,
+    paidMaxSpendUsd: existing?.paidMaxSpendUsd ?? 0,
+    paidSpentUsd: existing?.paidSpentUsd ?? 0,
+    lastVerifiedAt: Date.now(),
+    lastTestStatus: existing?.lastTestStatus ?? 'NOT_CONNECTED',
+    lastCheckedAt: existing?.lastCheckedAt ?? null,
+    lastSuccessfulInferenceAt: existing?.lastSuccessfulInferenceAt ?? null,
+    lastErrorCategory: existing?.lastErrorCategory === 'MODEL_RETIRED' ? '' : existing?.lastErrorCategory ?? '',
+    retryEligible: existing?.lastErrorCategory === 'MODEL_RETIRED' ? true : existing?.retryEligible ?? isChatCapable,
+    successCount: existing?.successCount ?? 0,
+    failureCount: existing?.failureCount ?? 0,
+    avgLatencyMs: existing?.avgLatencyMs ?? null,
+    cooldownUntilMillis: existing?.cooldownUntilMillis ?? null,
+    lastTestError: existing?.lastErrorCategory === 'MODEL_RETIRED' ? null : existing?.lastTestError ?? null,
+    unavailableReason: existing?.lastErrorCategory === 'MODEL_RETIRED' ? null : existing?.unavailableReason ?? null,
+  };
+}
+
 export function evaluateModelPolicy(
   provider: AiProviderState,
   model: AiProviderModel,
@@ -263,8 +400,9 @@ export function evaluateModelPolicy(
         ? 'PAID_ONLY'
         : 'UNKNOWN';
 
+  const quotaExposed = provider.remainingRequests !== null || provider.remainingTokens !== null;
   const quotaSource: QuotaSourceType =
-    provider.remainingRequests !== null || provider.remainingTokens !== null
+    quotaExposed
       ? 'LIVE_REMAINING_QUOTA'
       : provider.rpmLimit !== null || provider.rpdLimit !== null
         ? 'DOCUMENTED_LIMIT'
@@ -300,33 +438,84 @@ export function evaluateModelPolicy(
         ? `${freeEnt.planName} (${freeEnt.verificationStatus})`
         : 'None';
 
+  const lastCheckedAt = model.lastCheckedAt ?? null;
+  const lastSuccessfulInferenceAt = model.lastSuccessfulInferenceAt ?? null;
+  const inferenceVerified = lastSuccessfulInferenceAt !== null;
+  const lastErrorCategory = model.lastErrorCategory ?? '';
+  const successCount = model.successCount ?? 0;
+  const failureCount = model.failureCount ?? 0;
+  const avgLatencyMs = model.avgLatencyMs ?? null;
+  const baseTelemetry = {
+    inferenceVerified,
+    quotaExposed,
+    lastCheckedAt,
+    lastSuccessfulInferenceAt,
+    lastErrorCategory,
+    successCount,
+    failureCount,
+    avgLatencyMs,
+    pricingSummary,
+    entitlementSummary: entSummary,
+    remainingQuotaSummary,
+    quotaSource,
+  };
+
+  if (model.isChatCapable === false || isLikelyNonChatModelId(model.modelId)) {
+    return {
+      ...baseTelemetry,
+      status: 'UNSUPPORTED_CAPABILITY',
+      intelligenceState: 'UNSUPPORTED_CAPABILITY',
+      retryEligible: false,
+      eligibleForRouting: false,
+      requiresPaidApproval: false,
+      isBillable: false,
+      freeQuotaEligibility,
+      explanation: 'Non-chat / specialized endpoint (Whisper, TTS, guardrail, or embeddings) excluded from chat routing.',
+    };
+  }
+
   if (!provider.hasKey || provider.connectionStatus === 'INVALID_KEY') {
     return {
+      ...baseTelemetry,
       status: 'INVALID_KEY',
+      intelligenceState: 'INVALID_CREDENTIALS',
+      retryEligible: false,
       eligibleForRouting: false,
       requiresPaidApproval: false,
       isBillable: freeQuotaEligibility === 'PAID_ONLY',
-      pricingSummary,
       freeQuotaEligibility,
-      entitlementSummary: entSummary,
-      remainingQuotaSummary,
-      quotaSource,
       explanation: `No valid API key active for ${provider.displayName}.`,
     };
   }
 
-  if (model.unavailableReason) {
+  if (model.unavailableReason || lastErrorCategory === 'MODEL_RETIRED' || lastErrorCategory === 'INVALID_REQUEST') {
     return {
+      ...baseTelemetry,
       status: 'UNAVAILABLE',
+      intelligenceState: 'BLOCKED',
+      retryEligible: model.retryEligible ?? false,
       eligibleForRouting: false,
       requiresPaidApproval: false,
       isBillable: freeQuotaEligibility === 'PAID_ONLY',
-      pricingSummary,
       freeQuotaEligibility,
-      entitlementSummary: entSummary,
-      remainingQuotaSummary,
-      quotaSource,
-      explanation: model.unavailableReason,
+      explanation: model.unavailableReason || `Model blocked (${lastErrorCategory}).`,
+    };
+  }
+
+  if (model.cooldownUntilMillis && model.cooldownUntilMillis > nowMillis) {
+    const isRate = lastErrorCategory === 'RATE_LIMIT_429';
+    return {
+      ...baseTelemetry,
+      status: isRate ? 'RATE_LIMITED' : 'UNAVAILABLE',
+      intelligenceState: isRate ? 'RATE_LIMITED' : 'TEMPORARILY_UNAVAILABLE',
+      retryEligible: true,
+      eligibleForRouting: false,
+      requiresPaidApproval: false,
+      isBillable: freeQuotaEligibility === 'PAID_ONLY',
+      freeQuotaEligibility,
+      explanation: isRate
+        ? `Model ${model.modelId} is cooling down after HTTP 429; sibling models remain unaffected.`
+        : `Model ${model.modelId} temporarily unavailable (${lastErrorCategory || 'OUTAGE'}); retry eligible after cooldown.`,
     };
   }
 
@@ -336,15 +525,14 @@ export function evaluateModelPolicy(
     (provider.cooldownUntilMillis !== null && provider.cooldownUntilMillis > nowMillis)
   ) {
     return {
+      ...baseTelemetry,
       status: 'RATE_LIMITED',
+      intelligenceState: 'RATE_LIMITED',
+      retryEligible: true,
       eligibleForRouting: false,
       requiresPaidApproval: false,
       isBillable: freeQuotaEligibility === 'PAID_ONLY',
-      pricingSummary,
       freeQuotaEligibility,
-      entitlementSummary: entSummary,
-      remainingQuotaSummary,
-      quotaSource,
       explanation: `Provider ${provider.displayName} is rate-limited or quota exhausted.`,
     };
   }
@@ -354,60 +542,58 @@ export function evaluateModelPolicy(
     freeEnt !== undefined
   ) {
     return {
+      ...baseTelemetry,
       status: 'READY_FREE_QUOTA',
+      intelligenceState: inferenceVerified ? 'ACTIVE' : 'CHECKING',
+      retryEligible: true,
       eligibleForRouting: true,
       requiresPaidApproval: false,
       isBillable: false,
-      pricingSummary,
       freeQuotaEligibility: 'ELIGIBLE',
-      entitlementSummary: entSummary,
-      remainingQuotaSummary,
-      quotaSource,
-      explanation: 'Usable within free quota (paid public pricing applies only to billed accounts).',
+      explanation: inferenceVerified
+        ? 'Verified-free model with successful live inference.'
+        : 'Usable within free quota (live inference not yet verified).',
     };
   }
 
   if (subEnt) {
     return {
+      ...baseTelemetry,
       status: 'READY_SUBSCRIPTION',
+      intelligenceState: inferenceVerified ? 'ACTIVE' : 'CHECKING',
+      retryEligible: true,
       eligibleForRouting: true,
       requiresPaidApproval: false,
       isBillable: false,
-      pricingSummary,
       freeQuotaEligibility,
-      entitlementSummary: entSummary,
-      remainingQuotaSummary,
-      quotaSource,
       explanation: `Covered by ${subEnt.planName} (${subEnt.verificationStatus}).`,
     };
   }
 
   if (credEnt) {
     return {
+      ...baseTelemetry,
       status: 'READY_CREDITS',
+      intelligenceState: inferenceVerified ? 'ACTIVE' : 'CHECKING',
+      retryEligible: true,
       eligibleForRouting: true,
       requiresPaidApproval: false,
       isBillable: false,
-      pricingSummary,
       freeQuotaEligibility,
-      entitlementSummary: entSummary,
-      remainingQuotaSummary,
-      quotaSource,
       explanation: `Covered by ${credEnt.planName}.`,
     };
   }
 
   if (freeQuotaEligibility === 'UNKNOWN' && model.inputPricePerMillionUsd === null) {
     return {
+      ...baseTelemetry,
       status: 'UNKNOWN_CHECKING',
+      intelligenceState: 'UNKNOWN_COST',
+      retryEligible: true,
       eligibleForRouting: false,
       requiresPaidApproval: true,
       isBillable: false,
-      pricingSummary,
       freeQuotaEligibility,
-      entitlementSummary: entSummary,
-      remainingQuotaSummary,
-      quotaSource,
       explanation: 'Pricing and free-tier eligibility not yet verified; verify or register an entitlement.',
     };
   }
@@ -417,28 +603,62 @@ export function evaluateModelPolicy(
     (model.paidUsageApproved && model.paidMaxSpendUsd > 0 && model.paidSpentUsd < model.paidMaxSpendUsd);
 
   return {
+    ...baseTelemetry,
     status: 'PAID_APPROVAL_REQUIRED',
+    intelligenceState: paidCapOk ? (inferenceVerified ? 'ACTIVE' : 'CHECKING') : 'PAID_APPROVAL_REQUIRED',
+    retryEligible: paidCapOk,
     eligibleForRouting: paidCapOk,
     requiresPaidApproval: !paidCapOk,
     isBillable: true,
-    pricingSummary,
     freeQuotaEligibility,
-    entitlementSummary: entSummary,
-    remainingQuotaSummary,
-    quotaSource,
     explanation: paidCapOk
       ? 'Paid usage explicitly authorized within spending cap.'
       : 'Billable model; paid usage disabled by default until explicitly authorized with a cap.',
   };
 }
 
-export function selectSmartRouteCandidate(
+export function matchesWebIntelligenceFilter(
+  policy: ModelPolicyResult,
+  filter: ModelIntelligenceFilter
+): boolean {
+  switch (filter) {
+    case 'ALL':
+      return true;
+    case 'ACTIVE':
+      return policy.intelligenceState === 'ACTIVE';
+    case 'CHECKING':
+      return (
+        policy.intelligenceState === 'CHECKING' ||
+        policy.intelligenceState === 'UNKNOWN_COST' ||
+        policy.status === 'UNKNOWN_CHECKING'
+      );
+    case 'RATE_LIMITED':
+      return policy.intelligenceState === 'RATE_LIMITED' || policy.status === 'RATE_LIMITED';
+    case 'UNAVAILABLE':
+      return (
+        policy.intelligenceState === 'BLOCKED' ||
+        policy.intelligenceState === 'TEMPORARILY_UNAVAILABLE' ||
+        policy.intelligenceState === 'INVALID_CREDENTIALS' ||
+        policy.intelligenceState === 'UNSUPPORTED_CAPABILITY'
+      );
+    case 'PAID_OR_CREDITS':
+      return (
+        policy.intelligenceState === 'PAID_APPROVAL_REQUIRED' ||
+        policy.status === 'PAID_APPROVAL_REQUIRED' ||
+        policy.status === 'READY_CREDITS' ||
+        policy.status === 'READY_SUBSCRIPTION' ||
+        policy.isBillable
+      );
+  }
+}
+
+export function selectOrderedSmartRouteCandidates(
   providers: AiProviderState[],
   models: AiProviderModel[],
   entitlements: AiProviderEntitlement[],
   options: { requireJsonMode?: boolean; allowBillable?: boolean; minContextWindow?: number } = {},
   nowMillis: number = Date.now()
-): { provider: AiProviderState; model: AiProviderModel; policy: ModelPolicyResult } | null {
+): Array<{ provider: AiProviderState; model: AiProviderModel; policy: ModelPolicyResult }> {
   const rankMap: Record<ModelAvailabilityStatus, number> = {
     READY_FREE_QUOTA: 0,
     READY_SUBSCRIPTION: 1,
@@ -456,6 +676,7 @@ export function selectSmartRouteCandidate(
     if (!provider.isEnabled || provider.isPaused || !provider.hasKey) continue;
     for (const model of models) {
       if (model.providerId !== provider.id || !model.isEnabled) continue;
+      if (model.isChatCapable === false || isLikelyNonChatModelId(model.modelId)) continue;
       if (options.requireJsonMode && !model.supportsJsonMode) continue;
       if (options.minContextWindow && model.contextWindow !== null && model.contextWindow < options.minContextWindow) {
         continue;
@@ -472,8 +693,25 @@ export function selectSmartRouteCandidate(
   candidates.sort((a, b) => {
     const rDiff = rankMap[a.policy.status] - rankMap[b.policy.status];
     if (rDiff !== 0) return rDiff;
-    return Number(b.model.isDefault) - Number(a.model.isDefault);
+    const inferDiff = Number(b.policy.inferenceVerified) - Number(a.policy.inferenceVerified);
+    if (inferDiff !== 0) return inferDiff;
+    const defDiff = Number(b.model.isDefault) - Number(a.model.isDefault);
+    if (defDiff !== 0) return defDiff;
+    const scoreA = (a.policy.successCount - a.policy.failureCount * 2);
+    const scoreB = (b.policy.successCount - b.policy.failureCount * 2);
+    if (scoreA !== scoreB) return scoreB - scoreA;
+    return (a.policy.avgLatencyMs ?? 999999) - (b.policy.avgLatencyMs ?? 999999);
   });
 
-  return candidates[0] ?? null;
+  return candidates;
+}
+
+export function selectSmartRouteCandidate(
+  providers: AiProviderState[],
+  models: AiProviderModel[],
+  entitlements: AiProviderEntitlement[],
+  options: { requireJsonMode?: boolean; allowBillable?: boolean; minContextWindow?: number } = {},
+  nowMillis: number = Date.now()
+): { provider: AiProviderState; model: AiProviderModel; policy: ModelPolicyResult } | null {
+  return selectOrderedSmartRouteCandidates(providers, models, entitlements, options, nowMillis)[0] ?? null;
 }

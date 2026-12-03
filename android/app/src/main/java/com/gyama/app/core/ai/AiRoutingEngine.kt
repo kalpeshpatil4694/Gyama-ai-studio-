@@ -118,7 +118,12 @@ class AiRoutingEngine(
             }
             if (providerKeys.isEmpty()) continue
 
-            val providerModels = models.filter { it.providerId == provider.id && it.isEnabled }
+            val providerModels = models.filter {
+                it.providerId == provider.id &&
+                    it.isEnabled &&
+                    it.isChatCapable &&
+                    !it.accountAccessStatus.equals("NON_CHAT", ignoreCase = true)
+            }
             for (model in providerModels) {
                 // Capability checks
                 if (request.requireJsonMode && !model.supportsJsonMode) continue
@@ -182,11 +187,23 @@ class AiRoutingEngine(
                     .thenByDescending { it.provider.id == preferredProviderId && it.model.modelId == preferredModelId }
                     .thenByDescending { it.provider.id == preferredProviderId }
                     .thenBy { it.provider.priorityOrder }
+                    .thenByDescending { it.policyEvaluation.inferenceVerified && it.model.lastErrorCategory.isBlank() }
                     .thenByDescending { it.model.isDefault }
+                    .thenByDescending { reliabilityScore(it.model) }
                     .thenByDescending { taskSuitabilityScore(it.model, request.taskType) }
+                    .thenBy { it.model.avgLatencyMs ?: Long.MAX_VALUE }
                     .thenBy { it.model.displayName }
             )
             .take(maxAttempts)
+    }
+
+    private fun reliabilityScore(model: AiModelEntity): Int {
+        val successes = model.successCount.coerceAtMost(20)
+        val failures = model.failureCount.coerceAtMost(20)
+        var score = (successes * 2) - (failures * 3)
+        if (model.lastSuccessfulInferenceAt != null) score += 3
+        if ((model.avgLatencyMs ?: Long.MAX_VALUE) <= 1_500L) score += 1
+        return score
     }
 
     private fun taskSuitabilityScore(model: AiModelEntity, taskType: AiTaskType): Int {
@@ -195,7 +212,7 @@ class AiRoutingEngine(
             if (model.supportsReasoning) score += 2
             if ((model.contextWindow ?: 0) >= 100_000) score += 1
         }
-        if (model.isFreeVerified) score += 1
+        if (model.isFreeVerified || model.freeTierEligible == true) score += 1
         return score
     }
 
@@ -258,12 +275,22 @@ class AiRoutingEngine(
 
         val failures = mutableListOf<RoutingAttemptFailure>()
         val skippedInvalidKeys = mutableSetOf<String>()
-        val skippedRateLimitedProviders = mutableSetOf<String>()
+        val skippedExhaustedProviders = mutableSetOf<String>()
+        val attemptedPairs = mutableSetOf<String>()
+        var minRequiredContextAfterOverflow = 0
         val allowPaidCandidates = candidates.any { it.policyEvaluation.isBillable }
 
         for (candidate in candidates) {
+            val pairKey = "${candidate.provider.id}::${candidate.model.modelId}::${candidate.key.id}"
+            if (pairKey in attemptedPairs) continue
             if (candidate.key.id in skippedInvalidKeys) continue
-            if (candidate.provider.id in skippedRateLimitedProviders) continue
+            if (candidate.provider.id in skippedExhaustedProviders) continue
+            if (minRequiredContextAfterOverflow > 0 &&
+                candidate.model.contextWindow != null &&
+                candidate.model.contextWindow <= minRequiredContextAfterOverflow
+            ) {
+                continue
+            }
 
             // Re-verify policy invariant immediately before network execution:
             // Never allow silent switch to billable usage if request did not come from authorized paid candidate
@@ -280,6 +307,7 @@ class AiRoutingEngine(
             if (eval.isBillable && !allowPaidCandidates) continue
 
             val secret = apiKeyManager.getSecretForTransport(candidate.key.id) ?: continue
+            attemptedPairs += pairKey
             val adapter = adapterRegistry.adapterFor(candidate.provider.apiFormat)
             val result = adapter.sendChat(
                 provider = candidate.provider,
@@ -306,12 +334,24 @@ class AiRoutingEngine(
                 val ex = result.exceptionOrNull()
                 val aiEx = ex as? AiProviderException
                 val status = aiEx?.healthStatus ?: ProviderHealthStatus.NETWORK_ERROR
+                val safeReason = ApiKeyManager.redactSecrets(ex?.message ?: "Unknown provider error", secret)
+                val category = AdapterCommon.classifyErrorCategory(status, aiEx?.httpCode, safeReason)
+
+                // Isolate per-model failures: only skip entire provider on account-wide exhaustion or explicit Retry-After / remaining=0
+                val isProviderWideLimit = status == ProviderHealthStatus.QUOTA_EXHAUSTED ||
+                    (status == ProviderHealthStatus.RATE_LIMITED &&
+                        (aiEx?.parsedQuota?.retryAfterSeconds != null || aiEx?.parsedQuota?.remainingRequests == 0))
                 if (status == ProviderHealthStatus.INVALID_KEY) {
                     skippedInvalidKeys += candidate.key.id
-                } else if (status == ProviderHealthStatus.RATE_LIMITED || status == ProviderHealthStatus.QUOTA_EXHAUSTED) {
-                    skippedRateLimitedProviders += candidate.provider.id
+                } else if (isProviderWideLimit) {
+                    skippedExhaustedProviders += candidate.provider.id
+                } else if (category == "CONTEXT_LENGTH_EXCEEDED") {
+                    minRequiredContextAfterOverflow = maxOf(
+                        minRequiredContextAfterOverflow,
+                        candidate.model.contextWindow ?: 0
+                    )
                 }
-                val safeReason = ApiKeyManager.redactSecrets(ex?.message ?: "Unknown provider error", secret)
+
                 failures += RoutingAttemptFailure(
                     providerId = candidate.provider.id,
                     providerName = candidate.provider.displayName,
@@ -322,7 +362,7 @@ class AiRoutingEngine(
                     quotaHeader = aiEx?.quotaHeader,
                     parsedQuota = aiEx?.parsedQuota,
                     httpCode = aiEx?.httpCode,
-                    errorCategory = AdapterCommon.classifyErrorCategory(status, aiEx?.httpCode, safeReason)
+                    errorCategory = category
                 )
             }
         }

@@ -15,9 +15,12 @@ import {
 } from '../types/gyama';
 import {
   BUILT_IN_WEB_PROVIDERS,
+  classifyDiscoveredWebModel,
+  evaluateModelPolicy,
   identifyProviderFromApiKey,
   maskApiKey,
   redactApiSecrets,
+  selectOrderedSmartRouteCandidates,
 } from '../core/aiProviderIntelligence';
 
 const STORAGE_KEYS = {
@@ -172,6 +175,13 @@ export function useGyamaStore() {
   const [aiProviders, setAiProviders] = useState<AiProviderState[]>(() => BUILT_IN_WEB_PROVIDERS);
   const [aiModels, setAiModels] = useState<AiProviderModel[]>([]);
   const [aiEntitlements, setAiEntitlements] = useState<AiProviderEntitlement[]>([]);
+
+  const providersRef = useRef<AiProviderState[]>(aiProviders);
+  const modelsRef = useRef<AiProviderModel[]>(aiModels);
+  const entitlementsRef = useRef<AiProviderEntitlement[]>(aiEntitlements);
+  providersRef.current = aiProviders;
+  modelsRef.current = aiModels;
+  entitlementsRef.current = aiEntitlements;
 
   useEffect(() => safeWrite(STORAGE_KEYS.projects, projects), [projects]);
   useEffect(() => safeWrite(STORAGE_KEYS.notifications, notifications), [notifications]);
@@ -588,7 +598,7 @@ export function useGyamaStore() {
 
   const refreshWebProviderModels = useCallback(
     async (providerId: string): Promise<string> => {
-      const provider = aiProviders.find((p) => p.id === providerId);
+      const provider = providersRef.current.find((p) => p.id === providerId);
       const secret = sessionSecretsRef.current.get(providerId);
       if (!provider || !secret) return 'Add an API key first.';
       try {
@@ -609,70 +619,225 @@ export function useGyamaStore() {
           : Array.isArray(json.models)
             ? (json.models as Array<Record<string, unknown>>)
             : [];
+
+        const existingMap = new Map(modelsRef.current.map((m) => [`${m.providerId}::${m.modelId}`, m]));
         const discovered: AiProviderModel[] = rawList
-          .map((item, idx): AiProviderModel | null => {
+          .map((item, idx) => {
             const rawId = String(item.id ?? item.name ?? '').replace(/^models\//, '').trim();
-            if (!rawId) return null;
-            const pricing = item.pricing as Record<string, unknown> | undefined;
-            const inPrice = pricing?.prompt !== undefined ? Number(pricing.prompt) * 1_000_000 : null;
-            const outPrice = pricing?.completion !== undefined ? Number(pricing.completion) * 1_000_000 : null;
-            const isFreeOpenRouter = provider.id === 'openrouter_free' && rawId.endsWith(':free');
-            const freeVerified =
-              isFreeOpenRouter ||
-              (provider.freeTierStatus === 'FREE_VERIFIED' &&
-                (rawId.includes('flash') || rawId.includes('llama') || rawId.includes('gemma')));
-            return {
-              id: `${provider.id}::${rawId}`,
-              providerId: provider.id,
-              modelId: rawId,
-              displayName: String(item.displayName ?? item.display_name ?? item.name ?? rawId),
-              modelFamily: '',
-              contextWindow: Number(item.context_window ?? item.context_length ?? item.inputTokenLimit ?? 0) || null,
-              maxOutputTokens: Number(item.max_output_tokens ?? item.outputTokenLimit ?? 0) || null,
-              inputPricePerMillionUsd: inPrice !== null && !Number.isNaN(inPrice) ? inPrice : null,
-              outputPricePerMillionUsd: outPrice !== null && !Number.isNaN(outPrice) ? outPrice : null,
-              freeTierEligible: freeVerified ? true : provider.freeTierStatus === 'PAID_ONLY' ? false : null,
-              isFreeVerified: freeVerified,
-              isEnabled: true,
-              isDefault: idx === 0,
-              isDiscovered: true,
-              supportedEndpoint: provider.apiFormat === 'GEMINI_COMPATIBLE' ? ':generateContent' : '/chat/completions',
-              supportsStreaming: false,
-              supportsJsonMode: true,
-              supportsTools: false,
-              supportsVision: false,
-              supportsAudio: false,
-              supportsEmbeddings: false,
-              supportsReasoning: false,
-              paidUsageApproved: false,
-              paidMaxSpendUsd: 0,
-              paidSpentUsd: 0,
-              lastVerifiedAt: Date.now(),
-              lastTestError: null,
-              unavailableReason: null,
-            };
+            const existing = existingMap.get(`${provider.id}::${rawId}`);
+            return classifyDiscoveredWebModel(provider, item, existing, idx);
           })
           .filter((x): x is AiProviderModel => x !== null)
           .slice(0, 60);
 
-        setAiModels((prev) => {
-          const map = new Map(prev.map((m) => [`${m.providerId}::${m.modelId}`, m]));
-          discovered.forEach((m) => map.set(m.id, m));
-          return Array.from(map.values());
-        });
-        setAiProviders((prev) =>
-          prev.map((p) =>
+        if (discovered.length > 0 && !discovered.some((m) => m.isDefault && m.isChatCapable !== false)) {
+          const firstChat = discovered.find((m) => m.isChatCapable !== false);
+          if (firstChat) firstChat.isDefault = true;
+        }
+
+        const discoveredIds = new Set(discovered.map((m) => m.modelId));
+        const now = Date.now();
+
+        const nextModelsMap = new Map(modelsRef.current.map((m) => [m.id, m]));
+        for (const [id, m] of nextModelsMap.entries()) {
+          if (m.providerId === provider.id && m.isDiscovered && discoveredIds.size > 0 && !discoveredIds.has(m.modelId)) {
+            nextModelsMap.set(id, {
+              ...m,
+              isEnabled: false,
+              lastCheckedAt: now,
+              lastErrorCategory: 'MODEL_RETIRED',
+              retryEligible: false,
+              lastTestStatus: 'MODEL_UNAVAILABLE',
+              unavailableReason: 'Model no longer listed by provider /models catalog',
+            });
+          }
+        }
+        discovered.forEach((m) => nextModelsMap.set(m.id, m));
+        const nextModels = Array.from(nextModelsMap.values());
+        modelsRef.current = nextModels;
+        setAiModels(nextModels);
+
+        setAiProviders((prev) => {
+          const nextProviders = prev.map((p) =>
             p.id === providerId
-              ? { ...p, connectionStatus: 'CONNECTED', lastRefreshAt: Date.now(), lastError: null }
+              ? { ...p, connectionStatus: 'CONNECTED' as const, lastRefreshAt: now, lastError: null }
               : p
-          )
-        );
+          );
+          providersRef.current = nextProviders;
+          return nextProviders;
+        });
         return `Discovered ${discovered.length} model(s) from ${provider.displayName}.`;
       } catch (err) {
         return `Discovery error: ${redactApiSecrets(err instanceof Error ? err.message : 'Unknown', secret)}`;
       }
     },
-    [aiProviders]
+    []
+  );
+
+  const verifySingleWebModelInference = useCallback(
+    async (providerId: string, modelId?: string, allowBillable: boolean = false): Promise<string> => {
+      const provider = providersRef.current.find((p) => p.id === providerId);
+      const secret = sessionSecretsRef.current.get(providerId);
+      if (!provider || !secret) return 'Add an API key first.';
+
+      const providerModels = modelsRef.current.filter((m) => m.providerId === providerId);
+      const candidate = modelId
+        ? providerModels.find((m) => m.modelId === modelId)
+        : selectOrderedSmartRouteCandidates([provider], providerModels, entitlementsRef.current, { allowBillable })[0]?.model ??
+          providerModels.find((m) => m.isEnabled && m.isChatCapable !== false);
+
+      if (!candidate) {
+        return `${provider.displayName}: No eligible chat model found to verify.`;
+      }
+
+      const policy = evaluateModelPolicy(provider, candidate, entitlementsRef.current);
+      if ((policy.isBillable || policy.status === 'UNKNOWN_CHECKING') && !allowBillable) {
+        return `${candidate.modelId}: Blocked by zero-cost policy (${policy.status}). Explicit approval required.`;
+      }
+
+      const startedAt = Date.now();
+      try {
+        const cleanBase = provider.baseUrl.replace(/\/$/, '');
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        let url = `${cleanBase}/chat/completions`;
+        let body: string;
+
+        if (provider.apiFormat === 'GEMINI_COMPATIBLE') {
+          headers['x-goog-api-key'] = secret;
+          url = `${cleanBase}/models/${encodeURIComponent(candidate.modelId)}:generateContent`;
+          body = JSON.stringify({
+            contents: [{ role: 'user', parts: [{ text: 'Reply with OK.' }] }],
+            generationConfig: { maxOutputTokens: 8, temperature: 0.0 },
+          });
+        } else if (provider.apiFormat === 'ANTHROPIC_COMPATIBLE') {
+          headers['x-api-key'] = secret;
+          headers['anthropic-version'] = '2023-06-01';
+          url = `${cleanBase}/messages`;
+          body = JSON.stringify({
+            model: candidate.modelId,
+            max_tokens: 8,
+            messages: [{ role: 'user', content: 'Reply with OK.' }],
+          });
+        } else {
+          headers['Authorization'] = `Bearer ${secret}`;
+          body = JSON.stringify({
+            model: candidate.modelId,
+            max_tokens: 8,
+            temperature: 0.0,
+            messages: [{ role: 'user', content: 'Reply with OK.' }],
+          });
+        }
+
+        const resp = await fetch(url, { method: 'POST', headers, body });
+        const latencyMs = Math.max(1, Date.now() - startedAt);
+        const rawText = await resp.text();
+        const now = Date.now();
+
+        if (!resp.ok) {
+          const lower = rawText.toLowerCase();
+          const retryAfter = Number(resp.headers.get('retry-after') || '60');
+          const cooldownMs = (Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : 60) * 1000;
+          let errorCategory = 'PROVIDER_OUTAGE';
+          let retryEligible = true;
+          let nextCooldown: number | null = now + 30_000;
+          let unavailableReason: string | null = null;
+          let testStatus: AiProviderModel['lastTestStatus'] = 'ERROR';
+
+          if (resp.status === 401 || resp.status === 403) {
+            errorCategory = 'INVALID_CREDENTIALS';
+            retryEligible = false;
+            testStatus = 'INVALID_KEY';
+          } else if (resp.status === 404) {
+            errorCategory = 'MODEL_RETIRED';
+            retryEligible = false;
+            unavailableReason = `HTTP 404: model not found or retired`;
+            testStatus = 'MODEL_UNAVAILABLE';
+          } else if (resp.status === 429) {
+            errorCategory = 'RATE_LIMIT_429';
+            retryEligible = true;
+            nextCooldown = now + cooldownMs;
+            testStatus = 'RATE_LIMITED';
+          } else if (resp.status === 400 && (lower.includes('context') || lower.includes('token limit'))) {
+            errorCategory = 'CONTEXT_LENGTH_EXCEEDED';
+            retryEligible = true;
+            nextCooldown = null;
+            testStatus = 'MODEL_UNAVAILABLE';
+          } else if (resp.status === 400) {
+            errorCategory = 'INVALID_REQUEST';
+            retryEligible = false;
+            unavailableReason = `HTTP 400: unsupported request parameters`;
+            testStatus = 'MODEL_UNAVAILABLE';
+          }
+
+          const nextModels = modelsRef.current.map((m) =>
+            m.id === candidate.id
+              ? {
+                  ...m,
+                  lastTestStatus: testStatus,
+                  lastCheckedAt: now,
+                  lastErrorCategory: errorCategory,
+                  retryEligible,
+                  failureCount: (m.failureCount ?? 0) + 1,
+                  cooldownUntilMillis: nextCooldown,
+                  lastTestError: redactApiSecrets(`HTTP ${resp.status}: ${rawText.slice(0, 140)}`, secret),
+                  unavailableReason,
+                }
+              : m
+          );
+          modelsRef.current = nextModels;
+          setAiModels(nextModels);
+          return `${candidate.modelId}: inference check failed (${errorCategory} HTTP ${resp.status})`;
+        }
+
+        const nextAvgLatency =
+          candidate.avgLatencyMs && candidate.successCount
+            ? Math.round((candidate.avgLatencyMs * candidate.successCount + latencyMs) / (candidate.successCount + 1))
+            : latencyMs;
+
+        const nextModels = modelsRef.current.map((m) =>
+          m.id === candidate.id
+            ? {
+                ...m,
+                lastVerifiedAt: now,
+                lastTestStatus: 'CONNECTED' as const,
+                lastCheckedAt: now,
+                lastSuccessfulInferenceAt: now,
+                lastErrorCategory: '',
+                retryEligible: true,
+                successCount: (m.successCount ?? 0) + 1,
+                avgLatencyMs: nextAvgLatency,
+                cooldownUntilMillis: null,
+                lastTestError: null,
+                unavailableReason: null,
+              }
+            : m
+        );
+        modelsRef.current = nextModels;
+        setAiModels(nextModels);
+        return `${candidate.modelId}: ACTIVE (${latencyMs}ms live inference verified)`;
+      } catch (err) {
+        const now = Date.now();
+        const safeErr = redactApiSecrets(err instanceof Error ? err.message : 'Network error', secret);
+        const nextModels = modelsRef.current.map((m) =>
+          m.id === candidate.id
+            ? {
+                ...m,
+                lastTestStatus: 'ERROR' as const,
+                lastCheckedAt: now,
+                lastErrorCategory: 'NETWORK_ERROR',
+                retryEligible: true,
+                failureCount: (m.failureCount ?? 0) + 1,
+                cooldownUntilMillis: now + 30_000,
+                lastTestError: safeErr,
+              }
+            : m
+        );
+        modelsRef.current = nextModels;
+        setAiModels(nextModels);
+        return `${candidate.modelId}: temporarily unavailable (${safeErr})`;
+      }
+    },
+    []
   );
 
   const onboardWebApiKey = useCallback(
@@ -681,18 +846,38 @@ export function useGyamaStore() {
       if (clean.length < 8) return 'Invalid API key (minimum 8 characters).';
       const targetId = explicitProviderId || identifyProviderFromApiKey(clean)[0]?.providerId || 'google_gemini';
       sessionSecretsRef.current.set(targetId, clean);
-      setAiProviders((prev) =>
-        prev.map((p) =>
+      setAiProviders((prev) => {
+        const next = prev.map((p) =>
           p.id === targetId
             ? { ...p, hasKey: true, isEnabled: true, maskedKeyHint: maskApiKey(clean) }
             : p
-        )
-      );
+        );
+        providersRef.current = next;
+        return next;
+      });
       const testMsg = await testWebProviderConnection(targetId);
       const discMsg = await refreshWebProviderModels(targetId);
+      const targetProvider = providersRef.current.find((p) => p.id === targetId);
+      if (
+        targetProvider &&
+        targetProvider.connectionStatus === 'CONNECTED' &&
+        (targetProvider.freeTierStatus === 'FREE_VERIFIED' || targetProvider.freeTierStatus === 'FREE_LIMITED')
+      ) {
+        const topReady = selectOrderedSmartRouteCandidates(
+          [targetProvider],
+          modelsRef.current.filter((m) => m.providerId === targetId),
+          entitlementsRef.current
+        )[0]?.model;
+        const recentProbe =
+          topReady?.lastSuccessfulInferenceAt && Date.now() - topReady.lastSuccessfulInferenceAt < 5 * 60 * 1000;
+        if (topReady && !recentProbe) {
+          const probeMsg = await verifySingleWebModelInference(targetId, topReady.modelId, false);
+          return `${testMsg} · ${discMsg} · ${probeMsg}`;
+        }
+      }
       return `${testMsg} · ${discMsg}`;
     },
-    [testWebProviderConnection, refreshWebProviderModels]
+    [testWebProviderConnection, refreshWebProviderModels, verifySingleWebModelInference]
   );
 
   const removeWebApiKey = useCallback((providerId: string) => {
@@ -800,6 +985,7 @@ export function useGyamaStore() {
     removeWebApiKey,
     testWebProviderConnection,
     refreshWebProviderModels,
+    verifySingleWebModelInference,
     addWebEntitlement,
     deleteWebEntitlement,
     toggleWebPaidPolicy,

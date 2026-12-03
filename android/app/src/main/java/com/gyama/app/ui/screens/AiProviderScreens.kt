@@ -70,6 +70,7 @@ import com.gyama.app.core.ai.EntitlementVerificationStatus
 import com.gyama.app.core.ai.FreeTierAvailability
 import com.gyama.app.core.ai.FreeTierStatus
 import com.gyama.app.core.ai.ModelAvailabilityStatus
+import com.gyama.app.core.ai.ModelIntelligenceState
 import com.gyama.app.core.ai.ModelPolicyEvaluation
 import com.gyama.app.core.ai.ProviderHealthStatus
 import com.gyama.app.core.ai.ProviderIdentifier
@@ -84,6 +85,8 @@ import com.gyama.app.data.repository.CustomProviderInput
 import com.gyama.app.ui.viewmodel.AiActionBanner
 import com.gyama.app.ui.viewmodel.AiProviderUiState
 import com.gyama.app.ui.viewmodel.AiProviderViewModel
+import com.gyama.app.ui.viewmodel.ModelIntelligenceFilter
+import com.gyama.app.ui.viewmodel.matchesIntelligenceFilter
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -423,12 +426,85 @@ fun AiProvidersScreen(
             }
         }
 
-        items(aiState.providers, key = { it.provider.id }) { bundle ->
+        item {
+            ModelIntelligenceSummaryAndTabs(
+                lang = lang,
+                aiState = aiState,
+                onSelectFilter = { aiViewModel.selectIntelligenceFilter(it) }
+            )
+        }
+
+        val activeFilter = aiState.selectedIntelligenceFilter
+        if (activeFilter != ModelIntelligenceFilter.ALL) {
+            val filteredEntries = aiState.providers.flatMap { bundle ->
+                bundle.models.mapNotNull { model ->
+                    val eval = bundle.modelEvaluations[model.modelId]
+                    if (matchesIntelligenceFilter(eval, activeFilter)) {
+                        Triple(bundle, model, eval)
+                    } else {
+                        null
+                    }
+                }
+            }
+            if (filteredEntries.isEmpty()) {
+                item {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                    ) {
+                        Text(
+                            text = AppStrings.get(lang, "ai_no_filtered_models"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp)
+                        )
+                    }
+                }
+            } else {
+                items(
+                    items = filteredEntries,
+                    key = { (_, model, _) -> "filtered_${model.providerId}_${model.modelId}" }
+                ) { (bundle, model, maybeEval) ->
+                    val eval = maybeEval ?: fallbackPolicyEvaluation(model)
+                    FilteredModelIntelligenceCard(
+                        bundle = bundle,
+                        model = model,
+                        eval = eval,
+                        lang = lang,
+                        isBusy = aiState.busyProviderId == bundle.provider.id,
+                        onOpenProvider = { expandedProviderId = bundle.provider.id },
+                        onTestModel = {
+                            if (eval.isBillable || eval.status == ModelAvailabilityStatus.UNKNOWN_CHECKING) {
+                                billableTestConfirmModel = bundle.provider.id to model
+                            } else {
+                                aiViewModel.testSingleModel(bundle.provider.id, model, allowBillableExecution = false)
+                            }
+                        },
+                        onToggleModel = { enabled -> aiViewModel.toggleModelEnabled(model, enabled) }
+                    )
+                }
+            }
+        }
+
+        val visibleProviders = if (activeFilter == ModelIntelligenceFilter.ALL) {
+            aiState.providers
+        } else {
+            aiState.providers.filter { bundle ->
+                bundle.models.any { model ->
+                    matchesIntelligenceFilter(bundle.modelEvaluations[model.modelId], activeFilter)
+                }
+            }
+        }
+
+        items(visibleProviders, key = { it.provider.id }) { bundle ->
             val isExpanded = expandedProviderId == bundle.provider.id
             val isBusy = aiState.busyProviderId == bundle.provider.id
             ProviderCard(
                 bundle = bundle,
                 lang = lang,
+                selectedFilter = activeFilter,
                 isExpanded = isExpanded,
                 isBusy = isBusy,
                 onToggleExpand = {
@@ -472,9 +548,148 @@ fun AiProvidersScreen(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
+private fun ModelIntelligenceSummaryAndTabs(
+    lang: AppLanguage,
+    aiState: AiProviderUiState,
+    onSelectFilter: (ModelIntelligenceFilter) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = AppStrings.get(lang, "ai_intelligence_summary"),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = "${aiState.totalModelCount} total · ${aiState.activeInferenceCount} active · ${aiState.checkingModelCount} checking · ${aiState.rateLimitedModelCount} rate-limited · ${aiState.unavailableModelCount} blocked · ${aiState.quotaNotExposedCount} quota not exposed",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            val tabs = listOf(
+                Triple(ModelIntelligenceFilter.ALL, AppStrings.get(lang, "ai_filter_all"), aiState.totalModelCount),
+                Triple(ModelIntelligenceFilter.ACTIVE, AppStrings.get(lang, "ai_filter_active"), aiState.activeInferenceCount),
+                Triple(ModelIntelligenceFilter.CHECKING, AppStrings.get(lang, "ai_filter_checking"), aiState.checkingModelCount),
+                Triple(ModelIntelligenceFilter.RATE_LIMITED, AppStrings.get(lang, "ai_filter_rate_limited"), aiState.rateLimitedModelCount),
+                Triple(ModelIntelligenceFilter.UNAVAILABLE, AppStrings.get(lang, "ai_filter_unavailable"), aiState.unavailableModelCount),
+                Triple(ModelIntelligenceFilter.PAID_OR_CREDITS, AppStrings.get(lang, "ai_filter_paid"), aiState.paidOrCreditsModelCount)
+            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                tabs.forEach { (filter, label, count) ->
+                    FilterChip(
+                        selected = aiState.selectedIntelligenceFilter == filter,
+                        onClick = { onSelectFilter(filter) },
+                        label = { Text("$label ($count)") }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FilteredModelIntelligenceCard(
+    bundle: AiProviderBundle,
+    model: AiModelEntity,
+    eval: ModelPolicyEvaluation,
+    lang: AppLanguage,
+    isBusy: Boolean,
+    onOpenProvider: () -> Unit,
+    onTestModel: () -> Unit,
+    onToggleModel: (Boolean) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            1.dp,
+            if (eval.intelligenceState == ModelIntelligenceState.ACTIVE) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+            } else {
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+            }
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "${bundle.provider.displayName} · ${model.displayName}",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = model.modelId,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(checked = model.isEnabled, onCheckedChange = onToggleModel)
+            }
+            Text(
+                text = buildIntelligenceBadgeLine(lang, eval),
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = intelligenceStateColor(eval)
+            )
+            Text(
+                text = buildRoutingAndTelemetryLine(lang, eval),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (eval.lastErrorCategory.isNotBlank()) {
+                Text(
+                    text = "Error: ${eval.lastErrorCategory}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+            Text(
+                text = eval.explanation,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (bundle.activeKeyCount > 0) {
+                    TextButton(onClick = onTestModel, enabled = !isBusy) {
+                        Text(AppStrings.get(lang, "ai_verify_inference"))
+                    }
+                }
+                TextButton(onClick = onOpenProvider) {
+                    Text(bundle.provider.displayName)
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun ProviderCard(
     bundle: AiProviderBundle,
     lang: AppLanguage,
+    selectedFilter: ModelIntelligenceFilter,
     isExpanded: Boolean,
     isBusy: Boolean,
     onToggleExpand: () -> Unit,
@@ -549,7 +764,7 @@ private fun ProviderCard(
                         }
                     )
                     Text(
-                        text = "Models: ${bundle.models.size} total · ${bundle.readyModelCount} ready · ${bundle.checkingModelCount} checking · ${bundle.blockedOrUnavailableModelCount} blocked",
+                        text = "Models: ${bundle.models.size} total · ${bundle.activeInferenceModelCount} active · ${bundle.readyModelCount} ready · ${bundle.checkingModelCount} checking · ${bundle.blockedOrUnavailableModelCount} blocked",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -861,26 +1076,23 @@ private fun ProviderCard(
 
                 // Models List
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-                Text(text = AppStrings.get(lang, "ai_models_section"), style = MaterialTheme.typography.labelLarge)
-                bundle.models.forEach { model ->
-                    val eval = bundle.modelEvaluations[model.modelId]
-                        ?: ModelPolicyEvaluation(
-                            status = model.availabilityStatus,
-                            legacyCostClassification = com.gyama.app.core.ai.CostClassification.UNKNOWN_COST,
-                            eligibleForAutoRouting = false,
-                            requiresExplicitPaidApproval = true,
-                            isBillable = false,
-                            publicPricing = com.gyama.app.core.ai.PublicPricingInfo(),
-                            freeTierAvailability = FreeTierAvailability.UNKNOWN,
-                            matchedEntitlement = null,
-                            subscriptionCovered = false,
-                            creditCovered = false,
-                            creditBalanceUsd = null,
-                            estimatedRequestCostUsd = null,
-                            paidUsageAuthorization = com.gyama.app.core.ai.PaidUsageAuthorizationState.DISABLED,
-                            remainingQuotaSummary = "NOT EXPOSED",
-                            explanation = model.statusReason.ifBlank { "Pending verification." }
-                        )
+                val displayedModels = if (selectedFilter == ModelIntelligenceFilter.ALL) {
+                    bundle.models
+                } else {
+                    bundle.models.filter { model ->
+                        matchesIntelligenceFilter(bundle.modelEvaluations[model.modelId], selectedFilter)
+                    }
+                }
+                Text(
+                    text = if (selectedFilter == ModelIntelligenceFilter.ALL) {
+                        AppStrings.get(lang, "ai_models_section")
+                    } else {
+                        "${AppStrings.get(lang, "ai_models_section")} (${displayedModels.size}/${bundle.models.size})"
+                    },
+                    style = MaterialTheme.typography.labelLarge
+                )
+                displayedModels.forEach { model ->
+                    val eval = bundle.modelEvaluations[model.modelId] ?: fallbackPolicyEvaluation(model)
 
                     Surface(
                         shape = RoundedCornerShape(8.dp),
@@ -941,17 +1153,23 @@ private fun ProviderCard(
                             }
 
                             Text(
-                                text = statusLabel(eval.status),
+                                text = buildIntelligenceBadgeLine(lang, eval),
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (eval.eligibleForAutoRouting) {
-                                    MaterialTheme.colorScheme.primary
-                                } else if (eval.status == ModelAvailabilityStatus.UNKNOWN_CHECKING) {
-                                    MaterialTheme.colorScheme.tertiary
-                                } else {
-                                    MaterialTheme.colorScheme.error
-                                }
+                                color = intelligenceStateColor(eval)
                             )
+                            Text(
+                                text = buildRoutingAndTelemetryLine(lang, eval),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (eval.lastErrorCategory.isNotBlank()) {
+                                Text(
+                                    text = "Error: ${eval.lastErrorCategory}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
                             Text(
                                 text = eval.explanation,
                                 style = MaterialTheme.typography.labelSmall,
@@ -984,7 +1202,7 @@ private fun ProviderCard(
                             ) {
                                 if (bundle.activeKeyCount > 0) {
                                     TextButton(onClick = { onTestModel(model, eval) }, enabled = !isBusy) {
-                                        Text(AppStrings.get(lang, "ai_test_model"))
+                                        Text(AppStrings.get(lang, "ai_verify_inference"))
                                     }
                                 }
                                 TextButton(onClick = { onUpdateModelPricing(model) }) {
@@ -1002,6 +1220,83 @@ private fun ProviderCard(
             }
         }
     }
+}
+
+private fun fallbackPolicyEvaluation(model: AiModelEntity): ModelPolicyEvaluation =
+    ModelPolicyEvaluation(
+        status = model.availabilityStatus,
+        legacyCostClassification = com.gyama.app.core.ai.CostClassification.UNKNOWN_COST,
+        eligibleForAutoRouting = false,
+        requiresExplicitPaidApproval = true,
+        isBillable = false,
+        publicPricing = com.gyama.app.core.ai.PublicPricingInfo(),
+        freeTierAvailability = FreeTierAvailability.UNKNOWN,
+        matchedEntitlement = null,
+        subscriptionCovered = false,
+        creditCovered = false,
+        creditBalanceUsd = null,
+        estimatedRequestCostUsd = null,
+        paidUsageAuthorization = com.gyama.app.core.ai.PaidUsageAuthorizationState.DISABLED,
+        remainingQuotaSummary = "NOT EXPOSED",
+        explanation = model.statusReason.ifBlank { "Pending verification." },
+        intelligenceState = ModelIntelligenceState.CHECKING,
+        inferenceVerified = model.lastSuccessfulInferenceAt != null,
+        retryEligible = model.retryEligible,
+        quotaExposed = false,
+        lastCheckedAt = model.lastCheckedAt,
+        lastSuccessfulInferenceAt = model.lastSuccessfulInferenceAt,
+        lastErrorCategory = model.lastErrorCategory,
+        successCount = model.successCount,
+        failureCount = model.failureCount,
+        avgLatencyMs = model.avgLatencyMs
+    )
+
+@Composable
+private fun intelligenceStateColor(eval: ModelPolicyEvaluation) = when {
+    eval.intelligenceState == ModelIntelligenceState.ACTIVE -> MaterialTheme.colorScheme.primary
+    eval.intelligenceState == ModelIntelligenceState.CHECKING ||
+        eval.intelligenceState == ModelIntelligenceState.UNKNOWN_COST ||
+        eval.status == ModelAvailabilityStatus.UNKNOWN_CHECKING -> MaterialTheme.colorScheme.tertiary
+    else -> MaterialTheme.colorScheme.error
+}
+
+private fun buildIntelligenceBadgeLine(lang: AppLanguage, eval: ModelPolicyEvaluation): String =
+    buildString {
+        append(intelligenceStateLabel(lang, eval.intelligenceState))
+        append(" · ")
+        append(statusLabel(eval.status))
+        if (!eval.quotaExposed) {
+            append(" · ")
+            append(AppStrings.get(lang, "ai_state_quota_not_exposed"))
+        }
+    }
+
+private fun buildRoutingAndTelemetryLine(lang: AppLanguage, eval: ModelPolicyEvaluation): String =
+    buildString {
+        append(if (eval.eligibleForAutoRouting) AppStrings.get(lang, "ai_routing_eligible") else AppStrings.get(lang, "ai_routing_blocked"))
+        append(" · ")
+        append(if (eval.retryEligible) AppStrings.get(lang, "ai_retry_yes") else AppStrings.get(lang, "ai_retry_no"))
+        append(" · OK/Fail: ${eval.successCount}/${eval.failureCount}")
+        eval.avgLatencyMs?.let { append(" · ${it}ms") }
+        append(" · Infer: ")
+        append(eval.lastSuccessfulInferenceAt?.let { formatTimestamp(it) } ?: AppStrings.get(lang, "ai_untested"))
+        eval.lastCheckedAt?.let {
+            append(" · Check: ")
+            append(formatTimestamp(it))
+        }
+    }
+
+private fun intelligenceStateLabel(lang: AppLanguage, state: ModelIntelligenceState): String = when (state) {
+    ModelIntelligenceState.ACTIVE -> AppStrings.get(lang, "ai_state_active")
+    ModelIntelligenceState.CHECKING -> AppStrings.get(lang, "ai_state_checking")
+    ModelIntelligenceState.BLOCKED -> AppStrings.get(lang, "ai_state_blocked")
+    ModelIntelligenceState.TEMPORARILY_UNAVAILABLE -> AppStrings.get(lang, "ai_state_temp_unavailable")
+    ModelIntelligenceState.RATE_LIMITED -> AppStrings.get(lang, "ai_state_rate_limited")
+    ModelIntelligenceState.INVALID_CREDENTIALS -> AppStrings.get(lang, "ai_state_invalid_key")
+    ModelIntelligenceState.UNKNOWN_COST -> AppStrings.get(lang, "ai_state_unknown_cost")
+    ModelIntelligenceState.QUOTA_NOT_EXPOSED -> AppStrings.get(lang, "ai_state_quota_not_exposed")
+    ModelIntelligenceState.UNSUPPORTED_CAPABILITY -> AppStrings.get(lang, "ai_state_unsupported")
+    ModelIntelligenceState.PAID_APPROVAL_REQUIRED -> AppStrings.get(lang, "ai_state_paid_required")
 }
 
 private fun statusLabel(status: ModelAvailabilityStatus): String = when (status) {

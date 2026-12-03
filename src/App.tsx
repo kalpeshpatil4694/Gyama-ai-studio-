@@ -326,6 +326,7 @@ export default function App() {
               onRemoveKey={store.removeWebApiKey}
               onTestConnection={store.testWebProviderConnection}
               onRefreshModels={store.refreshWebProviderModels}
+              onVerifyModel={store.verifySingleWebModelInference}
               onAddEntitlement={store.addWebEntitlement}
               onDeleteEntitlement={store.deleteWebEntitlement}
               onTogglePaidPolicy={store.toggleWebPaidPolicy}

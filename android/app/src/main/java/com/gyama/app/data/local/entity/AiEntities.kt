@@ -139,7 +139,17 @@ data class AiModelEntity(
     val paidMaxSpendUsd: Double = 0.0,
     val paidSpentUsd: Double = 0.0,
     val lastVerifiedAt: Long? = null,
-    val capabilityTestSummary: String = ""
+    val capabilityTestSummary: String = "",
+    // v4 Model Intelligence, Live Inference Verification, & Reliability Telemetry fields
+    val lastCheckedAt: Long? = null,
+    val lastSuccessfulInferenceAt: Long? = null,
+    val lastErrorCategory: String = "",
+    val retryEligible: Boolean = true,
+    val successCount: Int = 0,
+    val failureCount: Int = 0,
+    val avgLatencyMs: Long? = null,
+    val lastLatencyMs: Long? = null,
+    val isChatCapable: Boolean = true
 )
 
 @Entity(

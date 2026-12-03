@@ -111,7 +111,7 @@ class QuotaManager(
                 parsedQuota?.resetAtMillis ?: nextUtcDayResetMillis(nowMillis)
             status == ProviderHealthStatus.RATE_LIMITED || httpCode == 429 ->
                 parsedQuota?.resetAtMillis ?: (nowMillis + DEFAULT_RATE_LIMIT_COOLDOWN_MS)
-            httpCode != null && httpCode >= 500 ->
+            (httpCode != null && httpCode >= 500) || status == ProviderHealthStatus.NETWORK_ERROR ->
                 nowMillis + DEFAULT_OUTAGE_COOLDOWN_MS
             else -> null
         }
@@ -250,16 +250,16 @@ class QuotaManager(
         requestedMaxTokens: Int,
         nowMillis: Long = System.currentTimeMillis()
     ): Boolean {
-        val activeCooldown = usageRecords
-            .filter { it.providerId == provider.id && (it.modelId == model.modelId || it.modelId.isBlank()) }
+        val scopedUsage = usageRecords.filter {
+            it.providerId == provider.id && (it.modelId == model.modelId || it.modelId.isBlank())
+        }
+        val activeCooldown = scopedUsage
             .mapNotNull { it.cooldownUntilMillis }
             .maxOrNull()
         if (activeCooldown != null && activeCooldown > nowMillis) {
             return false
         }
-        val latest = usageRecords
-            .filter { it.providerId == provider.id }
-            .maxByOrNull { it.updatedAt }
+        val latest = scopedUsage.maxByOrNull { it.updatedAt }
         if (latest?.providerRemainingRequests != null && latest.providerRemainingRequests <= 0) {
             return false
         }

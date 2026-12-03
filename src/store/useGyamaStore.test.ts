@@ -9,10 +9,13 @@ import {
 } from './useGyamaStore.ts';
 import {
   BUILT_IN_WEB_PROVIDERS,
+  classifyDiscoveredWebModel,
   evaluateModelPolicy,
   identifyProviderFromApiKey,
   maskApiKey,
+  matchesWebIntelligenceFilter,
   redactApiSecrets,
+  selectOrderedSmartRouteCandidates,
   selectSmartRouteCandidate,
 } from '../core/aiProviderIntelligence.ts';
 import type { AiProviderEntitlement, AiProviderModel, GyamaProject } from '../types/gyama.ts';
@@ -174,5 +177,81 @@ describe('GYAMA Web Control Center core helpers', () => {
     const routed = selectSmartRouteCandidate([openai, gemini], [paidModel, paidPricedFreeModel], [creditEnt]);
     assert.equal(routed?.provider.id, 'google_gemini');
     assert.equal(routed?.policy.status, 'READY_FREE_QUOTA');
+  });
+
+  it('auto-allows gpt-oss-120b on free providers, blocks non-chat/paid OpenRouter models, isolates per-model cooldowns, and filters states', () => {
+    const groq = { ...BUILT_IN_WEB_PROVIDERS.find((p) => p.id === 'groq')!, hasKey: true, connectionStatus: 'CONNECTED' as const };
+    const openrouter = { ...BUILT_IN_WEB_PROVIDERS.find((p) => p.id === 'openrouter_free')!, hasKey: true, connectionStatus: 'CONNECTED' as const };
+
+    const gptOss = classifyDiscoveredWebModel(groq, { id: 'openai/gpt-oss-120b', context_window: 131072 }, undefined, 0)!;
+    const whisper = classifyDiscoveredWebModel(groq, { id: 'whisper-large-v3-turbo' }, undefined, 1)!;
+    assert.equal(gptOss.isChatCapable, true);
+    assert.equal(gptOss.isFreeVerified, true);
+    assert.equal(gptOss.freeTierEligible, true);
+    assert.equal(gptOss.modelFamily, 'GPT-OSS');
+    assert.equal(whisper.isChatCapable, false);
+    assert.equal(whisper.isEnabled, false);
+
+    // Newly discovered model with zero inference starts in CHECKING (never falsely ACTIVE)
+    const gptOssChecking = evaluateModelPolicy(groq, gptOss, [], 1_000_000);
+    assert.equal(gptOssChecking.intelligenceState, 'CHECKING');
+    assert.equal(gptOssChecking.inferenceVerified, false);
+    assert.equal(gptOssChecking.eligibleForRouting, true);
+    assert.equal(matchesWebIntelligenceFilter(gptOssChecking, 'CHECKING'), true);
+    assert.equal(matchesWebIntelligenceFilter(gptOssChecking, 'ACTIVE'), false);
+
+    const whisperPolicy = evaluateModelPolicy(groq, whisper, [], 1_000_000);
+    assert.equal(whisperPolicy.intelligenceState, 'UNSUPPORTED_CAPABILITY');
+    assert.equal(whisperPolicy.eligibleForRouting, false);
+    assert.equal(matchesWebIntelligenceFilter(whisperPolicy, 'UNAVAILABLE'), true);
+
+    // OpenRouter priced non-:free model must remain PAID_APPROVAL_REQUIRED
+    const openRouterPaid = classifyDiscoveredWebModel(
+      openrouter,
+      { id: 'openai/gpt-4o', pricing: { prompt: '0.0000025', completion: '0.00001' } },
+      undefined,
+      0
+    )!;
+    const openRouterFree = classifyDiscoveredWebModel(
+      openrouter,
+      { id: 'openai/gpt-oss-120b:free', pricing: { prompt: '0', completion: '0' } },
+      undefined,
+      1
+    )!;
+    assert.equal(evaluateModelPolicy(openrouter, openRouterPaid).status, 'PAID_APPROVAL_REQUIRED');
+    assert.equal(evaluateModelPolicy(openrouter, openRouterPaid).eligibleForRouting, false);
+    assert.equal(evaluateModelPolicy(openrouter, openRouterFree).status, 'READY_FREE_QUOTA');
+    assert.equal(evaluateModelPolicy(openrouter, openRouterFree).eligibleForRouting, true);
+
+    // Per-model rate limit must isolate ONLY that model while healthy verified sibling executes first
+    const cooledDownSibling: AiProviderModel = {
+      ...gptOss,
+      id: 'groq::llama-3.3-70b-versatile',
+      modelId: 'llama-3.3-70b-versatile',
+      isDefault: true,
+      lastErrorCategory: 'RATE_LIMIT_429',
+      cooldownUntilMillis: 2_000_000,
+    };
+    const activeGptOss: AiProviderModel = {
+      ...gptOss,
+      isDefault: false,
+      lastSuccessfulInferenceAt: 950_000,
+      successCount: 3,
+      avgLatencyMs: 210,
+    };
+    assert.equal(evaluateModelPolicy(groq, cooledDownSibling, [], 1_000_000).intelligenceState, 'RATE_LIMITED');
+    assert.equal(evaluateModelPolicy(groq, activeGptOss, [], 1_000_000).intelligenceState, 'ACTIVE');
+    assert.equal(matchesWebIntelligenceFilter(evaluateModelPolicy(groq, activeGptOss, [], 1_000_000), 'ACTIVE'), true);
+
+    const ordered = selectOrderedSmartRouteCandidates(
+      [groq, openrouter],
+      [cooledDownSibling, activeGptOss, openRouterFree, openRouterPaid, whisper],
+      [],
+      {},
+      1_000_000
+    );
+    assert.equal(ordered.length, 2);
+    assert.equal(ordered[0].model.modelId, 'openai/gpt-oss-120b');
+    assert.equal(ordered[1].model.modelId, 'openai/gpt-oss-120b:free');
   });
 });

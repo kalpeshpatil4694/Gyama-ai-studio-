@@ -51,6 +51,19 @@ enum class ModelAvailabilityStatus {
     UNSUPPORTED_CAPABILITY
 }
 
+enum class ModelIntelligenceState {
+    ACTIVE,
+    CHECKING,
+    BLOCKED,
+    TEMPORARILY_UNAVAILABLE,
+    RATE_LIMITED,
+    INVALID_CREDENTIALS,
+    UNKNOWN_COST,
+    QUOTA_NOT_EXPOSED,
+    UNSUPPORTED_CAPABILITY,
+    PAID_APPROVAL_REQUIRED
+}
+
 enum class QuotaSourceType {
     DOCUMENTED_LIMIT,
     ACCOUNT_VERIFIED_LIMIT,
@@ -160,7 +173,8 @@ data class AiResponse(
     val completionTokens: Int? = null,
     val totalTokens: Int? = null,
     val providerQuotaHeader: String? = null,
-    val parsedQuota: ParsedRateLimitHeaders? = null
+    val parsedQuota: ParsedRateLimitHeaders? = null,
+    val latencyMs: Long? = null
 )
 
 data class DiscoveredModel(
@@ -183,6 +197,7 @@ data class DiscoveredModel(
     val supportsEmbeddings: Boolean = false,
     val supportsReasoning: Boolean = false,
     val isFreeVerified: Boolean = false,
+    val isChatCapable: Boolean = true,
     val metadataSource: String = "PROVIDER_DISCOVERY"
 )
 
@@ -266,7 +281,17 @@ data class ModelPolicyEvaluation(
     val estimatedRequestCostUsd: Double?,
     val paidUsageAuthorization: PaidUsageAuthorizationState,
     val remainingQuotaSummary: String,
-    val explanation: String
+    val explanation: String,
+    val intelligenceState: ModelIntelligenceState = ModelIntelligenceState.CHECKING,
+    val inferenceVerified: Boolean = false,
+    val retryEligible: Boolean = true,
+    val quotaExposed: Boolean = false,
+    val lastCheckedAt: Long? = null,
+    val lastSuccessfulInferenceAt: Long? = null,
+    val lastErrorCategory: String = "",
+    val successCount: Int = 0,
+    val failureCount: Int = 0,
+    val avgLatencyMs: Long? = null
 )
 
 data class ProviderIdentificationCandidate(
@@ -433,12 +458,19 @@ object FreeCostPolicyValidator {
             "gemma2-9b-it",
             "mixtral-8x7b-32768",
             "qwen-qwq-32b",
-            "qwen/qwen3-32b"
+            "qwen/qwen3-32b",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "gpt-oss-120b",
+            "gpt-oss-20b",
+            "moonshotai/kimi-k2-instruct"
         ),
         "cerebras" to setOf(
             "llama-3.3-70b",
             "llama3.1-8b",
-            "qwen-3-32b"
+            "qwen-3-32b",
+            "gpt-oss-120b",
+            "openai/gpt-oss-120b"
         ),
         "mistral_free" to setOf(
             "mistral-small-latest",
@@ -451,21 +483,28 @@ object FreeCostPolicyValidator {
         ),
         "nvidia_nim" to setOf(
             "meta/llama-3.3-70b-instruct",
-            "qwen/qwen2.5-coder-32b-instruct"
+            "qwen/qwen2.5-coder-32b-instruct",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b"
         ),
         "sambanova" to setOf(
             "meta-llama-3.3-70b-instruct",
-            "meta-llama-3.1-8b-instruct"
+            "meta-llama-3.1-8b-instruct",
+            "gpt-oss-120b"
         ),
         "huggingface" to setOf(
             "meta-llama/llama-3.3-70b-instruct",
-            "qwen/qwen2.5-72b-instruct"
+            "qwen/qwen2.5-72b-instruct",
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b"
         )
     )
 
     private val VERIFIED_FREE_PREFIXES_BY_PROVIDER: Map<String, List<String>> = mapOf(
         "google_gemini" to listOf("gemma-3-", "gemini-2.0-flash", "gemini-2.5-flash"),
-        "groq" to listOf("deepseek-r1-distill-", "meta-llama/llama-4-scout")
+        "groq" to listOf("deepseek-r1-distill-", "meta-llama/llama-4-", "openai/gpt-oss-", "gpt-oss-"),
+        "cerebras" to listOf("gpt-oss-", "qwen-3-"),
+        "nvidia_nim" to listOf("openai/gpt-oss-")
     )
 
     fun isOpenRouterProvider(providerId: String, baseUrl: String): Boolean =
@@ -619,56 +658,143 @@ object ModelPolicyEngine {
         val hasUsableCredits = (effectiveCreditsUsd != null && effectiveCreditsUsd > 0.0) ||
             (matchedCredits != null && matchedCredits.creditsRemainingUsd == null)
 
-        // Check live quota cooldowns or exhaustion
+        // Check live quota cooldowns or exhaustion (model-scoped first; provider-wide only when modelId == "")
         val modelUsage = usageRecords.filter { it.providerId == provider.id && (it.modelId == model.modelId || it.modelId.isBlank()) }
         val activeCooldown = modelUsage.maxOfOrNull { it.cooldownUntilMillis ?: 0L } ?: 0L
         val isRateLimited = activeCooldown > nowMillis ||
-            provider.healthStatus == ProviderHealthStatus.RATE_LIMITED ||
-            model.lastTestStatus == ProviderHealthStatus.RATE_LIMITED
+            model.lastTestStatus == ProviderHealthStatus.RATE_LIMITED ||
+            (provider.healthStatus == ProviderHealthStatus.RATE_LIMITED && modelUsage.any { (it.cooldownUntilMillis ?: 0L) > nowMillis })
 
         val quotaRemainingSummary = buildQuotaSummaryText(provider, modelUsage)
+        val hasLiveQuota = modelUsage.any { it.providerRemainingRequests != null || it.providerRemainingTokens != null || it.providerLimitRequests != null }
+        val hasDocQuota = provider.rpmLimit != null || provider.rpdLimit != null || provider.tpmLimit != null || provider.tpdLimit != null
+        val quotaExposed = hasLiveQuota || hasDocQuota || provider.providerReportedQuota.isNotBlank()
+        val inferenceVerified = model.lastSuccessfulInferenceAt != null
+        val estimatedCost = estimateCostUsd(publicPricing, 1000)
 
-        // 1. Key invalid or missing
-        if (!hasValidKey || provider.healthStatus == ProviderHealthStatus.INVALID_KEY) {
-            return ModelPolicyEvaluation(
-                status = ModelAvailabilityStatus.INVALID_KEY,
-                legacyCostClassification = mapLegacyCost(freeTierAvail, publicPricing),
-                eligibleForAutoRouting = false,
-                requiresExplicitPaidApproval = false,
-                isBillable = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC,
-                publicPricing = publicPricing,
-                freeTierAvailability = freeTierAvail,
-                matchedEntitlement = matchedSub ?: matchedCredits ?: matchedFreePlan,
-                subscriptionCovered = matchedSub != null,
-                creditCovered = hasUsableCredits,
-                creditBalanceUsd = effectiveCreditsUsd,
-                estimatedRequestCostUsd = estimateCostUsd(publicPricing, 1000),
-                paidUsageAuthorization = paidAuthState,
-                remainingQuotaSummary = quotaRemainingSummary,
-                explanation = "No valid encrypted API key is active for ${provider.displayName}."
+        fun buildEval(
+            status: ModelAvailabilityStatus,
+            legacyCost: CostClassification,
+            eligible: Boolean,
+            requiresPaid: Boolean,
+            billable: Boolean,
+            freeAvail: FreeTierAvailability,
+            matchedEnt: AiEntitlementEntity?,
+            subCovered: Boolean,
+            credCovered: Boolean,
+            estCost: Double?,
+            explanation: String,
+            intelligenceState: ModelIntelligenceState,
+            retryEligible: Boolean
+        ) = ModelPolicyEvaluation(
+            status = status,
+            legacyCostClassification = legacyCost,
+            eligibleForAutoRouting = eligible,
+            requiresExplicitPaidApproval = requiresPaid,
+            isBillable = billable,
+            publicPricing = publicPricing,
+            freeTierAvailability = freeAvail,
+            matchedEntitlement = matchedEnt,
+            subscriptionCovered = subCovered,
+            creditCovered = credCovered,
+            creditBalanceUsd = effectiveCreditsUsd,
+            estimatedRequestCostUsd = estCost,
+            paidUsageAuthorization = paidAuthState,
+            remainingQuotaSummary = quotaRemainingSummary,
+            explanation = explanation,
+            intelligenceState = intelligenceState,
+            inferenceVerified = inferenceVerified,
+            retryEligible = retryEligible,
+            quotaExposed = quotaExposed,
+            lastCheckedAt = model.lastCheckedAt ?: model.lastVerifiedAt,
+            lastSuccessfulInferenceAt = model.lastSuccessfulInferenceAt,
+            lastErrorCategory = model.lastErrorCategory,
+            successCount = model.successCount,
+            failureCount = model.failureCount,
+            avgLatencyMs = model.avgLatencyMs
+        )
+
+        // 0. Non-chat model guard (Whisper/TTS/Embeddings/Moderation cannot serve chat completions)
+        if (!model.isChatCapable || model.accountAccessStatus.equals("NON_CHAT", ignoreCase = true)) {
+            return buildEval(
+                status = ModelAvailabilityStatus.UNSUPPORTED_CAPABILITY,
+                legacyCost = mapLegacyCost(freeTierAvail, publicPricing),
+                eligible = false,
+                requiresPaid = false,
+                billable = false,
+                freeAvail = freeTierAvail,
+                matchedEnt = null,
+                subCovered = false,
+                credCovered = false,
+                estCost = null,
+                explanation = "Non-chat model '${model.modelId}' (audio/TTS/embeddings/guard) is excluded from chat routing.",
+                intelligenceState = ModelIntelligenceState.UNSUPPORTED_CAPABILITY,
+                retryEligible = false
             )
         }
 
-        // 2. Model explicitly reported unavailable by provider
+        // 1. Key invalid or missing
+        if (!hasValidKey || provider.healthStatus == ProviderHealthStatus.INVALID_KEY) {
+            return buildEval(
+                status = ModelAvailabilityStatus.INVALID_KEY,
+                legacyCost = mapLegacyCost(freeTierAvail, publicPricing),
+                eligible = false,
+                requiresPaid = false,
+                billable = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC,
+                freeAvail = freeTierAvail,
+                matchedEnt = matchedSub ?: matchedCredits ?: matchedFreePlan,
+                subCovered = matchedSub != null,
+                credCovered = hasUsableCredits,
+                estCost = estimatedCost,
+                explanation = "No valid encrypted API key is active for ${provider.displayName}.",
+                intelligenceState = ModelIntelligenceState.INVALID_CREDENTIALS,
+                retryEligible = false
+            )
+        }
+
+        // 2. Model explicitly reported unavailable, retired, or blocked
         if (model.lastTestStatus == ProviderHealthStatus.MODEL_UNAVAILABLE ||
-            model.accountAccessStatus.equals("UNAVAILABLE", ignoreCase = true)
+            model.accountAccessStatus.equals("UNAVAILABLE", ignoreCase = true) ||
+            !model.retryEligible
         ) {
-            return ModelPolicyEvaluation(
+            val blockedReason = model.statusReason.ifBlank {
+                "Provider reported model '${model.modelId}' is unavailable or retired for this account."
+            }
+            return buildEval(
                 status = ModelAvailabilityStatus.UNAVAILABLE,
-                legacyCostClassification = mapLegacyCost(freeTierAvail, publicPricing),
-                eligibleForAutoRouting = false,
-                requiresExplicitPaidApproval = false,
-                isBillable = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC,
-                publicPricing = publicPricing,
-                freeTierAvailability = freeTierAvail,
-                matchedEntitlement = matchedSub ?: matchedCredits ?: matchedFreePlan,
-                subscriptionCovered = matchedSub != null,
-                creditCovered = hasUsableCredits,
-                creditBalanceUsd = effectiveCreditsUsd,
-                estimatedRequestCostUsd = estimateCostUsd(publicPricing, 1000),
-                paidUsageAuthorization = paidAuthState,
-                remainingQuotaSummary = quotaRemainingSummary,
-                explanation = "Provider reported model '${model.modelId}' is unavailable for this account."
+                legacyCost = mapLegacyCost(freeTierAvail, publicPricing),
+                eligible = false,
+                requiresPaid = false,
+                billable = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC,
+                freeAvail = freeTierAvail,
+                matchedEnt = matchedSub ?: matchedCredits ?: matchedFreePlan,
+                subCovered = matchedSub != null,
+                credCovered = hasUsableCredits,
+                estCost = estimatedCost,
+                explanation = blockedReason,
+                intelligenceState = ModelIntelligenceState.BLOCKED,
+                retryEligible = false
+            )
+        }
+
+        // 2b. Temporary outage cooldown (HTTP 5xx / timeout) — distinct from permanent BLOCKED
+        if (model.lastTestStatus == ProviderHealthStatus.NETWORK_ERROR && activeCooldown > nowMillis) {
+            return buildEval(
+                status = ModelAvailabilityStatus.UNAVAILABLE,
+                legacyCost = mapLegacyCost(freeTierAvail, publicPricing),
+                eligible = false,
+                requiresPaid = false,
+                billable = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC,
+                freeAvail = freeTierAvail,
+                matchedEnt = matchedSub ?: matchedCredits ?: matchedFreePlan,
+                subCovered = matchedSub != null,
+                credCovered = hasUsableCredits,
+                estCost = estimatedCost,
+                explanation = model.statusReason.ifBlank {
+                    "Temporary network or server outage cooldown active for ${model.modelId}."
+                },
+                intelligenceState = ModelIntelligenceState.TEMPORARILY_UNAVAILABLE,
+                retryEligible = true
             )
         }
 
@@ -676,23 +802,27 @@ object ModelPolicyEngine {
         if (isRateLimited || provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED ||
             model.lastTestStatus == ProviderHealthStatus.QUOTA_EXHAUSTED
         ) {
-            return ModelPolicyEvaluation(
+            return buildEval(
                 status = ModelAvailabilityStatus.RATE_LIMITED,
-                legacyCostClassification = mapLegacyCost(freeTierAvail, publicPricing),
-                eligibleForAutoRouting = false,
-                requiresExplicitPaidApproval = false,
-                isBillable = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC,
-                publicPricing = publicPricing,
-                freeTierAvailability = freeTierAvail,
-                matchedEntitlement = matchedSub ?: matchedCredits ?: matchedFreePlan,
-                subscriptionCovered = matchedSub != null,
-                creditCovered = hasUsableCredits,
-                creditBalanceUsd = effectiveCreditsUsd,
-                estimatedRequestCostUsd = estimateCostUsd(publicPricing, 1000),
-                paidUsageAuthorization = paidAuthState,
-                remainingQuotaSummary = quotaRemainingSummary,
-                explanation = "Rate limit or quota temporarily exhausted for ${provider.displayName}/${model.modelId}."
+                legacyCost = mapLegacyCost(freeTierAvail, publicPricing),
+                eligible = false,
+                requiresPaid = false,
+                billable = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC,
+                freeAvail = freeTierAvail,
+                matchedEnt = matchedSub ?: matchedCredits ?: matchedFreePlan,
+                subCovered = matchedSub != null,
+                credCovered = hasUsableCredits,
+                estCost = estimatedCost,
+                explanation = "Rate limit or quota temporarily exhausted for ${provider.displayName}/${model.modelId}.",
+                intelligenceState = ModelIntelligenceState.RATE_LIMITED,
+                retryEligible = true
             )
+        }
+
+        val readyIntelligenceState = when {
+            model.lastTestStatus == ProviderHealthStatus.NETWORK_ERROR -> ModelIntelligenceState.TEMPORARILY_UNAVAILABLE
+            inferenceVerified -> ModelIntelligenceState.ACTIVE
+            else -> ModelIntelligenceState.CHECKING
         }
 
         // 4. Eligible under Free Quota (even if public pricing is paid for pay-as-you-go!)
@@ -705,107 +835,102 @@ object ModelPolicyEngine {
             hasFreePlanEntitlement
         ) {
             val entSource = matchedFreePlan?.verificationStatus?.name ?: "PROVIDER_FREE_TIER"
-            return ModelPolicyEvaluation(
+            val readyMsg = if (inferenceVerified) {
+                "Verified via live inference & usable within free quota ($entSource)."
+            } else {
+                "Eligible under free quota ($entSource); awaiting first live inference probe."
+            }
+            return buildEval(
                 status = ModelAvailabilityStatus.READY_FREE_QUOTA,
-                legacyCostClassification = if (provider.freeTierStatus == FreeTierStatus.FREE_LIMITED) CostClassification.FREE_LIMITED else CostClassification.FREE_VERIFIED,
-                eligibleForAutoRouting = true,
-                requiresExplicitPaidApproval = false,
-                isBillable = false,
-                publicPricing = publicPricing,
-                freeTierAvailability = if (freeTierAvail == FreeTierAvailability.UNKNOWN) FreeTierAvailability.LIMITED_FREE_QUOTA else freeTierAvail,
-                matchedEntitlement = matchedFreePlan,
-                subscriptionCovered = false,
-                creditCovered = hasUsableCredits,
-                creditBalanceUsd = effectiveCreditsUsd,
-                estimatedRequestCostUsd = 0.0,
-                paidUsageAuthorization = paidAuthState,
-                remainingQuotaSummary = quotaRemainingSummary,
-                explanation = "Usable within free quota ($entSource)."
+                legacyCost = if (provider.freeTierStatus == FreeTierStatus.FREE_LIMITED) CostClassification.FREE_LIMITED else CostClassification.FREE_VERIFIED,
+                eligible = true,
+                requiresPaid = false,
+                billable = false,
+                freeAvail = if (freeTierAvail == FreeTierAvailability.UNKNOWN) FreeTierAvailability.LIMITED_FREE_QUOTA else freeTierAvail,
+                matchedEnt = matchedFreePlan,
+                subCovered = false,
+                credCovered = hasUsableCredits,
+                estCost = 0.0,
+                explanation = readyMsg,
+                intelligenceState = readyIntelligenceState,
+                retryEligible = true
             )
         }
 
         // 5. Eligible under Active Subscription
         if (matchedSub != null) {
-            return ModelPolicyEvaluation(
+            return buildEval(
                 status = ModelAvailabilityStatus.READY_SUBSCRIPTION,
-                legacyCostClassification = mapLegacyCost(freeTierAvail, publicPricing),
-                eligibleForAutoRouting = true,
-                requiresExplicitPaidApproval = false,
-                isBillable = false,
-                publicPricing = publicPricing,
-                freeTierAvailability = freeTierAvail,
-                matchedEntitlement = matchedSub,
-                subscriptionCovered = true,
-                creditCovered = hasUsableCredits,
-                creditBalanceUsd = effectiveCreditsUsd,
-                estimatedRequestCostUsd = 0.0,
-                paidUsageAuthorization = paidAuthState,
-                remainingQuotaSummary = quotaRemainingSummary,
-                explanation = "Covered by ${matchedSub.planName} (${matchedSub.verificationStatus.name})."
+                legacyCost = mapLegacyCost(freeTierAvail, publicPricing),
+                eligible = true,
+                requiresPaid = false,
+                billable = false,
+                freeAvail = freeTierAvail,
+                matchedEnt = matchedSub,
+                subCovered = true,
+                credCovered = hasUsableCredits,
+                estCost = 0.0,
+                explanation = "Covered by ${matchedSub.planName} (${matchedSub.verificationStatus.name}).",
+                intelligenceState = readyIntelligenceState,
+                retryEligible = true
             )
         }
 
         // 6. Eligible under Prepaid/Promotional Credits
         if (hasUsableCredits) {
             val balLabel = effectiveCreditsUsd?.let { "$${"%.2f".format(it)} remaining" } ?: "active credits"
-            return ModelPolicyEvaluation(
+            return buildEval(
                 status = ModelAvailabilityStatus.READY_CREDITS,
-                legacyCostClassification = mapLegacyCost(freeTierAvail, publicPricing),
-                eligibleForAutoRouting = true,
-                requiresExplicitPaidApproval = false,
-                isBillable = false,
-                publicPricing = publicPricing,
-                freeTierAvailability = freeTierAvail,
-                matchedEntitlement = matchedCredits,
-                subscriptionCovered = false,
-                creditCovered = true,
-                creditBalanceUsd = effectiveCreditsUsd,
-                estimatedRequestCostUsd = estimateCostUsd(publicPricing, 1000),
-                paidUsageAuthorization = paidAuthState,
-                remainingQuotaSummary = quotaRemainingSummary,
-                explanation = "Covered by account credits ($balLabel)."
+                legacyCost = mapLegacyCost(freeTierAvail, publicPricing),
+                eligible = true,
+                requiresPaid = false,
+                billable = false,
+                freeAvail = freeTierAvail,
+                matchedEnt = matchedCredits,
+                subCovered = false,
+                credCovered = true,
+                estCost = estimatedCost,
+                explanation = "Covered by account credits ($balLabel).",
+                intelligenceState = readyIntelligenceState,
+                retryEligible = true
             )
         }
 
         // 7. Unknown pricing / unverified custom provider without explicit paid confirmation
         if (freeTierAvail == FreeTierAvailability.UNKNOWN && !publicPricing.isPricingKnown && !provider.allowUnknownCostApproval) {
-            return ModelPolicyEvaluation(
+            return buildEval(
                 status = ModelAvailabilityStatus.UNKNOWN_CHECKING,
-                legacyCostClassification = CostClassification.UNKNOWN_COST,
-                eligibleForAutoRouting = false,
-                requiresExplicitPaidApproval = true,
-                isBillable = false,
-                publicPricing = publicPricing,
-                freeTierAvailability = FreeTierAvailability.UNKNOWN,
-                matchedEntitlement = null,
-                subscriptionCovered = false,
-                creditCovered = false,
-                creditBalanceUsd = effectiveCreditsUsd,
-                estimatedRequestCostUsd = null,
-                paidUsageAuthorization = paidAuthState,
-                remainingQuotaSummary = quotaRemainingSummary,
-                explanation = "Pricing, quota, and account entitlement are not yet verified. Run model discovery, register an entitlement, or approve paid usage."
+                legacyCost = CostClassification.UNKNOWN_COST,
+                eligible = false,
+                requiresPaid = true,
+                billable = false,
+                freeAvail = FreeTierAvailability.UNKNOWN,
+                matchedEnt = null,
+                subCovered = false,
+                credCovered = false,
+                estCost = null,
+                explanation = "Pricing, quota, and account entitlement are not yet verified. Run model discovery, register an entitlement, or approve paid usage.",
+                intelligenceState = ModelIntelligenceState.UNKNOWN_COST,
+                retryEligible = true
             )
         }
 
         // 8. Paid model or explicitly approved custom provider
         if (paidAuthState == PaidUsageAuthorizationState.ENABLED_WITH_CAP) {
-            return ModelPolicyEvaluation(
+            return buildEval(
                 status = ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED,
-                legacyCostClassification = CostClassification.PAID_ONLY,
-                eligibleForAutoRouting = true,
-                requiresExplicitPaidApproval = false,
-                isBillable = true,
-                publicPricing = publicPricing,
-                freeTierAvailability = freeTierAvail,
-                matchedEntitlement = null,
-                subscriptionCovered = false,
-                creditCovered = false,
-                creditBalanceUsd = effectiveCreditsUsd,
-                estimatedRequestCostUsd = estimateCostUsd(publicPricing, 1000),
-                paidUsageAuthorization = paidAuthState,
-                remainingQuotaSummary = quotaRemainingSummary,
-                explanation = "Paid usage explicitly authorized within spending cap."
+                legacyCost = CostClassification.PAID_ONLY,
+                eligible = true,
+                requiresPaid = false,
+                billable = true,
+                freeAvail = freeTierAvail,
+                matchedEnt = null,
+                subCovered = false,
+                credCovered = false,
+                estCost = estimatedCost,
+                explanation = "Paid usage explicitly authorized within spending cap.",
+                intelligenceState = if (inferenceVerified) ModelIntelligenceState.ACTIVE else ModelIntelligenceState.PAID_APPROVAL_REQUIRED,
+                retryEligible = true
             )
         }
 
@@ -818,26 +943,24 @@ object ModelPolicyEngine {
                 "Model is billable (${publicPricing.formatSummary()}) and paid usage is disabled by default."
         }
 
-        return ModelPolicyEvaluation(
+        return buildEval(
             status = ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED,
-            legacyCostClassification = if (freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC || publicPricing.isPricingKnown) {
+            legacyCost = if (freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC || publicPricing.isPricingKnown) {
                 CostClassification.PAID_ONLY
             } else {
                 CostClassification.UNKNOWN_COST
             },
-            eligibleForAutoRouting = false,
-            requiresExplicitPaidApproval = true,
-            isBillable = true,
-            publicPricing = publicPricing,
-            freeTierAvailability = freeTierAvail,
-            matchedEntitlement = null,
-            subscriptionCovered = false,
-            creditCovered = false,
-            creditBalanceUsd = effectiveCreditsUsd,
-            estimatedRequestCostUsd = estimateCostUsd(publicPricing, 1000),
-            paidUsageAuthorization = paidAuthState,
-            remainingQuotaSummary = quotaRemainingSummary,
-            explanation = reason
+            eligible = false,
+            requiresPaid = true,
+            billable = true,
+            freeAvail = freeTierAvail,
+            matchedEnt = null,
+            subCovered = false,
+            credCovered = false,
+            estCost = estimatedCost,
+            explanation = reason,
+            intelligenceState = ModelIntelligenceState.PAID_APPROVAL_REQUIRED,
+            retryEligible = false
         )
     }
 
