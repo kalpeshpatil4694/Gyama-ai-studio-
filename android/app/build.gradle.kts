@@ -54,6 +54,23 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
         unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            val repoUrl = System.getenv("ROBOLECTRIC_DEPENDENCY_REPO_URL")
+                ?.takeIf { it.isNotBlank() }
+                ?: "https://repo.maven.apache.org/maven2"
+            val repoId = System.getenv("ROBOLECTRIC_DEPENDENCY_REPO_ID")
+                ?.takeIf { it.isNotBlank() }
+                ?: "apache-maven-central"
+
+            systemProperty("robolectric.dependency.repo.url", repoUrl)
+            systemProperty("robolectric.dependency.repo.id", repoId)
+
+            System.getenv("ROBOLECTRIC_DEPENDENCY_DIR")
+                ?.takeIf { it.isNotBlank() }
+                ?.let { dir ->
+                    systemProperty("robolectric.dependency.dir", dir)
+                }
+        }
     }
 
     packaging {
