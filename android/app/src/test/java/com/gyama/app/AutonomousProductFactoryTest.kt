@@ -229,6 +229,17 @@ class AutonomousProductFactoryTest {
         return AiHttpResponse(200, body)
     }
 
+    private fun extractUserPrompt(jsonBody: String): String {
+        val msgs = JSONObject(jsonBody).getJSONArray("messages")
+        for (i in msgs.length() - 1 downTo 0) {
+            val msg = msgs.getJSONObject(i)
+            if (msg.optString("role") == "user") {
+                return msg.getString("content")
+            }
+        }
+        return msgs.getJSONObject(0).getString("content")
+    }
+
     @Test
     fun full17StageAutonomousRunProducesVerifiedWorkspaceZipDocsAndCompletedRoomState() = runTest {
         val db = buildInMemoryDb()
@@ -238,7 +249,7 @@ class AutonomousProductFactoryTest {
                 Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
 
             override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
-                val prompt = JSONObject(jsonBody).getJSONArray("messages").getJSONObject(0).getString("content")
+                val prompt = extractUserPrompt(jsonBody)
                 return when {
                     prompt.contains("===FILE: index.html===") ->
                         Result.success(aiTextResponse(validGeneratedCodePayload(), tokens = 120))
@@ -339,7 +350,7 @@ class AutonomousProductFactoryTest {
                 Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
 
             override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
-                val prompt = JSONObject(jsonBody).getJSONArray("messages").getJSONObject(0).getString("content")
+                val prompt = extractUserPrompt(jsonBody)
                 return when {
                     prompt.contains("Autonomous Bug-Fixing Engineer") -> {
                         repairCalled = true
@@ -406,7 +417,7 @@ class AutonomousProductFactoryTest {
                 Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
 
             override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
-                val prompt = JSONObject(jsonBody).getJSONArray("messages").getJSONObject(0).getString("content")
+                val prompt = extractUserPrompt(jsonBody)
                 return when {
                     prompt.contains("Autonomous Bug-Fixing Engineer") -> {
                         repairPrompts += prompt
@@ -472,7 +483,7 @@ class AutonomousProductFactoryTest {
                     openAiCalls++
                     return Result.failure(AssertionError("Unauthorized paid OpenAI must NEVER be called!"))
                 }
-                val prompt = JSONObject(jsonBody).getJSONArray("messages").getJSONObject(0).getString("content")
+                val prompt = extractUserPrompt(jsonBody)
                 if (prompt.contains("Technical Architect") && simulate429) {
                     return Result.success(
                         AiHttpResponse(

@@ -227,8 +227,10 @@ class QuotaManager(
 
         val resetAt = providerUsage.mapNotNull { it.resetAtMillis }.maxOrNull() ?: provider.quotaResetAt
         val isRateLimited = latestCooldown != null && latestCooldown > nowMillis
-        val isExhausted = provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED ||
-            (latestWithHeaders?.providerRemainingRequests == 0)
+        val isExhausted = (provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED &&
+            (latestCooldown == null || latestCooldown > nowMillis)) ||
+            (latestWithHeaders?.providerRemainingRequests == 0 &&
+                (latestCooldown == null || latestCooldown > nowMillis))
 
         return QuotaSnapshot(
             rpmLimit = rpmMetric,

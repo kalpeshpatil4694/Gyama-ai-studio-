@@ -914,11 +914,24 @@ object ModelPolicyEngine {
         val trackedRateLimit = modelUsage.any {
             it.cooldownUntilMillis != null ||
                 it.lastErrorCode?.contains("429") == true ||
-                it.lastErrorCode?.contains("RATE_LIMITED") == true
+                it.lastErrorCode?.contains("RATE_LIMITED") == true ||
+                it.lastErrorCode?.contains("QUOTA_EXHAUSTED") == true
         }
         val isRateLimited = activeCooldown > nowMillis ||
             (!trackedRateLimit && model.lastTestStatus == ProviderHealthStatus.RATE_LIMITED) ||
             (provider.healthStatus == ProviderHealthStatus.RATE_LIMITED && modelUsage.any { (it.cooldownUntilMillis ?: 0L) > nowMillis })
+
+        val providerQuotaUsage = usageRecords.filter { it.providerId == provider.id }
+        val trackedProviderQuota = providerQuotaUsage.any {
+            it.cooldownUntilMillis != null ||
+                it.lastErrorCode?.contains("429") == true ||
+                it.lastErrorCode?.contains("QUOTA_EXHAUSTED") == true
+        }
+        val providerActiveCooldown = providerQuotaUsage.maxOfOrNull { it.cooldownUntilMillis ?: 0L } ?: 0L
+        val isQuotaExhausted = (provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED &&
+            (!trackedProviderQuota || providerActiveCooldown > nowMillis)) ||
+            (model.lastTestStatus == ProviderHealthStatus.QUOTA_EXHAUSTED &&
+                (!trackedRateLimit || activeCooldown > nowMillis))
 
         val quotaRemainingSummary = buildQuotaSummaryText(provider, modelUsage)
         val hasLiveQuota = modelUsage.any {
@@ -1058,9 +1071,7 @@ object ModelPolicyEngine {
         }
 
         // 3. Rate-limited or quota exhausted
-        if (isRateLimited || provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED ||
-            model.lastTestStatus == ProviderHealthStatus.QUOTA_EXHAUSTED
-        ) {
+        if (isRateLimited || isQuotaExhausted) {
             return buildEval(
                 status = ModelAvailabilityStatus.RATE_LIMITED,
                 legacyCost = mapLegacyCost(freeTierAvail, publicPricing),
