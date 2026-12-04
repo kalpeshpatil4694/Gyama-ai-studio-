@@ -312,11 +312,18 @@ class AiRoutingEngine(
             val secret = apiKeyManager.getSecretForTransport(candidate.key.id) ?: continue
             attemptedPairs += pairKey
             val adapter = adapterRegistry.adapterFor(candidate.provider.apiFormat)
+            val effectiveRequest = if (!request.inlineSystemPrompt &&
+                ModelRegistrationProfileCodec.requiresInlineSystemPrompt(candidate.model.capabilityTestSummary)
+            ) {
+                request.copy(inlineSystemPrompt = true)
+            } else {
+                request
+            }
             val result = adapter.sendChat(
                 provider = candidate.provider,
                 apiKey = secret,
                 modelId = candidate.model.modelId,
-                request = request
+                request = effectiveRequest
             )
             if (result.isSuccess) {
                 val resp = result.getOrThrow()

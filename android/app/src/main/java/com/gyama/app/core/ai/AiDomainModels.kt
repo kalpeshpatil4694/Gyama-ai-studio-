@@ -149,7 +149,8 @@ data class AiRequest(
     val requireEmbeddings: Boolean = false,
     val requireReasoning: Boolean = false,
     val allowBillableExecution: Boolean = false,
-    val maxTokens: Int = 1024
+    val maxTokens: Int = 1024,
+    val inlineSystemPrompt: Boolean = false
 )
 
 data class ParsedRateLimitHeaders(
@@ -174,8 +175,170 @@ data class AiResponse(
     val totalTokens: Int? = null,
     val providerQuotaHeader: String? = null,
     val parsedQuota: ParsedRateLimitHeaders? = null,
-    val latencyMs: Long? = null
+    val latencyMs: Long? = null,
+    val systemInstructionSupported: Boolean = true
 )
+
+/**
+ * Compact self-reported capability profile captured during the free registration probe
+ * or on-demand "Ask Model Details" inspection. Always displayed distinctly from
+ * authoritative API pricing & live quota headers.
+ */
+data class ModelRegistrationProfile(
+    val selfReportedName: String = "",
+    val bestFor: String = "",
+    val marathiSupported: Boolean? = null,
+    val note: String = "",
+    val systemInstructionSupported: Boolean = true,
+    val rawReply: String = "",
+    val verifiedAtMillis: Long? = null
+)
+
+/**
+ * Encodes/decodes [ModelRegistrationProfile] inside AiModelEntity.capabilityTestSummary
+ * so existing Room v4 databases need zero schema migration.
+ */
+object ModelRegistrationProfileCodec {
+    private const val PREFIX = "GYAMA_PROFILE_V1"
+
+    private fun sanitize(value: String, maxLen: Int): String =
+        value.replace("|", "/")
+            .replace("\n", " ")
+            .replace("\r", " ")
+            .replace("=", ":")
+            .trim()
+            .take(maxLen)
+
+    fun encode(profile: ModelRegistrationProfile): String {
+        val parts = mutableListOf(
+            PREFIX,
+            "sys=${if (profile.systemInstructionSupported) "1" else "0"}"
+        )
+        if (profile.selfReportedName.isNotBlank()) {
+            parts += "name=${sanitize(profile.selfReportedName, 48)}"
+        }
+        if (profile.bestFor.isNotBlank()) {
+            parts += "best=${sanitize(profile.bestFor, 64)}"
+        }
+        profile.marathiSupported?.let { mr ->
+            parts += "mr=${if (mr) "1" else "0"}"
+        }
+        if (profile.note.isNotBlank()) {
+            parts += "note=${sanitize(profile.note, 110)}"
+        }
+        profile.verifiedAtMillis?.let { ts ->
+            parts += "ts=$ts"
+        }
+        return parts.joinToString("|")
+    }
+
+    fun decode(summary: String): ModelRegistrationProfile? {
+        if (!summary.startsWith(PREFIX)) return null
+        val fields = summary.split("|").drop(1).mapNotNull { token ->
+            val idx = token.indexOf('=')
+            if (idx <= 0) null else token.substring(0, idx) to token.substring(idx + 1)
+        }.toMap()
+        return ModelRegistrationProfile(
+            selfReportedName = fields["name"].orEmpty(),
+            bestFor = fields["best"].orEmpty(),
+            marathiSupported = when (fields["mr"]) {
+                "1" -> true
+                "0" -> false
+                else -> null
+            },
+            note = fields["note"].orEmpty(),
+            systemInstructionSupported = fields["sys"] != "0",
+            verifiedAtMillis = fields["ts"]?.toLongOrNull()
+        )
+    }
+
+    fun requiresInlineSystemPrompt(summary: String): Boolean {
+        if (summary.isBlank()) return false
+        if (summary.contains("[SYS:INLINE]")) return true
+        val decoded = decode(summary)
+        return decoded != null && !decoded.systemInstructionSupported
+    }
+
+    fun withSystemInstructionSupported(existingSummary: String, supported: Boolean): String {
+        val current = decode(existingSummary) ?: ModelRegistrationProfile(
+            note = existingSummary.take(100)
+        )
+        return encode(current.copy(systemInstructionSupported = supported))
+    }
+
+    fun formatCompactLine(profile: ModelRegistrationProfile): String {
+        val bits = mutableListOf<String>()
+        if (profile.bestFor.isNotBlank()) bits += profile.bestFor
+        when (profile.marathiSupported) {
+            true -> bits += "Marathi: OK"
+            false -> bits += "Marathi: Limited"
+            null -> Unit
+        }
+        if (!profile.systemInstructionSupported) {
+            bits += "Inline Sys"
+        }
+        if (bits.isEmpty() && profile.note.isNotBlank()) {
+            bits += profile.note
+        }
+        return bits.joinToString(" · ")
+    }
+}
+
+enum class OnboardingStage {
+    VALIDATING_KEY,
+    DISCOVERING_MODELS,
+    PROBING_FREE_MODELS,
+    SORTING_RESULTS,
+    COMPLETED,
+    FAILED
+}
+
+data class OnboardingProgressState(
+    val stage: OnboardingStage,
+    val providerName: String = "",
+    val totalCandidates: Int = 0,
+    val checkedCount: Int = 0,
+    val passedCount: Int = 0,
+    val failedCount: Int = 0,
+    val currentModelId: String = "",
+    val statusNote: String = ""
+)
+
+enum class ModelErrorBucket {
+    MODEL_RETIRED,
+    MODEL_ACCESS_DENIED,
+    RATE_LIMIT_429,
+    UNSUPPORTED_FORMAT,
+    INVALID_CREDENTIALS,
+    NON_CHAT,
+    PROVIDER_OUTAGE,
+    PAID_APPROVAL_REQUIRED,
+    OTHER_ERROR
+}
+
+object ModelErrorBucketClassifier {
+    fun classify(model: AiModelEntity, eval: ModelPolicyEvaluation): ModelErrorBucket {
+        val cat = model.lastErrorCategory.uppercase()
+        val reason = (model.statusReason + " " + eval.explanation).lowercase()
+        return when {
+            !model.isChatCapable || eval.status == ModelAvailabilityStatus.UNSUPPORTED_CAPABILITY ||
+                model.accountAccessStatus.equals("NON_CHAT", ignoreCase = true) -> ModelErrorBucket.NON_CHAT
+            cat == "MODEL_ACCESS_DENIED" -> ModelErrorBucket.MODEL_ACCESS_DENIED
+            cat == "MODEL_RETIRED" || cat == "MODEL_UNAVAILABLE" ||
+                reason.contains("decommission") || reason.contains("retired") || reason.contains("404") -> ModelErrorBucket.MODEL_RETIRED
+            cat == "AUTH_INVALID_KEY" || eval.status == ModelAvailabilityStatus.INVALID_KEY -> ModelErrorBucket.INVALID_CREDENTIALS
+            cat == "RATE_LIMIT_429" || cat == "QUOTA_EXHAUSTED" || eval.status == ModelAvailabilityStatus.RATE_LIMITED -> ModelErrorBucket.RATE_LIMIT_429
+            cat == "UNSUPPORTED_FORMAT" || cat == "INVALID_REQUEST" || cat == "UNSUPPORTED_CAPABILITY" ||
+                cat == "CONTEXT_LENGTH_EXCEEDED" || reason.contains("developer instruction") ||
+                reason.contains("system instruction") -> ModelErrorBucket.UNSUPPORTED_FORMAT
+            cat == "PROVIDER_OUTAGE" || cat == "NETWORK_OR_SECURITY" ||
+                eval.intelligenceState == ModelIntelligenceState.TEMPORARILY_UNAVAILABLE -> ModelErrorBucket.PROVIDER_OUTAGE
+            eval.status == ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED ||
+                eval.status == ModelAvailabilityStatus.UNKNOWN_CHECKING -> ModelErrorBucket.PAID_APPROVAL_REQUIRED
+            else -> ModelErrorBucket.OTHER_ERROR
+        }
+    }
+}
 
 data class DiscoveredModel(
     val modelId: String,
@@ -217,7 +380,11 @@ data class HealthCheckResult(
     val creditsRemainingUsd: Double? = null,
     val etag: String? = null,
     val lastModified: String? = null,
-    val notModified: Boolean = false
+    val notModified: Boolean = false,
+    val latencyMs: Long? = null,
+    val systemInstructionSupported: Boolean = true,
+    val registrationProfile: ModelRegistrationProfile? = null,
+    val rawReplySnippet: String? = null
 )
 
 data class ProviderValidationResult(

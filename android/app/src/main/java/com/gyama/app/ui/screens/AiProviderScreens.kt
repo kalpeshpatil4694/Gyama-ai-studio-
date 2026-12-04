@@ -70,8 +70,12 @@ import com.gyama.app.core.ai.EntitlementVerificationStatus
 import com.gyama.app.core.ai.FreeTierAvailability
 import com.gyama.app.core.ai.FreeTierStatus
 import com.gyama.app.core.ai.ModelAvailabilityStatus
+import com.gyama.app.core.ai.ModelErrorBucket
 import com.gyama.app.core.ai.ModelIntelligenceState
 import com.gyama.app.core.ai.ModelPolicyEvaluation
+import com.gyama.app.core.ai.ModelRegistrationProfileCodec
+import com.gyama.app.core.ai.OnboardingProgressState
+import com.gyama.app.core.ai.OnboardingStage
 import com.gyama.app.core.ai.ProviderHealthStatus
 import com.gyama.app.core.ai.ProviderIdentifier
 import com.gyama.app.core.ai.ProviderSecurityValidator
@@ -85,8 +89,7 @@ import com.gyama.app.data.repository.CustomProviderInput
 import com.gyama.app.ui.viewmodel.AiActionBanner
 import com.gyama.app.ui.viewmodel.AiProviderUiState
 import com.gyama.app.ui.viewmodel.AiProviderViewModel
-import com.gyama.app.ui.viewmodel.ModelIntelligenceFilter
-import com.gyama.app.ui.viewmodel.matchesIntelligenceFilter
+import com.gyama.app.ui.viewmodel.RejectedModelEntry
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -103,12 +106,15 @@ fun AiProvidersScreen(
     var addKeyForProviderId by remember { mutableStateOf<String?>(null) }
     var replaceKeyTarget by remember { mutableStateOf<AiApiKeyEntity?>(null) }
     var addModelForProviderId by remember { mutableStateOf<String?>(null) }
-    var expandedProviderId by remember { mutableStateOf<String?>("google_gemini") }
+    var expandedProviderId by remember { mutableStateOf<String?>(null) }
     var quotaDialogBundle by remember { mutableStateOf<AiProviderBundle?>(null) }
     var entitlementDialogProviderId by remember { mutableStateOf<String?>(null) }
     var paidPolicyDialogBundle by remember { mutableStateOf<AiProviderBundle?>(null) }
     var pricingDialogModel by remember { mutableStateOf<AiModelEntity?>(null) }
     var billableTestConfirmModel by remember { mutableStateOf<Pair<String, AiModelEntity>?>(null) }
+    var detailsDialogTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showRejectedDrawer by remember { mutableStateOf(false) }
+    var showOtherProvidersDrawer by remember { mutableStateOf(false) }
 
     var universalKeyInput by remember { mutableStateOf("") }
     var universalKeyNickname by remember { mutableStateOf("") }
@@ -237,6 +243,32 @@ fun AiProvidersScreen(
         )
     }
 
+    detailsDialogTarget?.let { (providerId, modelId) ->
+        val bundle = aiState.providers.firstOrNull { it.provider.id == providerId }
+        val model = bundle?.models?.firstOrNull { it.modelId == modelId }
+        if (bundle != null && model != null) {
+            val eval = bundle.modelEvaluations[model.modelId] ?: fallbackPolicyEvaluation(model)
+            ModelDetailsDialog(
+                bundle = bundle,
+                model = model,
+                eval = eval,
+                lang = lang,
+                isBusy = aiState.busyProviderId == bundle.provider.id,
+                onAskModelNow = {
+                    if (eval.isBillable || eval.status == ModelAvailabilityStatus.UNKNOWN_CHECKING) {
+                        billableTestConfirmModel = bundle.provider.id to model
+                    } else {
+                        aiViewModel.inspectModelDetails(bundle.provider.id, model, allowBillableExecution = false)
+                    }
+                },
+                onEditPricing = { pricingDialogModel = model },
+                onDismiss = { detailsDialogTarget = null }
+            )
+        } else {
+            detailsDialogTarget = null
+        }
+    }
+
     billableTestConfirmModel?.let { (providerId, model) ->
         AlertDialog(
             onDismissRequest = { billableTestConfirmModel = null },
@@ -250,7 +282,7 @@ fun AiProvidersScreen(
             confirmButton = {
                 Button(onClick = {
                     billableTestConfirmModel = null
-                    aiViewModel.testSingleModel(providerId, model, allowBillableExecution = true)
+                    aiViewModel.inspectModelDetails(providerId, model, allowBillableExecution = true)
                 }) {
                     Text(AppStrings.get(lang, "ai_confirm_paid_test"))
                 }
@@ -270,30 +302,36 @@ fun AiProvidersScreen(
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // 1. Header + Universal Key Registration Card
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    text = AppStrings.get(lang, "ai_manage_providers"),
-                    style = MaterialTheme.typography.titleLarge
-                )
-                Text(
-                    text = AppStrings.get(lang, "ai_manage_providers_sub"),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = AppStrings.get(lang, "ai_key_security_note"),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(12.dp)
-                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = AppStrings.get(lang, "ai_manage_providers"),
+                            style = MaterialTheme.typography.titleLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = AppStrings.get(lang, "ai_manage_providers_sub"),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (anyPaidEnabled) {
+                        Button(
+                            onClick = { aiViewModel.disableAllPaidUsageImmediately() },
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                        ) {
+                            Text(AppStrings.get(lang, "ai_kill_paid_btn"))
+                        }
+                    }
                 }
 
                 // Universal One-Key Onboarding Card
@@ -371,31 +409,24 @@ fun AiProvidersScreen(
                             }
                             Text(AppStrings.get(lang, "ai_universal_onboard_btn"))
                         }
+                        Text(
+                            text = AppStrings.get(lang, "ai_key_security_note"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
+            }
+        }
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedButton(
-                        onClick = { showAddCustomDialog = true },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(AppStrings.get(lang, "ai_add_custom_provider"))
-                    }
-                    if (anyPaidEnabled) {
-                        Button(
-                            onClick = { aiViewModel.disableAllPaidUsageImmediately() },
-                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                        ) {
-                            Text(AppStrings.get(lang, "ai_kill_paid_btn"))
-                        }
-                    }
-                }
+        // Live Step-by-Step Onboarding & Verification Progress
+        aiState.onboardingProgress?.let { progress ->
+            item {
+                OnboardingProgressCard(
+                    progress = progress,
+                    lang = lang,
+                    onDismiss = { aiViewModel.dismissOnboardingProgress() }
+                )
             }
         }
 
@@ -426,172 +457,203 @@ fun AiProvidersScreen(
             }
         }
 
-        item {
-            ModelIntelligenceSummaryAndTabs(
-                lang = lang,
-                aiState = aiState,
-                onSelectFilter = { aiViewModel.selectIntelligenceFilter(it) }
-            )
-        }
-
-        val activeFilter = aiState.selectedIntelligenceFilter
-        if (activeFilter != ModelIntelligenceFilter.ALL) {
-            val filteredEntries = aiState.providers.flatMap { bundle ->
-                bundle.models.mapNotNull { model ->
-                    val eval = bundle.modelEvaluations[model.modelId]
-                    if (matchesIntelligenceFilter(eval, activeFilter)) {
-                        Triple(bundle, model, eval)
-                    } else {
-                        null
-                    }
-                }
-            }
-            if (filteredEntries.isEmpty()) {
-                item {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+        // 2. Clean Compact Summary Strip (no clutter, no pill spam)
+        if (aiState.connectedProviders.isNotEmpty()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = AppStrings.get(lang, "ai_no_filtered_models"),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp)
+                        SummaryMetricColumn(
+                            value = "${aiState.totalWorkingModelsCount}",
+                            label = AppStrings.get(lang, "ai_working_pass_label"),
+                            highlight = true
+                        )
+                        SummaryMetricColumn(
+                            value = "${aiState.totalUncheckedFreeModelsCount}",
+                            label = AppStrings.get(lang, "ai_unchecked_free_label"),
+                            highlight = false
+                        )
+                        SummaryMetricColumn(
+                            value = "${aiState.totalRejectedModelsCount}",
+                            label = AppStrings.get(lang, "ai_rejected_label"),
+                            highlight = false
+                        )
+                        SummaryMetricColumn(
+                            value = "${aiState.connectedProviders.size}",
+                            label = AppStrings.get(lang, "ai_connected_providers_short"),
+                            highlight = false
                         )
                     }
                 }
-            } else {
-                items(
-                    items = filteredEntries,
-                    key = { (_, model, _) -> "filtered_${model.providerId}_${model.modelId}" }
-                ) { (bundle, model, maybeEval) ->
-                    val eval = maybeEval ?: fallbackPolicyEvaluation(model)
-                    FilteredModelIntelligenceCard(
-                        bundle = bundle,
-                        model = model,
-                        eval = eval,
-                        lang = lang,
-                        isBusy = aiState.busyProviderId == bundle.provider.id,
-                        onOpenProvider = { expandedProviderId = bundle.provider.id },
-                        onTestModel = {
-                            if (eval.isBillable || eval.status == ModelAvailabilityStatus.UNKNOWN_CHECKING) {
-                                billableTestConfirmModel = bundle.provider.id to model
-                            } else {
-                                aiViewModel.testSingleModel(bundle.provider.id, model, allowBillableExecution = false)
-                            }
-                        },
-                        onToggleModel = { enabled -> aiViewModel.toggleModelEnabled(model, enabled) }
-                    )
-                }
             }
         }
 
-        val visibleProviders = if (activeFilter == ModelIntelligenceFilter.ALL) {
-            aiState.providers
-        } else {
-            aiState.providers.filter { bundle ->
-                bundle.models.any { model ->
-                    matchesIntelligenceFilter(bundle.modelEvaluations[model.modelId], activeFilter)
-                }
-            }
-        }
-
-        items(visibleProviders, key = { it.provider.id }) { bundle ->
-            val isExpanded = expandedProviderId == bundle.provider.id
-            val isBusy = aiState.busyProviderId == bundle.provider.id
-            ProviderCard(
-                bundle = bundle,
-                lang = lang,
-                selectedFilter = activeFilter,
-                isExpanded = isExpanded,
-                isBusy = isBusy,
-                onToggleExpand = {
-                    expandedProviderId = if (isExpanded) null else bundle.provider.id
-                },
-                onToggleEnabled = { aiViewModel.toggleProviderEnabled(bundle.provider, it) },
-                onTogglePaused = { aiViewModel.toggleProviderPaused(bundle.provider, it) },
-                onApproveUnknownCost = { aiViewModel.setUnknownCostApproval(bundle.provider, it) },
-                onMoveUp = { aiViewModel.moveProviderPriority(bundle.provider.id, moveUp = true) },
-                onMoveDown = { aiViewModel.moveProviderPriority(bundle.provider.id, moveUp = false) },
-                onDeleteCustom = { aiViewModel.deleteCustomProvider(bundle.provider) },
-                onAddKey = { addKeyForProviderId = bundle.provider.id },
-                onReplaceKey = { replaceKeyTarget = it },
-                onToggleKey = { key, enabled -> aiViewModel.toggleApiKeyEnabled(key, enabled) },
-                onTestKey = { key -> aiViewModel.testConnection(bundle.provider.id, key.id) },
-                onDeleteKey = { aiViewModel.deleteApiKey(it) },
-                onTestProvider = { aiViewModel.testConnection(bundle.provider.id) },
-                onTestFreeInference = { aiViewModel.testFreeInference(bundle.provider.id) },
-                onDiscoverModels = { aiViewModel.discoverModels(bundle.provider.id) },
-                onAddManualModel = { addModelForProviderId = bundle.provider.id },
-                onOpenQuota = { quotaDialogBundle = bundle },
-                onOpenEntitlements = { entitlementDialogProviderId = bundle.provider.id },
-                onDeleteEntitlement = { aiViewModel.deleteEntitlement(it) },
-                onOpenPaidPolicy = { paidPolicyDialogBundle = bundle },
-                onTestModel = { model, eval ->
-                    if (eval.isBillable || eval.status == ModelAvailabilityStatus.UNKNOWN_CHECKING) {
-                        billableTestConfirmModel = bundle.provider.id to model
-                    } else {
-                        aiViewModel.testSingleModel(bundle.provider.id, model, allowBillableExecution = false)
-                    }
-                },
-                onUpdateModelPricing = { pricingDialogModel = it },
-                onToggleModel = { model, enabled -> aiViewModel.toggleModelEnabled(model, enabled) },
-                onSetDefaultModel = { aiViewModel.setDefaultModel(it) },
-                onDeleteModel = { aiViewModel.deleteModel(it) },
-                onOpenUrl = { url -> openExternalHttpsUrl(context, url) }
-            )
-        }
-    }
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun ModelIntelligenceSummaryAndTabs(
-    lang: AppLanguage,
-    aiState: AiProviderUiState,
-    onSelectFilter: (ModelIntelligenceFilter) -> Unit
-) {
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
+        // 3. Connected Providers & Verified Working Models (PASS)
+        item {
             Text(
-                text = AppStrings.get(lang, "ai_intelligence_summary"),
-                style = MaterialTheme.typography.titleSmall,
+                text = "${AppStrings.get(lang, "ai_connected_section_title")} (${aiState.connectedProviders.size})",
+                style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.SemiBold
             )
-            Text(
-                text = "${aiState.totalModelCount} total · ${aiState.activeInferenceCount} active · ${aiState.checkingModelCount} checking · ${aiState.rateLimitedModelCount} rate-limited · ${aiState.unavailableModelCount} blocked · ${aiState.quotaNotExposedCount} quota not exposed",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            val tabs = listOf(
-                Triple(ModelIntelligenceFilter.ALL, AppStrings.get(lang, "ai_filter_all"), aiState.totalModelCount),
-                Triple(ModelIntelligenceFilter.ACTIVE, AppStrings.get(lang, "ai_filter_active"), aiState.activeInferenceCount),
-                Triple(ModelIntelligenceFilter.CHECKING, AppStrings.get(lang, "ai_filter_checking"), aiState.checkingModelCount),
-                Triple(ModelIntelligenceFilter.RATE_LIMITED, AppStrings.get(lang, "ai_filter_rate_limited"), aiState.rateLimitedModelCount),
-                Triple(ModelIntelligenceFilter.UNAVAILABLE, AppStrings.get(lang, "ai_filter_unavailable"), aiState.unavailableModelCount),
-                Triple(ModelIntelligenceFilter.PAID_OR_CREDITS, AppStrings.get(lang, "ai_filter_paid"), aiState.paidOrCreditsModelCount)
-            )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                tabs.forEach { (filter, label, count) ->
-                    FilterChip(
-                        selected = aiState.selectedIntelligenceFilter == filter,
-                        onClick = { onSelectFilter(filter) },
-                        label = { Text("$label ($count)") }
+        }
+
+        if (aiState.connectedProviders.isEmpty()) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                ) {
+                    Text(
+                        text = AppStrings.get(lang, "ai_no_connected_providers_hint"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp)
                     )
+                }
+            }
+        } else {
+            items(aiState.connectedProviders, key = { it.provider.id }) { bundle ->
+                val isExpanded = expandedProviderId == bundle.provider.id
+                val isBusy = aiState.busyProviderId == bundle.provider.id
+                ConnectedProviderCard(
+                    bundle = bundle,
+                    lang = lang,
+                    isExpanded = isExpanded,
+                    isBusy = isBusy,
+                    onToggleExpand = {
+                        expandedProviderId = if (isExpanded) null else bundle.provider.id
+                    },
+                    onToggleEnabled = { aiViewModel.toggleProviderEnabled(bundle.provider, it) },
+                    onTogglePaused = { aiViewModel.toggleProviderPaused(bundle.provider, it) },
+                    onApproveUnknownCost = { aiViewModel.setUnknownCostApproval(bundle.provider, it) },
+                    onMoveUp = { aiViewModel.moveProviderPriority(bundle.provider.id, moveUp = true) },
+                    onMoveDown = { aiViewModel.moveProviderPriority(bundle.provider.id, moveUp = false) },
+                    onDeleteCustom = { aiViewModel.deleteCustomProvider(bundle.provider) },
+                    onAddKey = { addKeyForProviderId = bundle.provider.id },
+                    onReplaceKey = { replaceKeyTarget = it },
+                    onToggleKey = { key, enabled -> aiViewModel.toggleApiKeyEnabled(key, enabled) },
+                    onTestKey = { key -> aiViewModel.testConnection(bundle.provider.id, key.id) },
+                    onDeleteKey = { aiViewModel.deleteApiKey(it) },
+                    onVerifyFreeBatch = { aiViewModel.verifyRemainingFreeModels(bundle.provider.id) },
+                    onDiscoverModels = { aiViewModel.discoverModels(bundle.provider.id) },
+                    onAddManualModel = { addModelForProviderId = bundle.provider.id },
+                    onOpenQuota = { quotaDialogBundle = bundle },
+                    onOpenEntitlements = { entitlementDialogProviderId = bundle.provider.id },
+                    onDeleteEntitlement = { aiViewModel.deleteEntitlement(it) },
+                    onOpenPaidPolicy = { paidPolicyDialogBundle = bundle },
+                    onOpenModelDetails = { model -> detailsDialogTarget = bundle.provider.id to model.modelId },
+                    onTestModel = { model, eval ->
+                        if (eval.isBillable || eval.status == ModelAvailabilityStatus.UNKNOWN_CHECKING) {
+                            billableTestConfirmModel = bundle.provider.id to model
+                        } else {
+                            aiViewModel.inspectModelDetails(bundle.provider.id, model, allowBillableExecution = false)
+                        }
+                    },
+                    onUpdateModelPricing = { pricingDialogModel = it },
+                    onToggleModel = { model, enabled -> aiViewModel.toggleModelEnabled(model, enabled) },
+                    onSetDefaultModel = { aiViewModel.setDefaultModel(it) },
+                    onDeleteModel = { aiViewModel.deleteModel(it) },
+                    onOpenUrl = { url -> openExternalHttpsUrl(context, url) }
+                )
+            }
+        }
+
+        // 4. Collapsible Rejected & Error-Grouped Models Drawer (keeps main list clutter-free)
+        if (aiState.totalRejectedModelsCount > 0) {
+            item {
+                RejectedModelsByErrorDrawer(
+                    lang = lang,
+                    totalCount = aiState.totalRejectedModelsCount,
+                    grouped = aiState.rejectedModelsByBucket,
+                    isExpanded = showRejectedDrawer,
+                    busyProviderId = aiState.busyProviderId,
+                    onToggleExpanded = { showRejectedDrawer = !showRejectedDrawer },
+                    onOpenModelDetails = { bundle, model -> detailsDialogTarget = bundle.provider.id to model.modelId },
+                    onRetryModel = { bundle, model, eval ->
+                        if (eval.isBillable || eval.status == ModelAvailabilityStatus.UNKNOWN_CHECKING) {
+                            billableTestConfirmModel = bundle.provider.id to model
+                        } else {
+                            aiViewModel.inspectModelDetails(bundle.provider.id, model, allowBillableExecution = false)
+                        }
+                    }
+                )
+            }
+        }
+
+        // 5. Collapsible Browse Other Supported Providers + Custom Provider
+        item {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${AppStrings.get(lang, "ai_browse_other_providers")} (${aiState.unconfiguredProviders.size})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = AppStrings.get(lang, "ai_browse_other_providers_sub"),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        IconButton(onClick = { showOtherProvidersDrawer = !showOtherProvidersDrawer }) {
+                            Icon(
+                                if (showOtherProvidersDrawer) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = null
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = { showAddCustomDialog = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(AppStrings.get(lang, "ai_add_custom_provider"))
+                    }
+
+                    if (showOtherProvidersDrawer) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                        aiState.unconfiguredProviders.forEach { bundle ->
+                            UnconfiguredProviderCompactRow(
+                                bundle = bundle,
+                                lang = lang,
+                                onAddKey = { addKeyForProviderId = bundle.provider.id },
+                                onOpenUrl = { url -> openExternalHttpsUrl(context, url) },
+                                onDeleteCustom = if (!bundle.provider.isBuiltIn) {
+                                    { aiViewModel.deleteCustomProvider(bundle.provider) }
+                                } else {
+                                    null
+                                }
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -599,86 +661,129 @@ private fun ModelIntelligenceSummaryAndTabs(
 }
 
 @Composable
-private fun FilteredModelIntelligenceCard(
-    bundle: AiProviderBundle,
-    model: AiModelEntity,
-    eval: ModelPolicyEvaluation,
-    lang: AppLanguage,
-    isBusy: Boolean,
-    onOpenProvider: () -> Unit,
-    onTestModel: () -> Unit,
-    onToggleModel: (Boolean) -> Unit
+private fun SummaryMetricColumn(
+    value: String,
+    label: String,
+    highlight: Boolean
 ) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            text = value,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            color = if (highlight) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun OnboardingProgressCard(
+    progress: OnboardingProgressState,
+    lang: AppLanguage,
+    onDismiss: () -> Unit
+) {
+    val isFinished = progress.stage == OnboardingStage.COMPLETED || progress.stage == OnboardingStage.FAILED
+    val stepIndex = when (progress.stage) {
+        OnboardingStage.VALIDATING_KEY -> 0
+        OnboardingStage.DISCOVERING_MODELS -> 1
+        OnboardingStage.PROBING_FREE_MODELS -> 2
+        OnboardingStage.SORTING_RESULTS -> 3
+        OnboardingStage.COMPLETED -> 4
+        OnboardingStage.FAILED -> -1
+    }
+
+    val steps = listOf(
+        AppStrings.get(lang, "ai_step_validate_key"),
+        AppStrings.get(lang, "ai_step_discover_models"),
+        if (progress.totalCandidates > 0) {
+            "${AppStrings.get(lang, "ai_step_probe_free")} (${progress.checkedCount}/${progress.totalCandidates})"
+        } else {
+            AppStrings.get(lang, "ai_step_probe_free")
+        },
+        AppStrings.get(lang, "ai_step_sort_results")
+    )
+
     Surface(
-        shape = RoundedCornerShape(10.dp),
-        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(12.dp),
+        color = if (progress.stage == OnboardingStage.FAILED) {
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+        },
         border = BorderStroke(
             1.dp,
-            if (eval.intelligenceState == ModelIntelligenceState.ACTIVE) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-            } else {
-                MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-            }
+            if (progress.stage == OnboardingStage.FAILED) MaterialTheme.colorScheme.error
+            else MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
         )
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Text(
-                        text = "${bundle.provider.displayName} · ${model.displayName}",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = model.modelId,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Switch(checked = model.isEnabled, onCheckedChange = onToggleModel)
-            }
-            Text(
-                text = buildIntelligenceBadgeLine(lang, eval),
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = intelligenceStateColor(eval)
-            )
-            Text(
-                text = buildRoutingAndTelemetryLine(lang, eval),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            if (eval.lastErrorCategory.isNotBlank()) {
                 Text(
-                    text = "Error: ${eval.lastErrorCategory}",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error
+                    text = buildString {
+                        append(AppStrings.get(lang, "ai_onboarding_progress_title"))
+                        if (progress.providerName.isNotBlank()) append(" · ${progress.providerName}")
+                    },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                if (isFinished) {
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(28.dp)) {
+                        Icon(Icons.Default.Close, contentDescription = AppStrings.get(lang, "dismiss"), modifier = Modifier.size(16.dp))
+                    }
+                } else {
+                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                }
+            }
+
+            steps.forEachIndexed { idx, label ->
+                val prefix = when {
+                    progress.stage == OnboardingStage.FAILED && idx == 0 -> "[!]"
+                    stepIndex > idx -> "[✓]"
+                    stepIndex == idx -> "[…]"
+                    else -> "[ ]"
+                }
+                val color = when {
+                    stepIndex > idx -> MaterialTheme.colorScheme.primary
+                    stepIndex == idx -> MaterialTheme.colorScheme.onSurface
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Text(
+                    text = "$prefix ${idx + 1}. $label",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = if (stepIndex == idx) FontWeight.SemiBold else FontWeight.Normal,
+                    color = color
                 )
             }
-            Text(
-                text = eval.explanation,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (bundle.activeKeyCount > 0) {
-                    TextButton(onClick = onTestModel, enabled = !isBusy) {
-                        Text(AppStrings.get(lang, "ai_verify_inference"))
-                    }
-                }
-                TextButton(onClick = onOpenProvider) {
-                    Text(bundle.provider.displayName)
-                }
+
+            if (progress.passedCount > 0 || progress.failedCount > 0) {
+                Text(
+                    text = "PASS: ${progress.passedCount}  ·  ${AppStrings.get(lang, "ai_rejected_label")}: ${progress.failedCount}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            if (progress.statusNote.isNotBlank()) {
+                Text(
+                    text = progress.statusNote,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }
@@ -686,10 +791,9 @@ private fun FilteredModelIntelligenceCard(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ProviderCard(
+private fun ConnectedProviderCard(
     bundle: AiProviderBundle,
     lang: AppLanguage,
-    selectedFilter: ModelIntelligenceFilter,
     isExpanded: Boolean,
     isBusy: Boolean,
     onToggleExpand: () -> Unit,
@@ -704,14 +808,14 @@ private fun ProviderCard(
     onToggleKey: (AiApiKeyEntity, Boolean) -> Unit,
     onTestKey: (AiApiKeyEntity) -> Unit,
     onDeleteKey: (AiApiKeyEntity) -> Unit,
-    onTestProvider: () -> Unit,
-    onTestFreeInference: () -> Unit,
+    onVerifyFreeBatch: () -> Unit,
     onDiscoverModels: () -> Unit,
     onAddManualModel: () -> Unit,
     onOpenQuota: () -> Unit,
     onOpenEntitlements: () -> Unit,
     onDeleteEntitlement: (AiEntitlementEntity) -> Unit,
     onOpenPaidPolicy: () -> Unit,
+    onOpenModelDetails: (AiModelEntity) -> Unit,
     onTestModel: (AiModelEntity, ModelPolicyEvaluation) -> Unit,
     onUpdateModelPricing: (AiModelEntity) -> Unit,
     onToggleModel: (AiModelEntity, Boolean) -> Unit,
@@ -720,17 +824,21 @@ private fun ProviderCard(
     onOpenUrl: (String) -> Unit
 ) {
     val p = bundle.provider
-    val guide = BuiltInProviderCatalog.getGuide(p.id) ?: BuiltInProviderCatalog.defaultCustomGuide()
-    var showGuide by remember(p.id) { mutableStateOf(false) }
     val effectiveHealth = bundle.effectiveHealthStatus
+    val workingModels = bundle.workingModels
+    val uncheckedFree = bundle.uncheckedFreeModels
+    val rejectedCount = bundle.rejectedModels.size
+    var showUncheckedList by remember(p.id) { mutableStateOf(false) }
+    var showGuide by remember(p.id) { mutableStateOf(false) }
+    val guide = BuiltInProviderCatalog.getGuide(p.id) ?: BuiltInProviderCatalog.defaultCustomGuide()
 
     Surface(
         shape = RoundedCornerShape(12.dp),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(
             width = 1.dp,
-            color = if (bundle.isReadyForRequests) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+            color = if (workingModels.isNotEmpty()) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
             } else {
                 MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
             }
@@ -742,6 +850,7 @@ private fun ProviderCard(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            // Provider Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -755,27 +864,22 @@ private fun ProviderCard(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "${effectiveHealth.name}  ·  ${bundle.activeKeyCount} key(s)  ·  ${p.freeTierStatus.name}",
+                        text = "${effectiveHealth.name} · ${workingModels.size} PASS · ${uncheckedFree.size} ${AppStrings.get(lang, "ai_unchecked_free_label")} · $rejectedCount ${AppStrings.get(lang, "ai_rejected_label")}",
                         style = MaterialTheme.typography.labelMedium,
                         color = if (effectiveHealth == ProviderHealthStatus.CONNECTED) {
                             MaterialTheme.colorScheme.primary
                         } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
+                            MaterialTheme.colorScheme.error
                         }
                     )
-                    Text(
-                        text = "Models: ${bundle.models.size} total · ${bundle.activeInferenceModelCount} active · ${bundle.readyModelCount} ready · ${bundle.checkingModelCount} checking · ${bundle.blockedOrUnavailableModelCount} blocked",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
-                IconButton(onClick = onMoveUp, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.ArrowUpward, contentDescription = null, modifier = Modifier.size(18.dp))
+                IconButton(onClick = onMoveUp, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.ArrowUpward, contentDescription = null, modifier = Modifier.size(16.dp))
                 }
-                IconButton(onClick = onMoveDown, modifier = Modifier.size(32.dp)) {
-                    Icon(Icons.Default.ArrowDownward, contentDescription = null, modifier = Modifier.size(18.dp))
+                IconButton(onClick = onMoveDown, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.ArrowDownward, contentDescription = null, modifier = Modifier.size(16.dp))
                 }
-                IconButton(onClick = onToggleExpand, modifier = Modifier.size(32.dp)) {
+                IconButton(onClick = onToggleExpand, modifier = Modifier.size(30.dp)) {
                     Icon(
                         if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
                         contentDescription = null
@@ -783,96 +887,140 @@ private fun ProviderCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(AppStrings.get(lang, "ai_enabled"), style = MaterialTheme.typography.labelMedium)
-                    Switch(checked = p.isEnabled, onCheckedChange = onToggleEnabled)
-                }
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(AppStrings.get(lang, "ai_paused"), style = MaterialTheme.typography.labelMedium)
-                    Switch(checked = p.isManuallyPaused, onCheckedChange = onTogglePaused)
-                }
-                if (!p.isBuiltIn) {
-                    IconButton(onClick = onDeleteCustom) {
-                        Icon(
-                            Icons.Default.Delete,
-                            contentDescription = AppStrings.get(lang, "delete"),
-                            tint = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-            }
-
-            if (p.freeTierStatus == FreeTierStatus.UNKNOWN) {
-                Surface(
-                    shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                ) {
-                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = AppStrings.get(lang, "ai_unknown_cost_warning"),
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = p.allowUnknownCostApproval, onCheckedChange = onApproveUnknownCost)
-                            Text(
-                                text = AppStrings.get(lang, "ai_approve_unknown_cost"),
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                    }
-                }
-            }
-
-            if (!p.lastError.isNullOrBlank() && bundle.activeKeyCount > 0) {
+            if (!p.lastError.isNullOrBlank() && effectiveHealth != ProviderHealthStatus.CONNECTED) {
                 Text(
                     text = p.lastError,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error
                 )
-            } else if (bundle.activeKeyCount == 0 && p.isEnabled) {
+            }
+
+            // Working Models (PASS) — always cleanly shown without clutter
+            if (workingModels.isNotEmpty()) {
                 Text(
-                    text = AppStrings.get(lang, "ai_add_key_first_hint"),
-                    style = MaterialTheme.typography.labelSmall,
+                    text = "${AppStrings.get(lang, "ai_working_models_header")} (${workingModels.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                workingModels.forEach { model ->
+                    val eval = bundle.modelEvaluations[model.modelId] ?: fallbackPolicyEvaluation(model)
+                    WorkingModelRow(
+                        model = model,
+                        eval = eval,
+                        lang = lang,
+                        isBusy = isBusy,
+                        onOpenDetails = { onOpenModelDetails(model) },
+                        onSetDefault = { onSetDefaultModel(model) },
+                        onUpdatePricing = { onUpdateModelPricing(model) },
+                        onToggleEnabled = { onToggleModel(model, it) }
+                    )
+                }
+            }
+
+            // Unchecked Free Models Compact Action Bar (zero clutter!)
+            if (uncheckedFree.isNotEmpty() && bundle.activeKeyCount > 0) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${uncheckedFree.size} ${AppStrings.get(lang, "ai_unchecked_free_pending")}",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { showUncheckedList = !showUncheckedList }) {
+                                Text(if (showUncheckedList) AppStrings.get(lang, "ai_hide_list") else AppStrings.get(lang, "ai_show_list"))
+                            }
+                        }
+                        Button(
+                            onClick = onVerifyFreeBatch,
+                            enabled = !isBusy,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            if (isBusy) {
+                                CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(AppStrings.get(lang, "ai_verify_remaining_free_btn"))
+                        }
+                        if (showUncheckedList) {
+                            uncheckedFree.take(15).forEach { model ->
+                                val eval = bundle.modelEvaluations[model.modelId] ?: fallbackPolicyEvaluation(model)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = model.modelId,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    TextButton(onClick = { onTestModel(model, eval) }, enabled = !isBusy) {
+                                        Text(AppStrings.get(lang, "ai_test_now_short"))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (workingModels.isEmpty() && bundle.activeKeyCount > 0) {
+                Text(
+                    text = AppStrings.get(lang, "ai_no_working_models_yet"),
+                    style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
+            // Expandable Provider Controls, Keys, Quota, Entitlements & Paid Policy
             if (isExpanded) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
 
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(
-                        text = "${p.apiFormat.name} · ${p.authType.name} · ${p.baseUrl}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (p.accountPlanName.isNotBlank() || p.accountCreditsRemainingUsd != null) {
-                        val bal = p.accountCreditsRemainingUsd?.let { " · Credits: $${"%.2f".format(it)}" } ?: ""
-                        Text(
-                            text = "Account: ${p.accountPlanName.ifBlank { "Verified" }}$bal",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(AppStrings.get(lang, "ai_enabled"), style = MaterialTheme.typography.labelMedium)
+                        Switch(checked = p.isEnabled, onCheckedChange = onToggleEnabled)
                     }
-                    if (p.freeQuotaDocs.isNotBlank()) {
-                        Text(
-                            text = p.freeQuotaDocs,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(AppStrings.get(lang, "ai_paused"), style = MaterialTheme.typography.labelMedium)
+                        Switch(checked = p.isManuallyPaused, onCheckedChange = onTogglePaused)
                     }
-                    if (p.lastCatalogRefreshAt != null) {
-                        Text(
-                            text = "Catalog refreshed: ${formatTimestamp(p.lastCatalogRefreshAt)} (${p.catalogDataSource})",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    if (!p.isBuiltIn) {
+                        IconButton(onClick = onDeleteCustom) {
+                            Icon(Icons.Default.Delete, contentDescription = AppStrings.get(lang, "delete"), tint = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+
+                if (p.freeTierStatus == FreeTierStatus.UNKNOWN) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(text = AppStrings.get(lang, "ai_unknown_cost_warning"), style = MaterialTheme.typography.labelMedium)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = p.allowUnknownCostApproval, onCheckedChange = onApproveUnknownCost)
+                                Text(text = AppStrings.get(lang, "ai_approve_unknown_cost"), style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
                     }
                 }
 
@@ -880,17 +1028,31 @@ private fun ProviderCard(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (p.apiKeyPageUrl.startsWith("https://")) {
-                        OutlinedButton(onClick = { onOpenUrl(p.apiKeyPageUrl) }) {
-                            Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                    if (p.supportsModelDiscovery) {
+                        OutlinedButton(onClick = onDiscoverModels, enabled = !isBusy && bundle.activeKeyCount > 0) {
+                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(4.dp))
-                            Text(AppStrings.get(lang, "ai_open_key_portal"))
+                            Text(AppStrings.get(lang, "ai_refresh_models"))
                         }
                     }
-                    if (p.officialDocsUrl.startsWith("https://")) {
-                        OutlinedButton(onClick = { onOpenUrl(p.officialDocsUrl) }) {
-                            Text(AppStrings.get(lang, "ai_open_docs"))
-                        }
+                    OutlinedButton(onClick = onAddKey) {
+                        Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(AppStrings.get(lang, "ai_add_key"))
+                    }
+                    OutlinedButton(onClick = onAddManualModel) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(AppStrings.get(lang, "ai_add_manual_model"))
+                    }
+                    OutlinedButton(onClick = onOpenQuota) {
+                        Text(AppStrings.get(lang, "ai_view_quota"))
+                    }
+                    OutlinedButton(onClick = onOpenEntitlements) {
+                        Text(AppStrings.get(lang, "ai_edit_entitlement"))
+                    }
+                    OutlinedButton(onClick = onOpenPaidPolicy) {
+                        Text(AppStrings.get(lang, "ai_paid_policy"))
                     }
                     OutlinedButton(onClick = { showGuide = !showGuide }) {
                         Text(AppStrings.get(lang, "ai_setup_guide"))
@@ -912,73 +1074,20 @@ private fun ProviderCard(
                             steps.forEachIndexed { idx, step ->
                                 Text(text = "${idx + 1}. $step", style = MaterialTheme.typography.bodySmall)
                             }
-                            Text(
-                                text = if (lang == AppLanguage.MARATHI) guide.zeroCostNoteMr else guide.zeroCostNoteEn,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                            if (p.apiKeyPageUrl.startsWith("https://")) {
+                                TextButton(onClick = { onOpenUrl(p.apiKeyPageUrl) }) {
+                                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(AppStrings.get(lang, "ai_open_key_portal"))
+                                }
+                            }
                         }
                     }
                 }
 
-                // Primary Actions
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Button(onClick = onAddKey) {
-                        Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(AppStrings.get(lang, "ai_add_key"))
-                    }
-                    OutlinedButton(
-                        onClick = onTestProvider,
-                        enabled = !isBusy && bundle.isSecureStorageAvailable && bundle.activeKeyCount > 0
-                    ) {
-                        if (isBusy) {
-                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                            Spacer(Modifier.width(6.dp))
-                        }
-                        Text(AppStrings.get(lang, "ai_test_connection"))
-                    }
-                    if (bundle.verifiedFreeModelCount > 0 && bundle.activeKeyCount > 0) {
-                        OutlinedButton(onClick = onTestFreeInference, enabled = !isBusy) {
-                            Text(AppStrings.get(lang, "ai_test_free_inference"))
-                        }
-                    }
-                    if (p.supportsModelDiscovery) {
-                        OutlinedButton(
-                            onClick = onDiscoverModels,
-                            enabled = !isBusy && bundle.isSecureStorageAvailable && bundle.activeKeyCount > 0
-                        ) {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text(AppStrings.get(lang, "ai_refresh_models"))
-                        }
-                    }
-                    OutlinedButton(onClick = onAddManualModel) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text(AppStrings.get(lang, "ai_add_manual_model"))
-                    }
-                    OutlinedButton(onClick = onOpenQuota) {
-                        Text(AppStrings.get(lang, "ai_view_quota"))
-                    }
-                    OutlinedButton(onClick = onOpenEntitlements) {
-                        Text(AppStrings.get(lang, "ai_edit_entitlement"))
-                    }
-                    OutlinedButton(onClick = onOpenPaidPolicy) {
-                        Text(AppStrings.get(lang, "ai_paid_policy"))
-                    }
-                }
-
-                // Entitlements Section
+                // Account Entitlements
                 if (bundle.entitlements.isNotEmpty()) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-                    Text(
-                        text = "Account Entitlements & Credits",
-                        style = MaterialTheme.typography.labelLarge
-                    )
+                    Text(text = "Account Entitlements & Credits", style = MaterialTheme.typography.labelLarge)
                     bundle.entitlements.forEach { ent ->
                         Surface(
                             shape = RoundedCornerShape(8.dp),
@@ -990,14 +1099,10 @@ private fun ProviderCard(
                                     .padding(10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("${ent.planName} (${ent.planType.name})", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
                                     Text(
-                                        text = "${ent.planName} (${ent.planType.name})",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                    Text(
-                                        text = "${ent.verificationStatus.name} · Models: ${ent.includedModelsCsv} · Reset: ${ent.resetPeriod}" +
+                                        "${ent.verificationStatus.name} · Models: ${ent.includedModelsCsv}" +
                                             (ent.creditsRemainingUsd?.let { " · Balance: $${"%.2f".format(it)}" } ?: ""),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1012,19 +1117,219 @@ private fun ProviderCard(
                 }
 
                 // API Keys List
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
                 Text(text = AppStrings.get(lang, "ai_api_keys_section"), style = MaterialTheme.typography.labelLarge)
-                if (bundle.keys.isEmpty()) {
+                bundle.keys.forEach { key ->
+                    val hasStoredSecret = key.id in bundle.verifiedSecretKeyIds
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("${key.nickname} (${key.maskedHint})", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                    Text(
+                                        text = if (hasStoredSecret) key.healthStatus.name else "MISSING SECRET",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (hasStoredSecret) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
+                                    )
+                                }
+                                Switch(checked = key.isEnabled, onCheckedChange = { onToggleKey(key, it) })
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(onClick = { onTestKey(key) }, enabled = !isBusy) {
+                                    Text(AppStrings.get(lang, "ai_test_connection"))
+                                }
+                                TextButton(onClick = { onReplaceKey(key) }) {
+                                    Text(AppStrings.get(lang, "ai_replace_key"))
+                                }
+                                TextButton(onClick = { onDeleteKey(key) }) {
+                                    Text(AppStrings.get(lang, "delete"), color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WorkingModelRow(
+    model: AiModelEntity,
+    eval: ModelPolicyEvaluation,
+    lang: AppLanguage,
+    isBusy: Boolean,
+    onOpenDetails: () -> Unit,
+    onSetDefault: () -> Unit,
+    onUpdatePricing: () -> Unit,
+    onToggleEnabled: (Boolean) -> Unit
+) {
+    val selfProfile = remember(model.capabilityTestSummary) {
+        ModelRegistrationProfileCodec.decode(model.capabilityTestSummary)
+    }
+
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.32f),
+        border = BorderStroke(
+            1.dp,
+            if (model.isDefault) MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+            else MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = model.displayName,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (model.isDefault) {
+                            Text(
+                                text = AppStrings.get(lang, "ai_default_badge"),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                     Text(
-                        text = "0 keys added.",
-                        style = MaterialTheme.typography.bodySmall,
+                        text = buildString {
+                            append(model.modelId)
+                            model.contextWindow?.let { append(" · ${it / 1000}k ctx") }
+                            eval.avgLatencyMs?.let { append(" · ${it}ms") }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Switch(checked = model.isEnabled, onCheckedChange = onToggleEnabled)
+            }
+
+            // Layer 1: Authoritative API Billing & Quota
+            Text(
+                text = "PASS · ${statusLabel(eval.status)} · ${eval.publicPricing.formatSummary()} · ${eval.remainingQuotaSummary}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+
+            // Layer 2: Model Self-Reported Registration Profile
+            if (selfProfile != null) {
+                val compact = ModelRegistrationProfileCodec.formatCompactLine(selfProfile)
+                if (compact.isNotBlank()) {
+                    Text(
+                        text = "${AppStrings.get(lang, "ai_self_report_prefix")} $compact",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                TextButton(onClick = onOpenDetails, enabled = !isBusy) {
+                    Text(AppStrings.get(lang, "ai_ask_model_details_btn"))
+                }
+                if (!model.isDefault) {
+                    TextButton(onClick = onSetDefault) {
+                        Text(AppStrings.get(lang, "ai_set_default"))
+                    }
+                }
+                TextButton(onClick = onUpdatePricing) {
+                    Text(AppStrings.get(lang, "ai_update_pricing"))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RejectedModelsByErrorDrawer(
+    lang: AppLanguage,
+    totalCount: Int,
+    grouped: Map<ModelErrorBucket, List<RejectedModelEntry>>,
+    isExpanded: Boolean,
+    busyProviderId: String?,
+    onToggleExpanded: () -> Unit,
+    onOpenModelDetails: (AiProviderBundle, AiModelEntity) -> Unit,
+    onRetryModel: (AiProviderBundle, AiModelEntity, ModelPolicyEvaluation) -> Unit
+) {
+    var expandedBucket by remember { mutableStateOf<ModelErrorBucket?>(null) }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "${AppStrings.get(lang, "ai_rejected_drawer_title")} ($totalCount)",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = AppStrings.get(lang, "ai_rejected_drawer_sub"),
+                        style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                } else {
-                    bundle.keys.forEach { key ->
+                }
+                IconButton(onClick = onToggleExpanded) {
+                    Icon(
+                        if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = null
+                    )
+                }
+            }
+
+            if (isExpanded) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                grouped.entries
+                    .sortedByDescending { it.value.size }
+                    .forEach { (bucket, entries) ->
+                        val bucketOpen = expandedBucket == bucket
                         Surface(
                             shape = RoundedCornerShape(8.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
                         ) {
                             Column(
                                 modifier = Modifier
@@ -1034,192 +1339,264 @@ private fun ProviderCard(
                             ) {
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    val hasStoredSecret = key.id in bundle.verifiedSecretKeyIds
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "${key.nickname}  (${key.maskedHint})",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.Medium
-                                        )
-                                        Text(
-                                            text = if (hasStoredSecret) key.healthStatus.name else "MISSING SECRET",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        if (!hasStoredSecret) {
-                                            Text(
-                                                text = AppStrings.get(lang, "ai_missing_secret_warning"),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.error
-                                            )
-                                        }
-                                    }
-                                    Switch(checked = key.isEnabled, onCheckedChange = { onToggleKey(key, it) })
-                                }
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    TextButton(onClick = { onTestKey(key) }, enabled = !isBusy) {
-                                        Text(AppStrings.get(lang, "ai_test_connection"))
-                                    }
-                                    TextButton(onClick = { onReplaceKey(key) }) {
-                                        Text(AppStrings.get(lang, "ai_replace_key"))
-                                    }
-                                    TextButton(onClick = { onDeleteKey(key) }) {
-                                        Text(AppStrings.get(lang, "delete"), color = MaterialTheme.colorScheme.error)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Models List
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-                val displayedModels = if (selectedFilter == ModelIntelligenceFilter.ALL) {
-                    bundle.models
-                } else {
-                    bundle.models.filter { model ->
-                        matchesIntelligenceFilter(bundle.modelEvaluations[model.modelId], selectedFilter)
-                    }
-                }
-                Text(
-                    text = if (selectedFilter == ModelIntelligenceFilter.ALL) {
-                        AppStrings.get(lang, "ai_models_section")
-                    } else {
-                        "${AppStrings.get(lang, "ai_models_section")} (${displayedModels.size}/${bundle.models.size})"
-                    },
-                    style = MaterialTheme.typography.labelLarge
-                )
-                displayedModels.forEach { model ->
-                    val eval = bundle.modelEvaluations[model.modelId] ?: fallbackPolicyEvaluation(model)
-
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(
-                                            text = model.displayName,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.Medium,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        if (model.isDefault) {
-                                            Text(
-                                                text = AppStrings.get(lang, "ai_default_badge"),
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                        }
-                                    }
                                     Text(
-                                        text = buildString {
-                                            append(model.modelId)
-                                            if (model.modelFamily.isNotBlank()) append(" · ${model.modelFamily}")
-                                            if (model.contextWindow != null) append(" · ${model.contextWindow / 1000}k ctx") else append(" · ctx: UNKNOWN")
-                                            if (model.maxOutputTokens != null) append(" · ${model.maxOutputTokens / 1000}k out")
+                                        text = "${errorBucketLabel(lang, bucket)} (${entries.size})",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (bucket == ModelErrorBucket.PAID_APPROVAL_REQUIRED) {
+                                            MaterialTheme.colorScheme.tertiary
+                                        } else {
+                                            MaterialTheme.colorScheme.error
                                         },
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis
+                                        modifier = Modifier.weight(1f)
                                     )
-                                }
-                                Switch(checked = model.isEnabled, onCheckedChange = { onToggleModel(model, it) })
-                                IconButton(onClick = { onDeleteModel(model) }, modifier = Modifier.size(30.dp)) {
-                                    Icon(
-                                        Icons.Default.Delete,
-                                        contentDescription = AppStrings.get(lang, "delete"),
-                                        modifier = Modifier.size(16.dp),
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-
-                            Text(
-                                text = buildIntelligenceBadgeLine(lang, eval),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = intelligenceStateColor(eval)
-                            )
-                            Text(
-                                text = buildRoutingAndTelemetryLine(lang, eval),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            if (eval.lastErrorCategory.isNotBlank()) {
-                                Text(
-                                    text = "Error: ${eval.lastErrorCategory}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.error
-                                )
-                            }
-                            Text(
-                                text = eval.explanation,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = "Pricing: ${eval.publicPricing.formatSummary()} · Free Quota: ${eval.freeTierAvailability.name} · ${eval.remainingQuotaSummary}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            val capList = buildList {
-                                if (model.supportsJsonMode) add("JSON")
-                                if (model.supportsStreaming) add("Stream")
-                                if (model.supportsTools) add("Tools")
-                                if (model.supportsVision) add("Vision")
-                                if (model.supportsAudio) add("Audio")
-                                if (model.supportsEmbeddings) add("Embed")
-                                if (model.supportsReasoning) add("Reasoning")
-                            }
-                            Text(
-                                text = "Capabilities: ${if (capList.isEmpty()) "Text / UNKNOWN" else capList.joinToString(", ")}" +
-                                    (model.lastVerifiedAt?.let { " · Verified: ${formatTimestamp(it)}" } ?: ""),
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-
-                            FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                if (bundle.activeKeyCount > 0) {
-                                    TextButton(onClick = { onTestModel(model, eval) }, enabled = !isBusy) {
-                                        Text(AppStrings.get(lang, "ai_verify_inference"))
+                                    TextButton(onClick = { expandedBucket = if (bucketOpen) null else bucket }) {
+                                        Text(if (bucketOpen) AppStrings.get(lang, "ai_hide_list") else AppStrings.get(lang, "ai_show_list"))
                                     }
                                 }
-                                TextButton(onClick = { onUpdateModelPricing(model) }) {
-                                    Text(AppStrings.get(lang, "ai_update_pricing"))
-                                }
-                                if (!model.isDefault) {
-                                    TextButton(onClick = { onSetDefaultModel(model) }) {
-                                        Text(AppStrings.get(lang, "ai_set_default"))
+
+                                if (bucketOpen) {
+                                    entries.take(25).forEach { entry ->
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.2f))
+                                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = "${entry.bundle.provider.displayName} · ${entry.model.modelId}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                            Text(
+                                                text = entry.model.statusReason.ifBlank { entry.evaluation.explanation },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                TextButton(
+                                                    onClick = { onOpenModelDetails(entry.bundle, entry.model) }
+                                                ) {
+                                                    Text(AppStrings.get(lang, "ai_details_short"))
+                                                }
+                                                if (bucket != ModelErrorBucket.NON_CHAT && entry.bundle.activeKeyCount > 0) {
+                                                    TextButton(
+                                                        onClick = { onRetryModel(entry.bundle, entry.model, entry.evaluation) },
+                                                        enabled = busyProviderId != entry.bundle.provider.id
+                                                    ) {
+                                                        Text(AppStrings.get(lang, "ai_retry_probe_short"))
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UnconfiguredProviderCompactRow(
+    bundle: AiProviderBundle,
+    lang: AppLanguage,
+    onAddKey: () -> Unit,
+    onOpenUrl: (String) -> Unit,
+    onDeleteCustom: (() -> Unit)?
+) {
+    val p = bundle.provider
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = p.displayName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = "${p.freeTierStatus.name} · ${p.apiFormat.name}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (p.apiKeyPageUrl.startsWith("https://")) {
+                IconButton(onClick = { onOpenUrl(p.apiKeyPageUrl) }, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                }
+            }
+            TextButton(onClick = onAddKey) {
+                Text(AppStrings.get(lang, "ai_add_key"))
+            }
+            if (onDeleteCustom != null) {
+                IconButton(onClick = onDeleteCustom, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.Delete, contentDescription = AppStrings.get(lang, "delete"), tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
                 }
             }
         }
     }
+}
+
+@Composable
+private fun ModelDetailsDialog(
+    bundle: AiProviderBundle,
+    model: AiModelEntity,
+    eval: ModelPolicyEvaluation,
+    lang: AppLanguage,
+    isBusy: Boolean,
+    onAskModelNow: () -> Unit,
+    onEditPricing: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val profile = remember(model.capabilityTestSummary) {
+        ModelRegistrationProfileCodec.decode(model.capabilityTestSummary)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text(model.displayName, style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "${bundle.provider.displayName} · ${model.modelId}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Layer 1: Authoritative API & Account Billing/Quota Truth
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = AppStrings.get(lang, "ai_details_api_truth_title"),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text("Status: ${statusLabel(eval.status)} (${eval.intelligenceState.name})", style = MaterialTheme.typography.bodySmall)
+                        Text("Pricing: ${eval.publicPricing.formatSummary()} · Free Tier: ${eval.freeTierAvailability.name}", style = MaterialTheme.typography.bodySmall)
+                        Text("Quota: ${eval.remainingQuotaSummary}", style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            text = "Context: ${model.contextWindow?.let { "${it / 1000}k" } ?: "UNKNOWN"} · Latency: ${eval.avgLatencyMs?.let { "${it}ms" } ?: "—"} · OK/Fail: ${eval.successCount}/${eval.failureCount}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (eval.lastErrorCategory.isNotBlank()) {
+                            Text(
+                                text = "Last Error: ${eval.lastErrorCategory} — ${model.statusReason.ifBlank { eval.explanation }}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+
+                // Layer 2: Model Self-Reported Profile (always clearly labeled separate from billing truth)
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = AppStrings.get(lang, "ai_details_self_report_title"),
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.tertiary
+                        )
+                        if (profile != null) {
+                            if (profile.selfReportedName.isNotBlank()) {
+                                Text("Self Name: ${profile.selfReportedName}", style = MaterialTheme.typography.bodySmall)
+                            }
+                            if (profile.bestFor.isNotBlank()) {
+                                Text("Best For: ${profile.bestFor}", style = MaterialTheme.typography.bodySmall)
+                            }
+                            Text(
+                                text = "Marathi: ${when (profile.marathiSupported) { true -> "Yes"; false -> "Limited"; null -> "Not reported" }} · System Prompt: ${if (profile.systemInstructionSupported) "Native" else "Inline Fallback"}",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            if (profile.note.isNotBlank()) {
+                                Text(
+                                    text = "Note: ${profile.note}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = AppStrings.get(lang, "ai_details_not_asked_yet"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Text(
+                            text = AppStrings.get(lang, "ai_details_disclaimer"),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = onEditPricing) {
+                    Text(AppStrings.get(lang, "ai_update_pricing"))
+                }
+                if (bundle.activeKeyCount > 0) {
+                    Button(onClick = onAskModelNow, enabled = !isBusy) {
+                        if (isBusy) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        Text(AppStrings.get(lang, "ai_ask_model_now_btn"))
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(AppStrings.get(lang, "dismiss"))
+            }
+        }
+    )
+}
+
+private fun errorBucketLabel(lang: AppLanguage, bucket: ModelErrorBucket): String = when (bucket) {
+    ModelErrorBucket.MODEL_RETIRED -> AppStrings.get(lang, "ai_err_bucket_retired")
+    ModelErrorBucket.MODEL_ACCESS_DENIED -> AppStrings.get(lang, "ai_err_bucket_access_denied")
+    ModelErrorBucket.RATE_LIMIT_429 -> AppStrings.get(lang, "ai_err_bucket_rate_limit")
+    ModelErrorBucket.UNSUPPORTED_FORMAT -> AppStrings.get(lang, "ai_err_bucket_unsupported_format")
+    ModelErrorBucket.INVALID_CREDENTIALS -> AppStrings.get(lang, "ai_err_bucket_invalid_key")
+    ModelErrorBucket.NON_CHAT -> AppStrings.get(lang, "ai_err_bucket_non_chat")
+    ModelErrorBucket.PROVIDER_OUTAGE -> AppStrings.get(lang, "ai_err_bucket_outage")
+    ModelErrorBucket.PAID_APPROVAL_REQUIRED -> AppStrings.get(lang, "ai_err_bucket_paid_required")
+    ModelErrorBucket.OTHER_ERROR -> AppStrings.get(lang, "ai_err_bucket_other")
 }
 
 private fun fallbackPolicyEvaluation(model: AiModelEntity): ModelPolicyEvaluation =

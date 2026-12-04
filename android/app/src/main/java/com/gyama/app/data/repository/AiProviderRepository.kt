@@ -22,6 +22,9 @@ import com.gyama.app.core.ai.ModelCapabilityTestResult
 import com.gyama.app.core.ai.ModelIntelligenceState
 import com.gyama.app.core.ai.ModelPolicyEngine
 import com.gyama.app.core.ai.ModelPolicyEvaluation
+import com.gyama.app.core.ai.ModelRegistrationProfileCodec
+import com.gyama.app.core.ai.OnboardingProgressState
+import com.gyama.app.core.ai.OnboardingStage
 import com.gyama.app.core.ai.ProviderAdapterRegistry
 import com.gyama.app.core.ai.ProviderHealthStatus
 import com.gyama.app.core.ai.ProviderIdentifier
@@ -133,6 +136,38 @@ data class AiProviderBundle(
         } ?: if (provider.freeTierStatus == FreeTierStatus.PAID_ONLY) CostClassification.PAID_ONLY
         else CostClassification.UNKNOWN_COST
 
+    val workingModels: List<AiModelEntity>
+        get() = models.filter { m ->
+            m.isEnabled && m.isChatCapable &&
+                modelEvaluations[m.modelId]?.intelligenceState == ModelIntelligenceState.ACTIVE
+        }.sortedWith(
+            compareByDescending<AiModelEntity> { it.isDefault }
+                .thenBy { it.avgLatencyMs ?: Long.MAX_VALUE }
+                .thenBy { it.displayName }
+        )
+
+    val uncheckedFreeModels: List<AiModelEntity>
+        get() = models.filter { m ->
+            val eval = modelEvaluations[m.modelId]
+            m.isEnabled && m.isChatCapable &&
+                eval != null &&
+                eval.intelligenceState == ModelIntelligenceState.CHECKING &&
+                (eval.status == ModelAvailabilityStatus.READY_FREE_QUOTA ||
+                    eval.status == ModelAvailabilityStatus.READY_SUBSCRIPTION ||
+                    eval.status == ModelAvailabilityStatus.READY_CREDITS)
+        }.sortedWith(
+            compareByDescending<AiModelEntity> { it.isDefault }
+                .thenByDescending { it.isFreeVerified }
+                .thenBy { it.displayName }
+        )
+
+    val rejectedModels: List<AiModelEntity>
+        get() {
+            val workingIds = workingModels.map { it.modelId }.toSet()
+            val uncheckedIds = uncheckedFreeModels.map { it.modelId }.toSet()
+            return models.filter { it.modelId !in workingIds && it.modelId !in uncheckedIds }
+        }
+
     val isReadyForRequests: Boolean
         get() = isSecureStorageAvailable &&
             provider.isEnabled &&
@@ -162,7 +197,21 @@ data class UniversalKeyOnboardingResult(
     val keyEntity: AiApiKeyEntity,
     val healthCheck: HealthCheckResult,
     val discoveredModelsCount: Int,
-    val identificationReason: String
+    val identificationReason: String,
+    val passedModelsCount: Int = 0,
+    val failedModelsCount: Int = 0,
+    val remainingUncheckedFreeCount: Int = 0
+)
+
+data class BatchVerificationSummary(
+    val providerId: String,
+    val providerName: String,
+    val totalChecked: Int,
+    val passedCount: Int,
+    val failedCount: Int,
+    val remainingUncheckedFree: Int,
+    val errorBreakdown: Map<String, Int> = emptyMap(),
+    val lastHealthCheck: HealthCheckResult? = null
 )
 
 class AiProviderRepository(
@@ -284,12 +333,16 @@ class AiProviderRepository(
     /**
      * Universal One-Key Onboarding:
      * Identifies provider from API key pattern, saves encrypted key, runs non-billable connection test,
-     * discovers models automatically, and evaluates every model independently.
+     * discovers models automatically, and probes up to [maxFreeProbeCount] top verified-free chat models
+     * with a compact structured registration prompt so working (PASS) models are registered cleanly
+     * and failing models are separated by exact error category.
      */
     suspend fun submitUniversalApiKey(
         rawSecret: String,
         nickname: String = "",
-        explicitProviderId: String? = null
+        explicitProviderId: String? = null,
+        maxFreeProbeCount: Int = 1,
+        onProgress: (OnboardingProgressState) -> Unit = {}
     ): Result<UniversalKeyOnboardingResult> {
         if (!apiKeyManager.isSecureStorageAvailable()) {
             return Result.failure(IllegalStateException("err_secure_storage_unavailable"))
@@ -298,6 +351,13 @@ class AiProviderRepository(
         if (cleanSecret.length < 8) {
             return Result.failure(IllegalArgumentException("err_api_key_invalid"))
         }
+
+        onProgress(
+            OnboardingProgressState(
+                stage = OnboardingStage.VALIDATING_KEY,
+                statusNote = "Detecting provider & validating API key..."
+            )
+        )
 
         seedBuiltInCatalogIfNeeded()
 
@@ -317,6 +377,7 @@ class AiProviderRepository(
         }
 
         if (candidates.isEmpty()) {
+            onProgress(OnboardingProgressState(stage = OnboardingStage.FAILED, statusNote = "Could not identify AI provider."))
             return Result.failure(IllegalArgumentException("Could not identify AI provider from key."))
         }
 
@@ -343,6 +404,14 @@ class AiProviderRepository(
             providerDao.updateProvider(provider.copy(isEnabled = true))
         }
 
+        onProgress(
+            OnboardingProgressState(
+                stage = OnboardingStage.VALIDATING_KEY,
+                providerName = provider.displayName,
+                statusNote = "Saving encrypted key & testing ${provider.displayName}..."
+            )
+        )
+
         val keyLabel = nickname.trim().ifEmpty { "${provider.displayName} Key" }
         val keyEntity = addApiKey(provider.id, keyLabel, cleanSecret, autoVerify = false)
             .getOrElse { return Result.failure(it) }
@@ -352,32 +421,75 @@ class AiProviderRepository(
         if ((healthCheck.credentialsAccepted || healthCheck.status == ProviderHealthStatus.CONNECTED) &&
             provider.supportsModelDiscovery
         ) {
+            onProgress(
+                OnboardingProgressState(
+                    stage = OnboardingStage.DISCOVERING_MODELS,
+                    providerName = provider.displayName,
+                    statusNote = "Fetching live /models catalog from ${provider.displayName}..."
+                )
+            )
             discoveredCount = discoverModelsForProvider(provider.id).getOrDefault(0)
         } else {
             reclassifyProviderModels(provider.id)
         }
 
-        // Controlled one-shot live inference probe on the top verified-free model when credentials are accepted
+        var passedCount = 0
+        var failedCount = 0
+        var remainingUnchecked = 0
+
+        // Controlled zero-cost live inference probe batch on top verified-free chat models
         if (healthCheck.credentialsAccepted || healthCheck.status == ProviderHealthStatus.CONNECTED) {
             val latestProvider = providerDao.getProviderById(provider.id) ?: provider
             if (latestProvider.freeTierStatus == FreeTierStatus.FREE_VERIFIED ||
                 latestProvider.freeTierStatus == FreeTierStatus.FREE_LIMITED
             ) {
-                val probe = verifyTopFreeModelOnce(latestProvider.id)
+                val batch = verifyFreeModelsBatch(
+                    providerId = latestProvider.id,
+                    maxCount = maxFreeProbeCount.coerceAtLeast(1),
+                    includeAlreadyChecked = false,
+                    onProgress = onProgress
+                )
+                passedCount = batch.passedCount
+                failedCount = batch.failedCount
+                remainingUnchecked = batch.remainingUncheckedFree
+
+                val probe = batch.lastHealthCheck
                 if (probe != null) {
-                    healthCheck = if (probe.inferenceSucceeded) {
-                        probe
+                    healthCheck = if (passedCount > 0) {
+                        probe.copy(
+                            status = ProviderHealthStatus.CONNECTED,
+                            credentialsAccepted = true,
+                            modelDiscoverySucceeded = healthCheck.modelDiscoverySucceeded,
+                            inferenceSucceeded = true,
+                            message = "$passedCount working free model(s) verified, $failedCount separated by error."
+                        )
                     } else {
                         probe.copy(
                             status = if (probe.status == ProviderHealthStatus.INVALID_KEY) ProviderHealthStatus.INVALID_KEY else ProviderHealthStatus.CONNECTED,
                             credentialsAccepted = probe.status != ProviderHealthStatus.INVALID_KEY,
                             modelDiscoverySucceeded = healthCheck.modelDiscoverySucceeded,
-                            message = "/models reachable (HTTP ${healthCheck.httpCode ?: 200}); top free model probe: ${probe.message}"
+                            message = "/models reachable (HTTP ${healthCheck.httpCode ?: 200}); free model probe: ${probe.message}"
                         )
                     }
                 }
             }
         }
+
+        onProgress(
+            OnboardingProgressState(
+                stage = if (healthCheck.credentialsAccepted || healthCheck.status == ProviderHealthStatus.CONNECTED) {
+                    OnboardingStage.COMPLETED
+                } else {
+                    OnboardingStage.FAILED
+                },
+                providerName = provider.displayName,
+                totalCandidates = passedCount + failedCount,
+                checkedCount = passedCount + failedCount,
+                passedCount = passedCount,
+                failedCount = failedCount,
+                statusNote = healthCheck.message
+            )
+        )
 
         return Result.success(
             UniversalKeyOnboardingResult(
@@ -386,48 +498,166 @@ class AiProviderRepository(
                 keyEntity = keyDao.getKeyById(keyEntity.id) ?: keyEntity,
                 healthCheck = healthCheck,
                 discoveredModelsCount = discoveredCount,
-                identificationReason = chosenCandidate.reason
+                identificationReason = chosenCandidate.reason,
+                passedModelsCount = passedCount,
+                failedModelsCount = failedCount,
+                remainingUncheckedFreeCount = remainingUnchecked
             )
         )
     }
 
     /**
-     * Runs ONE minimal (~8-token) controlled inference probe on the top eligible free-tier model
-     * without iterating over all models or running any billable calls.
+     * Bounded zero-cost verification batch over top eligible free-tier chat models.
+     * Never probes paid or unknown-cost models. Separates PASS models (ACTIVE + registration profile)
+     * from FAIL models (disabled/marked by exact error category) and promotes a verified PASS model as default.
      */
-    private suspend fun verifyTopFreeModelOnce(providerId: String): HealthCheckResult? {
-        val provider = providerDao.getProviderById(providerId) ?: return null
+    suspend fun verifyFreeModelsBatch(
+        providerId: String,
+        maxCount: Int = DEFAULT_ONBOARDING_BATCH_PROBE_LIMIT,
+        includeAlreadyChecked: Boolean = false,
+        onProgress: (OnboardingProgressState) -> Unit = {}
+    ): BatchVerificationSummary {
+        val provider = providerDao.getProviderById(providerId)
+            ?: return BatchVerificationSummary(providerId, providerId, 0, 0, 0, 0)
         if (provider.freeTierStatus != FreeTierStatus.FREE_VERIFIED &&
             provider.freeTierStatus != FreeTierStatus.FREE_LIMITED
         ) {
-            return null
+            return BatchVerificationSummary(providerId, provider.displayName, 0, 0, 0, 0)
         }
+
         val ents = entitlementDao.getEntitlementsForProvider(providerId)
         val usages = quotaUsageDao.getQuotaUsageForProvider(providerId)
         val now = System.currentTimeMillis()
-        val candidateModel = modelDao.getModelsForProvider(providerId)
+        val allEligible = modelDao.getModelsForProvider(providerId)
             .filter { it.isEnabled && it.isChatCapable }
             .filter { m ->
                 val eval = ModelPolicyEngine.evaluateModel(provider, m, ents, usages, hasValidKey = true, nowMillis = now)
                 !eval.isBillable &&
                     eval.eligibleForAutoRouting &&
                     eval.status == ModelAvailabilityStatus.READY_FREE_QUOTA &&
-                    quotaManager.canFinishWithinQuota(provider, m, usages, 8, now)
+                    quotaManager.canFinishWithinQuota(provider, m, usages, 64, now)
+            }
+            .filter { m ->
+                if (includeAlreadyChecked) {
+                    true
+                } else {
+                    val lastProbe = m.lastSuccessfulInferenceAt
+                    lastProbe == null || (now - lastProbe >= ONBOARDING_PROBE_COOLDOWN_MS)
+                }
             }
             .sortedWith(
                 compareByDescending<AiModelEntity> { it.isDefault }
                     .thenByDescending { it.isFreeVerified }
-                    .thenByDescending { it.modelId.contains("gpt-oss-120b", ignoreCase = true) }
+                    .thenByDescending { priorityModelBoost(it.modelId) }
                     .thenBy { it.displayName }
             )
-            .firstOrNull() ?: return null
 
-        // Cooldown guard: avoid re-probing if recently verified via live inference
-        val lastProbe = candidateModel.lastSuccessfulInferenceAt
-        if (lastProbe != null && now - lastProbe < ONBOARDING_PROBE_COOLDOWN_MS) {
-            return null
+        val candidates = allEligible.take(maxCount.coerceAtLeast(1))
+        if (candidates.isEmpty()) {
+            return BatchVerificationSummary(providerId, provider.displayName, 0, 0, 0, 0)
         }
-        return runFreeInferenceProbe(provider, candidateModel)
+
+        var passed = 0
+        var failed = 0
+        var checked = 0
+        var lastCheck: HealthCheckResult? = null
+        val errorCounts = linkedMapOf<String, Int>()
+
+        for (candidate in candidates) {
+            onProgress(
+                OnboardingProgressState(
+                    stage = OnboardingStage.PROBING_FREE_MODELS,
+                    providerName = provider.displayName,
+                    totalCandidates = candidates.size,
+                    checkedCount = checked,
+                    passedCount = passed,
+                    failedCount = failed,
+                    currentModelId = candidate.modelId,
+                    statusNote = "Testing ${checked + 1}/${candidates.size}: ${candidate.modelId}"
+                )
+            )
+            val latestProvider = providerDao.getProviderById(providerId) ?: provider
+            val probe = runFreeInferenceProbe(latestProvider, candidate)
+            lastCheck = probe
+            checked++
+            if (probe.inferenceSucceeded) {
+                passed++
+            } else {
+                failed++
+                val errCat = AdapterCommon.classifyErrorCategory(probe.status, probe.httpCode, probe.message)
+                errorCounts[errCat] = (errorCounts[errCat] ?: 0) + 1
+                // Stop batch early only for true account-wide blocks
+                if (probe.status == ProviderHealthStatus.INVALID_KEY ||
+                    probe.status == ProviderHealthStatus.QUOTA_EXHAUSTED
+                ) {
+                    break
+                }
+            }
+        }
+
+        onProgress(
+            OnboardingProgressState(
+                stage = OnboardingStage.SORTING_RESULTS,
+                providerName = provider.displayName,
+                totalCandidates = candidates.size,
+                checkedCount = checked,
+                passedCount = passed,
+                failedCount = failed,
+                statusNote = "Organizing $passed working & $failed rejected model(s)..."
+            )
+        )
+
+        // Ensure a verified PASS model is set as provider default if current default failed or isn't verified
+        val updatedModels = modelDao.getModelsForProvider(providerId)
+        val passModels = updatedModels.filter {
+            it.isEnabled && it.isChatCapable && it.lastSuccessfulInferenceAt != null &&
+                it.lastTestStatus == ProviderHealthStatus.CONNECTED
+        }
+        val currentDefaultPasses = passModels.any { it.isDefault }
+        if (passModels.isNotEmpty() && !currentDefaultPasses) {
+            val bestPass = passModels.sortedWith(
+                compareByDescending<AiModelEntity> { it.isFreeVerified }
+                    .thenBy { it.avgLatencyMs ?: Long.MAX_VALUE }
+                    .thenBy { it.displayName }
+            ).first()
+            setDefaultModel(bestPass)
+        }
+
+        val postEnts = entitlementDao.getEntitlementsForProvider(providerId)
+        val postUsages = quotaUsageDao.getQuotaUsageForProvider(providerId)
+        val postNow = System.currentTimeMillis()
+        val postProvider = providerDao.getProviderById(providerId) ?: provider
+        val remainingUnchecked = modelDao.getModelsForProvider(providerId).count { m ->
+            m.isEnabled && m.isChatCapable && m.lastSuccessfulInferenceAt == null &&
+                ModelPolicyEngine.evaluateModel(postProvider, m, postEnts, postUsages, hasValidKey = true, nowMillis = postNow)
+                    .let { it.status == ModelAvailabilityStatus.READY_FREE_QUOTA && it.intelligenceState == ModelIntelligenceState.CHECKING }
+        }
+
+        return BatchVerificationSummary(
+            providerId = providerId,
+            providerName = postProvider.displayName,
+            totalChecked = checked,
+            passedCount = passed,
+            failedCount = failed,
+            remainingUncheckedFree = remainingUnchecked,
+            errorBreakdown = errorCounts,
+            lastHealthCheck = lastCheck
+        )
+    }
+
+    private fun priorityModelBoost(modelId: String): Int {
+        val id = modelId.lowercase()
+        return when {
+            id.contains("gpt-oss-120b") -> 10
+            id.contains("gemini-2.5-flash") && !id.contains("lite") -> 9
+            id.contains("llama-3.3-70b") -> 8
+            id.contains("gemini-2.5-flash-lite") -> 7
+            id.contains("gemini-2.0-flash") -> 6
+            id.contains("qwen") -> 5
+            id.contains("llama-3.1-8b") -> 4
+            id.contains("gemma") -> 3
+            else -> 0
+        }
     }
 
     suspend fun addCustomProvider(input: CustomProviderInput): Result<String> {
@@ -930,7 +1160,7 @@ class AiProviderRepository(
         val adapter = adapterRegistry.adapterFor(provider.apiFormat)
         val startedNs = System.nanoTime()
         val result = adapter.testFreeInference(provider, secret, freeModel)
-        val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+        val elapsedMs = result.latencyMs ?: ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
         val now = System.currentTimeMillis()
         val safeMsg = ApiKeyManager.redactSecrets(result.message, secret)
 
@@ -945,12 +1175,19 @@ class AiProviderRepository(
                 },
                 providerReportedQuota = result.quotaHeader ?: provider.providerReportedQuota,
                 lastSuccessAt = if (result.inferenceSucceeded) now else provider.lastSuccessAt,
-                lastError = if (result.inferenceSucceeded) null else safeMsg,
+                lastError = if (result.inferenceSucceeded) null else if (isProviderWideFailure) safeMsg else provider.lastError,
                 quotaResetAt = result.parsedQuota?.resetAtMillis ?: provider.quotaResetAt
             )
         )
 
         val errCategory = if (result.inferenceSucceeded) "" else AdapterCommon.classifyErrorCategory(result.status, result.httpCode, safeMsg)
+        val permanentlyRejected = !result.inferenceSucceeded && (
+            result.status == ProviderHealthStatus.MODEL_UNAVAILABLE ||
+                errCategory == "MODEL_ACCESS_DENIED" ||
+                errCategory == "MODEL_RETIRED" ||
+                errCategory == "MODEL_UNAVAILABLE" ||
+                errCategory == "UNSUPPORTED_FORMAT"
+            )
         val newSuccess = if (result.inferenceSucceeded) freeModel.successCount + 1 else freeModel.successCount
         val newFailure = if (result.inferenceSucceeded) freeModel.failureCount else freeModel.failureCount + 1
         val newAvgLatency = if (result.inferenceSucceeded) {
@@ -958,21 +1195,33 @@ class AiProviderRepository(
         } else {
             freeModel.avgLatencyMs
         }
+        val capSummary = if (result.inferenceSucceeded) {
+            result.registrationProfile?.let { ModelRegistrationProfileCodec.encode(it) }
+                ?: "Text:OK (${elapsedMs}ms)"
+        } else {
+            "Text:FAIL ($errCategory)"
+        }
 
         modelDao.updateModel(
             freeModel.copy(
+                isEnabled = if (permanentlyRejected) false else freeModel.isEnabled,
                 lastTestStatus = if (result.inferenceSucceeded) ProviderHealthStatus.CONNECTED else result.status,
                 lastVerifiedAt = now,
                 lastCheckedAt = now,
                 lastSuccessfulInferenceAt = if (result.inferenceSucceeded) now else freeModel.lastSuccessfulInferenceAt,
                 lastErrorCategory = errCategory,
-                retryEligible = result.status != ProviderHealthStatus.MODEL_UNAVAILABLE && result.status != ProviderHealthStatus.INVALID_KEY,
+                retryEligible = result.inferenceSucceeded || (!permanentlyRejected && result.status != ProviderHealthStatus.INVALID_KEY),
                 successCount = newSuccess,
                 failureCount = newFailure,
                 avgLatencyMs = newAvgLatency,
                 lastLatencyMs = if (result.inferenceSucceeded) elapsedMs else freeModel.lastLatencyMs,
-                accountAccessStatus = if (result.inferenceSucceeded) "ACCESSIBLE" else freeModel.accountAccessStatus,
-                capabilityTestSummary = if (result.inferenceSucceeded) "Text:OK (${elapsedMs}ms)" else "Text:FAIL (${errCategory})"
+                accountAccessStatus = when {
+                    result.inferenceSucceeded -> "ACCESSIBLE"
+                    permanentlyRejected -> "UNAVAILABLE"
+                    else -> freeModel.accountAccessStatus
+                },
+                statusReason = if (result.inferenceSucceeded) freeModel.statusReason else safeMsg,
+                capabilityTestSummary = capSummary
             )
         )
         if (!result.inferenceSucceeded) {
@@ -988,13 +1237,25 @@ class AiProviderRepository(
             )
         }
         reclassifyProviderModels(provider.id)
-        return result.copy(message = safeMsg)
+        return result.copy(message = safeMsg, latencyMs = elapsedMs)
     }
+
+    suspend fun inspectModelDetails(
+        providerId: String,
+        model: AiModelEntity,
+        allowBillableExecution: Boolean = false
+    ): ModelCapabilityTestResult = testSingleModel(
+        providerId = providerId,
+        model = model,
+        allowBillableExecution = allowBillableExecution,
+        testJsonCapability = false
+    )
 
     suspend fun testSingleModel(
         providerId: String,
         model: AiModelEntity,
-        allowBillableExecution: Boolean = false
+        allowBillableExecution: Boolean = false,
+        testJsonCapability: Boolean = model.supportsJsonMode
     ): ModelCapabilityTestResult {
         if (!apiKeyManager.isSecureStorageAvailable()) {
             return ModelCapabilityTestResult(
@@ -1023,25 +1284,47 @@ class AiProviderRepository(
             model = model,
             policyEvaluation = eval,
             allowBillableExecution = allowBillableExecution,
-            testJsonCapability = model.supportsJsonMode
+            testJsonCapability = testJsonCapability
         )
-        val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
+        val elapsedMs = testRes.latencyMs ?: ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
         val now = System.currentTimeMillis()
+        val safeMsg = ApiKeyManager.redactSecrets(testRes.healthResult.message, secret)
         val errCategory = if (testRes.basicTextSucceeded) {
             ""
         } else {
             AdapterCommon.classifyErrorCategory(
                 testRes.healthResult.status,
                 testRes.healthResult.httpCode,
-                testRes.healthResult.message
+                safeMsg
             )
         }
-        val capSummary = buildString {
-            append(if (testRes.basicTextSucceeded) "Text:OK (${elapsedMs}ms)" else "Text:FAIL")
-            testRes.jsonModeSupported?.let { append(if (it) " · JSON:OK" else " · JSON:UNSUPPORTED") }
+        val permanentlyRejected = !testRes.basicTextSucceeded && (
+            testRes.healthResult.status == ProviderHealthStatus.MODEL_UNAVAILABLE ||
+                errCategory == "MODEL_ACCESS_DENIED" ||
+                errCategory == "MODEL_RETIRED" ||
+                errCategory == "MODEL_UNAVAILABLE" ||
+                errCategory == "UNSUPPORTED_FORMAT"
+            )
+        val capSummary = if (testRes.basicTextSucceeded) {
+            testRes.registrationProfile?.let { ModelRegistrationProfileCodec.encode(it) }
+                ?: buildString {
+                    append("Text:OK (${elapsedMs}ms)")
+                    testRes.jsonModeSupported?.let { append(if (it) " · JSON:OK" else " · JSON:UNSUPPORTED") }
+                }
+        } else {
+            "Text:FAIL ($errCategory)"
+        }
+        if (testRes.healthResult.quotaHeader != null || testRes.healthResult.parsedQuota != null) {
+            providerDao.updateProvider(
+                provider.copy(
+                    providerReportedQuota = testRes.healthResult.quotaHeader ?: provider.providerReportedQuota,
+                    quotaResetAt = testRes.healthResult.parsedQuota?.resetAtMillis ?: provider.quotaResetAt
+                )
+            )
         }
         modelDao.updateModel(
             model.copy(
+                isEnabled = if (testRes.basicTextSucceeded) true else if (permanentlyRejected) false else model.isEnabled,
                 supportsJsonMode = testRes.jsonModeSupported ?: model.supportsJsonMode,
                 lastTestStatus = if (testRes.basicTextSucceeded) ProviderHealthStatus.CONNECTED else testRes.healthResult.status,
                 lastVerifiedAt = now,
@@ -1049,8 +1332,7 @@ class AiProviderRepository(
                 lastSuccessfulInferenceAt = if (testRes.basicTextSucceeded) now else model.lastSuccessfulInferenceAt,
                 lastErrorCategory = errCategory,
                 retryEligible = testRes.basicTextSucceeded ||
-                    (testRes.healthResult.status != ProviderHealthStatus.MODEL_UNAVAILABLE &&
-                        testRes.healthResult.status != ProviderHealthStatus.INVALID_KEY),
+                    (!permanentlyRejected && testRes.healthResult.status != ProviderHealthStatus.INVALID_KEY),
                 successCount = if (testRes.basicTextSucceeded) model.successCount + 1 else model.successCount,
                 failureCount = if (testRes.basicTextSucceeded) model.failureCount else model.failureCount + 1,
                 avgLatencyMs = if (testRes.basicTextSucceeded) {
@@ -1060,11 +1342,19 @@ class AiProviderRepository(
                 },
                 lastLatencyMs = if (testRes.basicTextSucceeded) elapsedMs else model.lastLatencyMs,
                 capabilityTestSummary = capSummary,
-                accountAccessStatus = if (testRes.basicTextSucceeded) "ACCESSIBLE" else model.accountAccessStatus
+                statusReason = if (testRes.basicTextSucceeded) model.statusReason else safeMsg,
+                accountAccessStatus = when {
+                    testRes.basicTextSucceeded -> "ACCESSIBLE"
+                    permanentlyRejected -> "UNAVAILABLE"
+                    else -> model.accountAccessStatus
+                }
             )
         )
         reclassifyProviderModels(providerId)
-        return testRes
+        return testRes.copy(
+            healthResult = testRes.healthResult.copy(message = safeMsg, latencyMs = elapsedMs),
+            latencyMs = elapsedMs
+        )
     }
 
     /**
@@ -1347,6 +1637,14 @@ class AiProviderRepository(
                         lastError = null
                     )
                 )
+                val updatedSummary = if (!outcome.response.systemInstructionSupported) {
+                    ModelRegistrationProfileCodec.withSystemInstructionSupported(
+                        outcome.usedModel.capabilityTestSummary,
+                        supported = false
+                    )
+                } else {
+                    outcome.usedModel.capabilityTestSummary
+                }
                 modelDao.updateModel(
                     outcome.usedModel.copy(
                         lastTestStatus = ProviderHealthStatus.CONNECTED,
@@ -1360,7 +1658,8 @@ class AiProviderRepository(
                         successCount = outcome.usedModel.successCount + 1,
                         avgLatencyMs = latency?.let { computeRollingLatency(outcome.usedModel.avgLatencyMs, outcome.usedModel.successCount, it) }
                             ?: outcome.usedModel.avgLatencyMs,
-                        lastLatencyMs = latency ?: outcome.usedModel.lastLatencyMs
+                        lastLatencyMs = latency ?: outcome.usedModel.lastLatencyMs,
+                        capabilityTestSummary = updatedSummary
                     )
                 )
                 quotaManager.recordSuccess(
@@ -1449,9 +1748,12 @@ class AiProviderRepository(
         modelDao.findByProviderAndModelId(fail.providerId, fail.modelId)?.let { m ->
             val permanentlyBlockedModel = fail.status == ProviderHealthStatus.MODEL_UNAVAILABLE ||
                 fail.errorCategory == "MODEL_UNAVAILABLE" ||
-                fail.errorCategory == "MODEL_RETIRED"
+                fail.errorCategory == "MODEL_ACCESS_DENIED" ||
+                fail.errorCategory == "MODEL_RETIRED" ||
+                fail.errorCategory == "UNSUPPORTED_FORMAT"
             modelDao.updateModel(
                 m.copy(
+                    isEnabled = if (permanentlyBlockedModel) false else m.isEnabled,
                     lastTestStatus = if (fail.errorCategory == "UNSUPPORTED_CAPABILITY") m.lastTestStatus else fail.status,
                     lastCheckedAt = now,
                     lastErrorCategory = fail.errorCategory,
@@ -1469,8 +1771,12 @@ class AiProviderRepository(
                 fail.status == ProviderHealthStatus.QUOTA_EXHAUSTED ||
                 (fail.status == ProviderHealthStatus.RATE_LIMITED &&
                     (fail.parsedQuota?.retryAfterSeconds != null || fail.parsedQuota?.remainingRequests == 0))
+            val isPerModelOnlyFailure = fail.status == ProviderHealthStatus.MODEL_UNAVAILABLE ||
+                fail.errorCategory == "MODEL_ACCESS_DENIED" ||
+                fail.errorCategory == "MODEL_RETIRED" ||
+                fail.errorCategory == "UNSUPPORTED_FORMAT"
             val shouldUpdateProviderHealth = accountWideLimit ||
-                (escalateProviderHealth && fail.status != ProviderHealthStatus.MODEL_UNAVAILABLE)
+                (escalateProviderHealth && !isPerModelOnlyFailure)
 
             providerDao.updateProvider(
                 p.copy(
@@ -1518,5 +1824,6 @@ class AiProviderRepository(
     companion object {
         const val CATALOG_REFRESH_INTERVAL_MS = 6L * 60L * 60L * 1000L // 6 hours
         const val ONBOARDING_PROBE_COOLDOWN_MS = 5L * 60L * 1000L // 5 minutes
+        const val DEFAULT_ONBOARDING_BATCH_PROBE_LIMIT = 8
     }
 }

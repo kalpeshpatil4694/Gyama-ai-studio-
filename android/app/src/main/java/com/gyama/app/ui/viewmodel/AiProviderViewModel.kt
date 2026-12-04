@@ -8,8 +8,12 @@ import com.gyama.app.core.ai.AiTaskType
 import com.gyama.app.core.ai.EntitlementPlanType
 import com.gyama.app.core.ai.EntitlementVerificationStatus
 import com.gyama.app.core.ai.ModelAvailabilityStatus
+import com.gyama.app.core.ai.ModelCapabilityTestResult
+import com.gyama.app.core.ai.ModelErrorBucket
+import com.gyama.app.core.ai.ModelErrorBucketClassifier
 import com.gyama.app.core.ai.ModelIntelligenceState
 import com.gyama.app.core.ai.ModelPolicyEvaluation
+import com.gyama.app.core.ai.OnboardingProgressState
 import com.gyama.app.core.ai.ProviderHealthStatus
 import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.data.local.entity.AiApiKeyEntity
@@ -72,6 +76,13 @@ data class AiActionBanner(
     val detail: String? = null
 )
 
+data class RejectedModelEntry(
+    val bundle: AiProviderBundle,
+    val model: AiModelEntity,
+    val evaluation: ModelPolicyEvaluation,
+    val bucket: ModelErrorBucket
+)
+
 data class AiProviderUiState(
     val providers: List<AiProviderBundle> = emptyList(),
     val chatMessages: List<AiChatMessageEntity> = emptyList(),
@@ -83,11 +94,18 @@ data class AiProviderUiState(
     val isSendingPrompt: Boolean = false,
     val busyProviderId: String? = null,
     val isOnboardingKey: Boolean = false,
+    val onboardingProgress: OnboardingProgressState? = null,
     val isSecureStorageAvailable: Boolean = true,
     val actionBanner: AiActionBanner? = null
 ) {
     val readyProviders: List<AiProviderBundle>
         get() = providers.filter { it.isReadyForRequests }
+
+    val connectedProviders: List<AiProviderBundle>
+        get() = providers.filter { it.activeKeyCount > 0 || it.keys.isNotEmpty() }
+
+    val unconfiguredProviders: List<AiProviderBundle>
+        get() = providers.filter { it.activeKeyCount == 0 && it.keys.isEmpty() }
 
     val connectedProviderCount: Int
         get() = providers.count { it.effectiveHealthStatus == ProviderHealthStatus.CONNECTED }
@@ -103,6 +121,28 @@ data class AiProviderUiState(
 
     val activeInferenceCount: Int
         get() = providers.sumOf { it.activeInferenceModelCount }
+
+    val totalWorkingModelsCount: Int
+        get() = connectedProviders.sumOf { it.workingModels.size }
+
+    val totalUncheckedFreeModelsCount: Int
+        get() = connectedProviders.sumOf { it.uncheckedFreeModels.size }
+
+    val totalRejectedModelsCount: Int
+        get() = connectedProviders.sumOf { it.rejectedModels.size }
+
+    val rejectedModelsByBucket: Map<ModelErrorBucket, List<RejectedModelEntry>>
+        get() = connectedProviders.flatMap { bundle ->
+            bundle.rejectedModels.mapNotNull { model ->
+                val eval = bundle.modelEvaluations[model.modelId] ?: return@mapNotNull null
+                RejectedModelEntry(
+                    bundle = bundle,
+                    model = model,
+                    evaluation = eval,
+                    bucket = ModelErrorBucketClassifier.classify(model, eval)
+                )
+            }
+        }.groupBy { it.bucket }
 
     val checkingModelCount: Int
         get() = providers.sumOf { it.checkingModelCount }
@@ -134,7 +174,7 @@ data class AiProviderUiState(
         get() = if (preferredProviderId != null) {
             readyProviders.firstOrNull { it.provider.id == preferredProviderId }
         } else {
-            readyProviders.firstOrNull()
+            readyProviders.firstOrNull { it.workingModels.isNotEmpty() } ?: readyProviders.firstOrNull()
         }
 }
 
@@ -149,6 +189,7 @@ class AiProviderViewModel(
     private val _isSending = MutableStateFlow(false)
     private val _busyProviderId = MutableStateFlow<String?>(null)
     private val _isOnboardingKey = MutableStateFlow(false)
+    private val _onboardingProgress = MutableStateFlow<OnboardingProgressState?>(null)
     private val _banner = MutableStateFlow<AiActionBanner?>(null)
 
     private val controlFlow = combine(
@@ -163,10 +204,11 @@ class AiProviderViewModel(
 
     private val metaFlow = combine(
         _isOnboardingKey,
+        _onboardingProgress,
         _banner,
         _selectedIntelligenceFilter
-    ) { onboarding, banner, filter ->
-        Triple(onboarding, banner, filter)
+    ) { onboarding, progress, banner, filter ->
+        AiMetaTransient(onboarding, progress, banner, filter)
     }
 
     val uiState: StateFlow<AiProviderUiState> = combine(
@@ -183,12 +225,13 @@ class AiProviderViewModel(
             selectedTaskType = ctrl.taskType,
             preferredProviderId = ctrl.preferredProviderId,
             preferredModelId = ctrl.preferredModelId,
-            selectedIntelligenceFilter = meta.third,
+            selectedIntelligenceFilter = meta.filter,
             isSendingPrompt = ctrl.isSending,
             busyProviderId = ctrl.busyProviderId,
-            isOnboardingKey = meta.first,
+            isOnboardingKey = meta.isOnboardingKey,
+            onboardingProgress = meta.onboardingProgress,
             isSecureStorageAvailable = repository.isSecureStorageAvailable(),
-            actionBanner = meta.second
+            actionBanner = meta.banner
         )
     }.stateIn(
         scope = viewModelScope,
@@ -240,6 +283,10 @@ class AiProviderViewModel(
         _selectedIntelligenceFilter.value = filter
     }
 
+    fun dismissOnboardingProgress() {
+        _onboardingProgress.value = null
+    }
+
     fun submitUniversalApiKey(
         rawSecret: String,
         nickname: String = "",
@@ -249,8 +296,15 @@ class AiProviderViewModel(
         if (_isOnboardingKey.value) return
         viewModelScope.launch {
             _isOnboardingKey.value = true
+            _onboardingProgress.value = null
             try {
-                val res = repository.submitUniversalApiKey(rawSecret, nickname, explicitProviderId)
+                val res = repository.submitUniversalApiKey(
+                    rawSecret = rawSecret,
+                    nickname = nickname,
+                    explicitProviderId = explicitProviderId,
+                    maxFreeProbeCount = AiProviderRepository.DEFAULT_ONBOARDING_BATCH_PROBE_LIMIT,
+                    onProgress = { progress -> _onboardingProgress.value = progress }
+                )
                 res.fold(
                     onSuccess = { outcome ->
                         val ok = outcome.healthCheck.credentialsAccepted ||
@@ -258,7 +312,7 @@ class AiProviderViewModel(
                         _banner.value = AiActionBanner(
                             isError = !ok,
                             messageKey = if (ok) "ai_universal_onboard_success" else "ai_test_failed",
-                            detail = "${outcome.providerName} · ${outcome.keyEntity.maskedHint} · +${outcome.discoveredModelsCount} models · ${outcome.healthCheck.message}"
+                            detail = "${outcome.providerName} · ${outcome.keyEntity.maskedHint} · PASS: ${outcome.passedModelsCount} · Rejected: ${outcome.failedModelsCount}"
                         )
                         onDone(outcome.providerId)
                     },
@@ -282,6 +336,77 @@ class AiProviderViewModel(
                 onDone(null)
             } finally {
                 _isOnboardingKey.value = false
+            }
+        }
+    }
+
+    fun verifyRemainingFreeModels(providerId: String) {
+        if (_busyProviderId.value != null || _isOnboardingKey.value) return
+        viewModelScope.launch {
+            _busyProviderId.value = providerId
+            try {
+                val summary = repository.verifyFreeModelsBatch(
+                    providerId = providerId,
+                    maxCount = AiProviderRepository.DEFAULT_ONBOARDING_BATCH_PROBE_LIMIT,
+                    includeAlreadyChecked = false,
+                    onProgress = { progress -> _onboardingProgress.value = progress }
+                )
+                _onboardingProgress.value = OnboardingProgressState(
+                    stage = com.gyama.app.core.ai.OnboardingStage.COMPLETED,
+                    providerName = summary.providerName,
+                    totalCandidates = summary.totalChecked,
+                    checkedCount = summary.totalChecked,
+                    passedCount = summary.passedCount,
+                    failedCount = summary.failedCount,
+                    statusNote = "PASS: ${summary.passedCount}, Rejected: ${summary.failedCount}, Unchecked: ${summary.remainingUncheckedFree}"
+                )
+                _banner.value = AiActionBanner(
+                    isError = summary.passedCount == 0 && summary.failedCount > 0,
+                    messageKey = if (summary.passedCount > 0) "ai_batch_verify_done" else "ai_inference_test_failed",
+                    detail = "${summary.providerName}: ${summary.passedCount} PASS · ${summary.failedCount} rejected"
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ex: Exception) {
+                _banner.value = AiActionBanner(
+                    isError = true,
+                    messageKey = "ai_inference_test_failed",
+                    detail = ApiKeyManager.redactSecrets(ex.message.orEmpty())
+                )
+            } finally {
+                _busyProviderId.value = null
+            }
+        }
+    }
+
+    fun inspectModelDetails(
+        providerId: String,
+        model: AiModelEntity,
+        allowBillableExecution: Boolean = false,
+        onResult: (ModelCapabilityTestResult) -> Unit = {}
+    ) {
+        if (_busyProviderId.value != null) return
+        viewModelScope.launch {
+            _busyProviderId.value = providerId
+            try {
+                val res = repository.inspectModelDetails(providerId, model, allowBillableExecution)
+                val ok = res.basicTextSucceeded
+                _banner.value = AiActionBanner(
+                    isError = !ok,
+                    messageKey = if (ok) "ai_model_details_refreshed" else "ai_inference_test_failed",
+                    detail = res.healthResult.message
+                )
+                onResult(res)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (ex: Exception) {
+                _banner.value = AiActionBanner(
+                    isError = true,
+                    messageKey = "ai_inference_test_failed",
+                    detail = ApiKeyManager.redactSecrets(ex.message.orEmpty())
+                )
+            } finally {
+                _busyProviderId.value = null
             }
         }
     }
@@ -684,6 +809,13 @@ class AiProviderViewModel(
         val preferredModelId: String?,
         val isSending: Boolean,
         val busyProviderId: String?
+    )
+
+    private data class AiMetaTransient(
+        val isOnboardingKey: Boolean,
+        val onboardingProgress: OnboardingProgressState?,
+        val banner: AiActionBanner?,
+        val filter: ModelIntelligenceFilter
     )
 
     class Factory(

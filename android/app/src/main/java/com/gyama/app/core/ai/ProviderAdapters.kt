@@ -142,7 +142,9 @@ class HttpUrlConnectionAiHttpClient(
 data class ModelCapabilityTestResult(
     val healthResult: HealthCheckResult,
     val jsonModeSupported: Boolean? = null,
-    val basicTextSucceeded: Boolean = false
+    val basicTextSucceeded: Boolean = false,
+    val registrationProfile: ModelRegistrationProfile? = null,
+    val latencyMs: Long? = null
 )
 
 interface AiProviderAdapter {
@@ -190,14 +192,25 @@ interface AiProviderAdapter {
                 basicTextSucceeded = false
             )
         }
+        val useInlineSys = ModelRegistrationProfileCodec.requiresInlineSystemPrompt(model.capabilityTestSummary)
         val res = sendChat(
             provider = provider,
             apiKey = apiKey,
             modelId = model.modelId,
-            request = AiRequest(prompt = "Reply with OK.", maxTokens = 8, allowBillableExecution = allowBillableExecution)
+            request = AiRequest(
+                prompt = AdapterCommon.REGISTRATION_PROBE_PROMPT,
+                maxTokens = 64,
+                allowBillableExecution = allowBillableExecution,
+                inlineSystemPrompt = useInlineSys
+            )
         )
         return res.fold(
             onSuccess = { resp ->
+                val profile = AdapterCommon.parseRegistrationProfile(
+                    rawText = resp.text,
+                    modelId = model.modelId,
+                    systemInstructionSupported = resp.systemInstructionSupported
+                )
                 var jsonSupported: Boolean? = null
                 if (testJsonCapability) {
                     val jsonRes = sendChat(
@@ -208,7 +221,8 @@ interface AiProviderAdapter {
                             prompt = "Return {\"ok\":true} as valid JSON.",
                             maxTokens = 24,
                             requireJsonMode = true,
-                            allowBillableExecution = allowBillableExecution
+                            allowBillableExecution = allowBillableExecution,
+                            inlineSystemPrompt = !resp.systemInstructionSupported || useInlineSys
                         )
                     )
                     jsonSupported = jsonRes.isSuccess
@@ -216,7 +230,7 @@ interface AiProviderAdapter {
                 ModelCapabilityTestResult(
                     healthResult = HealthCheckResult(
                         status = ProviderHealthStatus.CONNECTED,
-                        message = "Model '${model.modelId}' verified with minimal execution.",
+                        message = "Model '${model.modelId}' verified with registration probe.",
                         httpCode = 200,
                         quotaHeader = resp.providerQuotaHeader,
                         parsedQuota = resp.parsedQuota,
@@ -225,10 +239,16 @@ interface AiProviderAdapter {
                         apiReachable = true,
                         credentialsAccepted = true,
                         modelDiscoverySucceeded = provider.supportsModelDiscovery,
-                        inferenceSucceeded = true
+                        inferenceSucceeded = true,
+                        latencyMs = resp.latencyMs,
+                        systemInstructionSupported = resp.systemInstructionSupported,
+                        registrationProfile = profile,
+                        rawReplySnippet = resp.text.take(160)
                     ),
                     jsonModeSupported = jsonSupported,
-                    basicTextSucceeded = true
+                    basicTextSucceeded = true,
+                    registrationProfile = profile,
+                    latencyMs = resp.latencyMs
                 )
             },
             onFailure = { ex ->
@@ -400,14 +420,123 @@ object AdapterCommon {
     fun extractQuotaSummary(headers: Map<String, String>): String? =
         parseRateLimitHeaders(headers)?.summaryText
 
+    const val REGISTRATION_PROBE_PROMPT =
+        "Reply ONLY with compact JSON: {\"name\":\"short model name\",\"best_for\":\"chat/coding/reasoning/marathi\",\"marathi\":true,\"note\":\"under 10 words strength\"}"
+
+    fun isModelLevelAccessError(code: Int, lowerBody: String): Boolean {
+        if (code != 403) return false
+        val authFailureMarkers = listOf(
+            "invalid api key",
+            "invalid_api_key",
+            "api key not valid",
+            "api_key_invalid",
+            "key expired",
+            "key revoked",
+            "invalid credentials",
+            "authentication failed",
+            "unauthorized",
+            "account suspended",
+            "organization disabled"
+        )
+        if (authFailureMarkers.any { lowerBody.contains(it) }) return false
+        val modelAccessMarkers = listOf(
+            "does not exist",
+            "do not have access",
+            "not have access to it",
+            "model_not_found",
+            "decommissioned",
+            "deprecated",
+            "not available",
+            "not enabled",
+            "permission denied for model",
+            "access to model",
+            "model '"
+        )
+        return modelAccessMarkers.any { lowerBody.contains(it) } ||
+            (lowerBody.contains("model") && (lowerBody.contains("access") || lowerBody.contains("permission") || lowerBody.contains("allow")))
+    }
+
+    fun isSystemInstructionUnsupportedError(code: Int, lowerBody: String): Boolean {
+        if (code != 400) return false
+        return lowerBody.contains("developer instruction") ||
+            lowerBody.contains("system instruction") ||
+            lowerBody.contains("system_instruction") ||
+            lowerBody.contains("system role") ||
+            lowerBody.contains("system message") ||
+            (lowerBody.contains("system") && (lowerBody.contains("not enabled") || lowerBody.contains("not supported")))
+    }
+
+    fun parseRegistrationProfile(
+        rawText: String,
+        modelId: String,
+        systemInstructionSupported: Boolean = true,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ModelRegistrationProfile {
+        val cleaned = rawText
+            .replace("```json", "", ignoreCase = true)
+            .replace("```", "")
+            .trim()
+        val startIdx = cleaned.indexOf('{')
+        val endIdx = cleaned.lastIndexOf('}')
+        if (startIdx >= 0 && endIdx > startIdx) {
+            val jsonStr = cleaned.substring(startIdx, endIdx + 1)
+            val parsed = runCatching { JSONObject(jsonStr) }.getOrNull()
+            if (parsed != null) {
+                val name = parsed.optString("name", "").trim().ifBlank { modelId }
+                val bestFor = parsed.optString("best_for", "").trim()
+                    .ifBlank { parsed.optString("bestFor", "").trim() }
+                    .ifBlank { "general chat" }
+                val marathi: Boolean? = when {
+                    parsed.has("marathi") && !parsed.isNull("marathi") -> {
+                        val rawMr = parsed.opt("marathi")
+                        when (rawMr) {
+                            is Boolean -> rawMr
+                            is String -> rawMr.equals("true", ignoreCase = true) || rawMr.equals("yes", ignoreCase = true)
+                            else -> null
+                        }
+                    }
+                    else -> null
+                }
+                val note = parsed.optString("note", "").trim()
+                return ModelRegistrationProfile(
+                    selfReportedName = name.take(48),
+                    bestFor = bestFor.take(64),
+                    marathiSupported = marathi,
+                    note = note.take(110),
+                    systemInstructionSupported = systemInstructionSupported,
+                    rawReply = cleaned.take(160),
+                    verifiedAtMillis = nowMillis
+                )
+            }
+        }
+        return ModelRegistrationProfile(
+            selfReportedName = modelId.take(48),
+            bestFor = "general chat",
+            marathiSupported = null,
+            note = cleaned.take(90),
+            systemInstructionSupported = systemInstructionSupported,
+            rawReply = cleaned.take(160),
+            verifiedAtMillis = nowMillis
+        )
+    }
+
     fun classifyHttpError(code: Int, body: String, rawSecret: String? = null): Pair<ProviderHealthStatus, String> {
         val errorMessage = ApiKeyManager.redactSecrets(extractJsonErrorMessage(body), rawSecret)
         val lower = (errorMessage + " " + body).lowercase()
         return when (code) {
             400 -> ProviderHealthStatus.UNKNOWN_STATUS to
                 (errorMessage.ifBlank { "Bad request or unsupported model capability (HTTP 400)." })
-            401, 403 -> ProviderHealthStatus.INVALID_KEY to
-                (errorMessage.ifBlank { "Authentication failed (HTTP $code). Verify your API key." })
+            401 -> ProviderHealthStatus.INVALID_KEY to
+                (errorMessage.ifBlank { "Authentication failed (HTTP 401). Verify your API key." })
+            403 -> {
+                if (isModelLevelAccessError(403, lower)) {
+                    ProviderHealthStatus.MODEL_UNAVAILABLE to
+                        (errorMessage.ifBlank { "This model is not accessible on your account (HTTP 403)." })
+                } else {
+                    ProviderHealthStatus.INVALID_KEY to
+                        (errorMessage.ifBlank { "Authentication failed (HTTP 403). Verify your API key." })
+                }
+            }
             402 -> ProviderHealthStatus.QUOTA_EXHAUSTED to
                 (errorMessage.ifBlank { "Insufficient credits or billing required (HTTP 402)." })
             404 -> ProviderHealthStatus.MODEL_UNAVAILABLE to
@@ -430,6 +559,8 @@ object AdapterCommon {
     fun classifyErrorCategory(status: ProviderHealthStatus, httpCode: Int?, bodyOrMsg: String): String {
         val lower = bodyOrMsg.lowercase()
         return when {
+            httpCode == 403 && (status == ProviderHealthStatus.MODEL_UNAVAILABLE || isModelLevelAccessError(403, lower)) ->
+                "MODEL_ACCESS_DENIED"
             status == ProviderHealthStatus.INVALID_KEY || httpCode == 401 || httpCode == 403 -> "AUTH_INVALID_KEY"
             httpCode == 402 || lower.contains("insufficient_quota") || lower.contains("credit") -> "INSUFFICIENT_CREDITS"
             lower.contains("billing") -> "BILLING_DISABLED"
@@ -437,10 +568,14 @@ object AdapterCommon {
             status == ProviderHealthStatus.RATE_LIMITED || httpCode == 429 -> "RATE_LIMIT_429"
             lower.contains("context length") || lower.contains("context_length") ||
                 lower.contains("maximum context") || lower.contains("too many tokens") -> "CONTEXT_LENGTH_EXCEEDED"
+            lower.contains("developer instruction") || lower.contains("system instruction") ||
+                lower.contains("system_instruction") || lower.contains("system role") -> "UNSUPPORTED_FORMAT"
             lower.contains("response_format") || lower.contains("json_object") ||
                 lower.contains("json mode") || lower.contains("structured_outputs") -> "UNSUPPORTED_CAPABILITY"
-            httpCode == 400 -> "INVALID_REQUEST"
-            status == ProviderHealthStatus.MODEL_UNAVAILABLE || httpCode == 404 -> "MODEL_UNAVAILABLE"
+            httpCode == 400 -> "UNSUPPORTED_FORMAT"
+            httpCode == 404 || lower.contains("decommission") || lower.contains("deprecated") ||
+                lower.contains("retired") -> "MODEL_RETIRED"
+            status == ProviderHealthStatus.MODEL_UNAVAILABLE -> "MODEL_UNAVAILABLE"
             httpCode != null && httpCode >= 500 -> "PROVIDER_OUTAGE"
             status == ProviderHealthStatus.NETWORK_ERROR -> "NETWORK_OR_SECURITY"
             else -> "UNKNOWN_ERROR"
@@ -701,14 +836,24 @@ class OpenAiCompatibleAdapter(
             )
         }
 
+        val useInlineSys = ModelRegistrationProfileCodec.requiresInlineSystemPrompt(model.capabilityTestSummary)
         val result = sendChat(
             provider = provider,
             apiKey = apiKey,
             modelId = model.modelId,
-            request = AiRequest(prompt = "Reply with OK.", maxTokens = 8)
+            request = AiRequest(
+                prompt = AdapterCommon.REGISTRATION_PROBE_PROMPT,
+                maxTokens = 64,
+                inlineSystemPrompt = useInlineSys
+            )
         )
         return result.fold(
             onSuccess = { resp ->
+                val profile = AdapterCommon.parseRegistrationProfile(
+                    rawText = resp.text,
+                    modelId = model.modelId,
+                    systemInstructionSupported = resp.systemInstructionSupported
+                )
                 HealthCheckResult(
                     status = ProviderHealthStatus.CONNECTED,
                     message = "Free inference verified with ${model.modelId}.",
@@ -720,7 +865,11 @@ class OpenAiCompatibleAdapter(
                     apiReachable = true,
                     credentialsAccepted = true,
                     modelDiscoverySucceeded = provider.supportsModelDiscovery,
-                    inferenceSucceeded = true
+                    inferenceSucceeded = true,
+                    latencyMs = resp.latencyMs,
+                    systemInstructionSupported = resp.systemInstructionSupported,
+                    registrationProfile = profile,
+                    rawReplySnippet = resp.text.take(160)
                 )
             },
             onFailure = { ex ->
@@ -916,12 +1065,28 @@ class OpenAiCompatibleAdapter(
         request: AiRequest
     ): Result<AiResponse> {
         val url = AdapterCommon.resolveEndpoint(provider.baseUrl, "/chat/completions")
+        val sysPrompt = AdapterCommon.systemPromptForTask(request.taskType)
         val messages = JSONArray().apply {
-            put(JSONObject().put("role", "system").put("content", AdapterCommon.systemPromptForTask(request.taskType)))
-            request.history.takeLast(8).forEach { msg ->
-                put(JSONObject().put("role", msg.role).put("content", msg.content))
+            if (!request.inlineSystemPrompt) {
+                put(JSONObject().put("role", "system").put("content", sysPrompt))
             }
-            put(JSONObject().put("role", "user").put("content", request.prompt))
+            val recentHistory = request.history.takeLast(8)
+            var injectedInline = !request.inlineSystemPrompt
+            recentHistory.forEach { msg ->
+                val content = if (!injectedInline && msg.role.equals("user", ignoreCase = true)) {
+                    injectedInline = true
+                    "[Instructions: $sysPrompt]\n\n${msg.content}"
+                } else {
+                    msg.content
+                }
+                put(JSONObject().put("role", msg.role).put("content", content))
+            }
+            val userContent = if (!injectedInline) {
+                "[Instructions: $sysPrompt]\n\n${request.prompt}"
+            } else {
+                request.prompt
+            }
+            put(JSONObject().put("role", "user").put("content", userContent))
         }
         val payload = JSONObject().apply {
             put("model", modelId)
@@ -943,6 +1108,16 @@ class OpenAiCompatibleAdapter(
         val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
         val quotaHeader = parsedQuota?.summaryText
         if (response.statusCode !in 200..299) {
+            if (!request.inlineSystemPrompt &&
+                AdapterCommon.isSystemInstructionUnsupportedError(response.statusCode, response.body.lowercase())
+            ) {
+                return sendChat(
+                    provider = provider,
+                    apiKey = apiKey,
+                    modelId = modelId,
+                    request = request.copy(inlineSystemPrompt = true)
+                ).map { it.copy(systemInstructionSupported = false) }
+            }
             val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
             return Result.failure(
                 AiProviderException(status, msg, response.statusCode, quotaHeader, parsedQuota)
@@ -972,7 +1147,8 @@ class OpenAiCompatibleAdapter(
                     totalTokens = usage?.optInt("total_tokens", -1)?.takeIf { it >= 0 },
                     providerQuotaHeader = quotaHeader,
                     parsedQuota = parsedQuota,
-                    latencyMs = elapsedMs
+                    latencyMs = elapsedMs,
+                    systemInstructionSupported = !request.inlineSystemPrompt
                 )
             )
         } catch (_: JSONException) {
@@ -1075,14 +1251,24 @@ class GeminiCompatibleAdapter(
                 configValid = true
             )
         }
+        val useInlineSys = ModelRegistrationProfileCodec.requiresInlineSystemPrompt(model.capabilityTestSummary)
         val result = sendChat(
             provider = provider,
             apiKey = apiKey,
             modelId = model.modelId,
-            request = AiRequest(prompt = "Reply with OK.", maxTokens = 8)
+            request = AiRequest(
+                prompt = AdapterCommon.REGISTRATION_PROBE_PROMPT,
+                maxTokens = 64,
+                inlineSystemPrompt = useInlineSys
+            )
         )
         return result.fold(
             onSuccess = { resp ->
+                val profile = AdapterCommon.parseRegistrationProfile(
+                    rawText = resp.text,
+                    modelId = model.modelId,
+                    systemInstructionSupported = resp.systemInstructionSupported
+                )
                 HealthCheckResult(
                     status = ProviderHealthStatus.CONNECTED,
                     message = "Free inference verified with ${model.modelId}.",
@@ -1094,7 +1280,11 @@ class GeminiCompatibleAdapter(
                     apiReachable = true,
                     credentialsAccepted = true,
                     modelDiscoverySucceeded = true,
-                    inferenceSucceeded = true
+                    inferenceSucceeded = true,
+                    latencyMs = resp.latencyMs,
+                    systemInstructionSupported = resp.systemInstructionSupported,
+                    registrationProfile = profile,
+                    rawReplySnippet = resp.text.take(160)
                 )
             },
             onFailure = { ex ->
@@ -1215,20 +1405,33 @@ class GeminiCompatibleAdapter(
     ): Result<AiResponse> {
         val cleanModel = modelId.removePrefix("models/").trim()
         val url = AdapterCommon.resolveEndpoint(provider.baseUrl, "/models/$cleanModel:generateContent")
+        val sysPrompt = AdapterCommon.systemPromptForTask(request.taskType)
 
         val contents = JSONArray().apply {
+            var injectedInline = !request.inlineSystemPrompt
             request.history.takeLast(8).forEach { msg ->
                 val geminiRole = if (msg.role.equals("assistant", ignoreCase = true)) "model" else "user"
+                val content = if (!injectedInline && geminiRole == "user") {
+                    injectedInline = true
+                    "[Instructions: $sysPrompt]\n\n${msg.content}"
+                } else {
+                    msg.content
+                }
                 put(
                     JSONObject()
                         .put("role", geminiRole)
-                        .put("parts", JSONArray().put(JSONObject().put("text", msg.content)))
+                        .put("parts", JSONArray().put(JSONObject().put("text", content)))
                 )
+            }
+            val finalPrompt = if (!injectedInline) {
+                "[Instructions: $sysPrompt]\n\n${request.prompt}"
+            } else {
+                request.prompt
             }
             put(
                 JSONObject()
                     .put("role", "user")
-                    .put("parts", JSONArray().put(JSONObject().put("text", request.prompt)))
+                    .put("parts", JSONArray().put(JSONObject().put("text", finalPrompt)))
             )
         }
 
@@ -1240,10 +1443,12 @@ class GeminiCompatibleAdapter(
         }
 
         val payload = JSONObject().apply {
-            put(
-                "systemInstruction",
-                JSONObject().put("parts", JSONArray().put(JSONObject().put("text", AdapterCommon.systemPromptForTask(request.taskType))))
-            )
+            if (!request.inlineSystemPrompt) {
+                put(
+                    "systemInstruction",
+                    JSONObject().put("parts", JSONArray().put(JSONObject().put("text", sysPrompt)))
+                )
+            }
             put("contents", contents)
             put("generationConfig", generationConfig)
         }.toString()
@@ -1259,6 +1464,16 @@ class GeminiCompatibleAdapter(
         val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
         val quotaHeader = parsedQuota?.summaryText
         if (response.statusCode !in 200..299) {
+            if (!request.inlineSystemPrompt &&
+                AdapterCommon.isSystemInstructionUnsupportedError(response.statusCode, response.body.lowercase())
+            ) {
+                return sendChat(
+                    provider = provider,
+                    apiKey = apiKey,
+                    modelId = modelId,
+                    request = request.copy(inlineSystemPrompt = true)
+                ).map { it.copy(systemInstructionSupported = false) }
+            }
             val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
             return Result.failure(
                 AiProviderException(status, msg, response.statusCode, quotaHeader, parsedQuota)
@@ -1299,7 +1514,8 @@ class GeminiCompatibleAdapter(
                     totalTokens = usage?.optInt("totalTokenCount", -1)?.takeIf { it >= 0 },
                     providerQuotaHeader = quotaHeader,
                     parsedQuota = parsedQuota,
-                    latencyMs = elapsedMs
+                    latencyMs = elapsedMs,
+                    systemInstructionSupported = !request.inlineSystemPrompt
                 )
             )
         } catch (_: JSONException) {

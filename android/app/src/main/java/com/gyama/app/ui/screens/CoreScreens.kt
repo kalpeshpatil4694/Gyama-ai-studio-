@@ -431,12 +431,18 @@ fun AiAssistantScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
-                    // Pre-execution disclosure: active target provider, model, cost classification & verified-free status
+                    // Pre-execution disclosure: active target provider, verified PASS model, latency & free status
                     aiState.activeTargetBundle?.let { target ->
-                        val targetModel = target.defaultModel
+                        val targetModel = target.workingModels.firstOrNull { it.isDefault }
+                            ?: target.workingModels.firstOrNull()
+                            ?: target.defaultModel
+                        val targetEval = targetModel?.let { target.modelEvaluations[it.modelId] }
+                        val latencyLabel = targetEval?.avgLatencyMs?.let { " · ${it}ms" } ?: ""
+                        val passLabel = if (targetEval?.inferenceVerified == true) " · PASS" else ""
                         Text(
                             text = "${AppStrings.get(lang, "ai_target_preview_prefix")} ${target.provider.displayName}" +
                                 (targetModel?.let { " · ${it.modelId}" } ?: "") +
+                                passLabel + latencyLabel +
                                 " · ${AppStrings.get(lang, "ai_verified_free_badge")}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary

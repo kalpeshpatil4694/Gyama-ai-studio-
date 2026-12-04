@@ -14,8 +14,12 @@ import com.gyama.app.core.ai.AuthType
 import com.gyama.app.core.ai.EntitlementPlanType
 import com.gyama.app.core.ai.EntitlementVerificationStatus
 import com.gyama.app.core.ai.ModelAvailabilityStatus
+import com.gyama.app.core.ai.ModelErrorBucket
+import com.gyama.app.core.ai.ModelErrorBucketClassifier
 import com.gyama.app.core.ai.ModelIntelligenceState
 import com.gyama.app.core.ai.ModelPolicyEngine
+import com.gyama.app.core.ai.ModelRegistrationProfileCodec
+import com.gyama.app.core.ai.OnboardingStage
 import com.gyama.app.core.ai.ProviderAdapterRegistry
 import com.gyama.app.core.ai.ProviderHealthStatus
 import com.gyama.app.core.ai.ProviderIdentifier
@@ -775,6 +779,356 @@ class UniversalAiIntelligenceTest {
             assertTrue(restoredVersatile.isEnabled)
             assertTrue(restoredVersatile.retryEligible)
             assertEquals("", restoredVersatile.lastErrorCategory)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun http403ModelAccessDeniedDoesNotPoisonValidApiKeyAndFallsBackToWorkingSibling() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"data":[
+                            {"id":"openai/gpt-oss-120b","context_window":131072},
+                            {"id":"llama-3.3-70b-versatile","context_window":131072}
+                        ]}"""
+                    )
+                )
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val model = runCatching { JSONObject(jsonBody).optString("model") }.getOrDefault("")
+                return when (model) {
+                    "openai/gpt-oss-120b" ->
+                        Result.success(
+                            AiHttpResponse(
+                                403,
+                                """{"error":{"message":"The model `openai/gpt-oss-120b` does not exist or you do not have access to it.","type":"invalid_request_error","code":"model_not_found"}}"""
+                            )
+                        )
+                    else ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"choices":[{"message":{"content":"Working sibling replied cleanly"}}],"usage":{"prompt_tokens":8,"completion_tokens":5,"total_tokens":13}}"""
+                            )
+                        )
+                }
+            }
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+            repo.addApiKey("groq", "Groq Key", "gsk_403_isolation_12345", autoVerify = true).getOrThrow()
+            repo.discoverModelsForProvider("groq").getOrThrow()
+
+            val restricted = db.aiModelDao().findByProviderAndModelId("groq", "openai/gpt-oss-120b")!!
+            repo.setDefaultModel(restricted)
+
+            // Routing hits restricted model (403 model_not_found) -> must isolate ONLY that model and fall back to sibling
+            val outcome = repo.sendAiPrompt("Hello GYAMA", AiTaskType.GENERAL_CHAT)
+            assertTrue(outcome is AiRoutingOutcome.Success)
+            val success = outcome as AiRoutingOutcome.Success
+            assertEquals("llama-3.3-70b-versatile", success.usedModel.modelId)
+            assertTrue(success.failedAttempts.any { it.modelId == "openai/gpt-oss-120b" && it.errorCategory == "MODEL_ACCESS_DENIED" })
+
+            val bundle = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            assertEquals(ProviderHealthStatus.CONNECTED, bundle.effectiveHealthStatus)
+            assertTrue(bundle.keys.all { it.healthStatus != ProviderHealthStatus.INVALID_KEY })
+            val restrictedAfter = bundle.models.first { it.modelId == "openai/gpt-oss-120b" }
+            assertEquals("MODEL_ACCESS_DENIED", restrictedAfter.lastErrorCategory)
+            assertFalse(restrictedAfter.retryEligible)
+            val evalRestricted = bundle.modelEvaluations["openai/gpt-oss-120b"]!!
+            assertEquals(ModelErrorBucket.MODEL_ACCESS_DENIED, ModelErrorBucketClassifier.classify(restrictedAfter, evalRestricted))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun developerInstructionNotEnabledAutomaticallyRetriesInlineAndPersistsCompatibility() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+
+        var http400Count = 0
+        var inlineSuccessCount = 0
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"models":[
+                            {"name":"models/gemma-3-27b-it","displayName":"Gemma 3 27B","inputTokenLimit":131072,"outputTokenLimit":8192,"supportedGenerationMethods":["generateContent"]}
+                        ]}"""
+                    )
+                )
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val payload = JSONObject(jsonBody)
+                return if (payload.has("systemInstruction")) {
+                    http400Count++
+                    Result.success(
+                        AiHttpResponse(
+                            400,
+                            """{"error":{"code":400,"message":"Developer instruction is not enabled for models/gemma-3-27b-it.","status":"INVALID_ARGUMENT"}}"""
+                        )
+                    )
+                } else {
+                    inlineSuccessCount++
+                    Result.success(
+                        AiHttpResponse(
+                            200,
+                            """{"candidates":[{"content":{"parts":[{"text":"{\"name\":\"Gemma 3 27B\",\"best_for\":\"general & Marathi\",\"marathi\":true,\"note\":\"Inline system prompt supported\"}"}]}}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":14,"totalTokenCount":26}}"""
+                        )
+                    )
+                }
+            }
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+            repo.addApiKey("google_gemini", "Gemini Key", "AIzaGemmaInlineTest1234", autoVerify = true).getOrThrow()
+            repo.discoverModelsForProvider("google_gemini").getOrThrow()
+
+            val gemma = db.aiModelDao().findByProviderAndModelId("google_gemini", "gemma-3-27b-it")!!
+            repo.setDefaultModel(gemma)
+
+            // First execution: hits HTTP 400 on systemInstruction -> auto-retries ONCE inline -> succeeds & persists sys=0
+            val firstRes = repo.testSingleModel("google_gemini", gemma)
+            assertTrue(firstRes.healthResult.inferenceSucceeded)
+            assertFalse(firstRes.healthResult.systemInstructionSupported)
+            assertEquals(1, http400Count)
+            assertEquals(1, inlineSuccessCount)
+
+            val updatedGemma = db.aiModelDao().findByProviderAndModelId("google_gemini", "gemma-3-27b-it")!!
+            assertTrue(ModelRegistrationProfileCodec.requiresInlineSystemPrompt(updatedGemma.capabilityTestSummary))
+            val decodedProfile = ModelRegistrationProfileCodec.decode(updatedGemma.capabilityTestSummary)
+            assertNotNull(decodedProfile)
+            assertEquals("Gemma 3 27B", decodedProfile?.selfReportedName)
+            assertEquals(true, decodedProfile?.marathiSupported)
+
+            // Second execution through AiRoutingEngine: must directly send inline prompt with ZERO extra HTTP 400 calls
+            val secondOutcome = repo.sendAiPrompt("मराठीत उत्तर दे", AiTaskType.MARATHI_ASSISTANCE, preferredProviderId = "google_gemini", preferredModelId = "gemma-3-27b-it")
+            assertTrue(secondOutcome is AiRoutingOutcome.Success)
+            assertEquals(1, http400Count)
+            assertEquals(2, inlineSuccessCount)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun batchOnboardingRegistrationProbeSeparatesPassModelsAndErrorGroupedFailuresWithSelfReport() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"data":[
+                            {"id":"llama-3.3-70b-versatile","context_window":131072},
+                            {"id":"restricted-pro-model","context_window":131072},
+                            {"id":"retired-v1-model","context_window":8192},
+                            {"id":"gemma-inline-free","context_window":32768},
+                            {"id":"whisper-large-v3"}
+                        ]}"""
+                    )
+                )
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val payload = JSONObject(jsonBody)
+                val model = payload.optString("model")
+                val hasSystemRole = run {
+                    val msgs = payload.optJSONArray("messages")
+                    var found = false
+                    if (msgs != null) {
+                        for (i in 0 until msgs.length()) {
+                            if (msgs.optJSONObject(i)?.optString("role") == "system") found = true
+                        }
+                    }
+                    found
+                }
+                return when (model) {
+                    "llama-3.3-70b-versatile" ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"choices":[{"message":{"content":"{\"name\":\"Llama 3.3 70B\",\"best_for\":\"coding & planning\",\"marathi\":true,\"note\":\"Fast free chat\"}"}}],"usage":{"prompt_tokens":14,"completion_tokens":16,"total_tokens":30}}""",
+                                headers = mapOf("x-ratelimit-limit-requests" to "30", "x-ratelimit-remaining-requests" to "28")
+                            )
+                        )
+                    "restricted-pro-model" ->
+                        Result.success(
+                            AiHttpResponse(
+                                403,
+                                """{"error":{"message":"The model `restricted-pro-model` does not exist or you do not have access to it."}}"""
+                            )
+                        )
+                    "retired-v1-model" ->
+                        Result.success(
+                            AiHttpResponse(
+                                404,
+                                """{"error":{"message":"The model `retired-v1-model` has been decommissioned and is no longer supported."}}"""
+                            )
+                        )
+                    "gemma-inline-free" ->
+                        if (hasSystemRole) {
+                            Result.success(
+                                AiHttpResponse(
+                                    400,
+                                    """{"error":{"message":"Developer instruction is not enabled for this model."}}"""
+                                )
+                            )
+                        } else {
+                            Result.success(
+                                AiHttpResponse(
+                                    200,
+                                    """{"choices":[{"message":{"content":"{\"name\":\"Gemma Inline\",\"best_for\":\"quick answers\",\"marathi\":false,\"note\":\"Inline mode\"}"}}],"usage":{"prompt_tokens":10,"completion_tokens":12,"total_tokens":22}}"""
+                                )
+                            )
+                        }
+                    else ->
+                        Result.success(AiHttpResponse(404, """{"error":{"message":"Model not found"}}"""))
+                }
+            }
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+
+            val observedStages = mutableListOf<OnboardingStage>()
+            val result = repo.submitUniversalApiKey(
+                rawSecret = "gsk_batch_verify_12345678",
+                nickname = "Batch Groq",
+                maxFreeProbeCount = 4,
+                onProgress = { progress -> observedStages += progress.stage }
+            ).getOrThrow()
+
+            assertEquals("groq", result.providerId)
+            assertEquals(ProviderHealthStatus.CONNECTED, result.healthCheck.status)
+            assertEquals(2, result.passedModelsCount)
+            assertEquals(2, result.failedModelsCount)
+            assertTrue(observedStages.contains(OnboardingStage.VALIDATING_KEY))
+            assertTrue(observedStages.contains(OnboardingStage.DISCOVERING_MODELS))
+            assertTrue(observedStages.contains(OnboardingStage.PROBING_FREE_MODELS))
+            assertTrue(observedStages.contains(OnboardingStage.COMPLETED))
+
+            val bundle = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            // Working PASS models contain the 2 verified models, and a PASS model is promoted as default
+            val workingIds = bundle.workingModels.map { it.modelId }.toSet()
+            assertEquals(setOf("llama-3.3-70b-versatile", "gemma-inline-free"), workingIds)
+            assertTrue(bundle.workingModels.any { it.isDefault })
+
+            // Verify decoded registration profile + live quota exposure on llama
+            val llama = bundle.workingModels.first { it.modelId == "llama-3.3-70b-versatile" }
+            val llamaProfile = ModelRegistrationProfileCodec.decode(llama.capabilityTestSummary)
+            assertEquals("Llama 3.3 70B", llamaProfile?.selfReportedName)
+            assertEquals("coding & planning", llamaProfile?.bestFor)
+            assertEquals(true, llamaProfile?.marathiSupported)
+            assertTrue(bundle.modelEvaluations["llama-3.3-70b-versatile"]?.quotaExposed == true)
+
+            // Verify error-grouped rejection buckets separate 403, 404, and non-chat cleanly
+            val bucketsByModel = bundle.rejectedModels.associate { m ->
+                m.modelId to ModelErrorBucketClassifier.classify(m, bundle.modelEvaluations[m.modelId]!!)
+            }
+            assertEquals(ModelErrorBucket.MODEL_ACCESS_DENIED, bucketsByModel["restricted-pro-model"])
+            assertEquals(ModelErrorBucket.MODEL_RETIRED, bucketsByModel["retired-v1-model"])
+            assertEquals(ModelErrorBucket.NON_CHAT, bucketsByModel["whisper-large-v3"])
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun inspectModelDetailsEnforcesZeroCostGuardOnBillableModelsAndCapturesTwoLayerDetails() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+
+        var paidPostCalls = 0
+        var freePostCalls = 0
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                when {
+                    url.contains("openai.com") ->
+                        Result.success(AiHttpResponse(200, """{"data":[{"id":"gpt-4o-mini"}]}"""))
+                    else ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"data":[
+                                    {"id":"llama-3.3-70b-versatile","context_window":131072},
+                                    {"id":"llama-3.1-8b-instant","context_window":131072}
+                                ]}"""
+                            )
+                        )
+                }
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                if (url.contains("openai.com")) {
+                    paidPostCalls++
+                    return Result.success(AiHttpResponse(200, """{"choices":[{"message":{"content":"Paid"}}]}"""))
+                }
+                freePostCalls++
+                return Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"choices":[{"message":{"content":"{\"name\":\"Llama Instant\",\"best_for\":\"fast replies\",\"marathi\":true,\"note\":\"Low latency\"}"}}],"usage":{"prompt_tokens":9,"completion_tokens":11,"total_tokens":20}}""",
+                        headers = mapOf("x-ratelimit-limit-requests" to "60", "x-ratelimit-remaining-requests" to "58")
+                    )
+                )
+            }
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+
+            // OpenAI billable model: inspectModelDetails MUST refuse without explicit allowBillableExecution=true
+            repo.addApiKey("openai", "Paid Key", "sk-proj-guard_test_12345", autoVerify = false).getOrThrow()
+            val gpt4oMini = db.aiModelDao().findByProviderAndModelId("openai", "gpt-4o-mini")!!
+            val blockedInspect = repo.inspectModelDetails("openai", gpt4oMini, allowBillableExecution = false)
+            assertFalse(blockedInspect.healthResult.inferenceSucceeded)
+            assertEquals(0, paidPostCalls)
+
+            // Free Groq onboarding with maxFreeProbeCount=1 leaves 1 unchecked free model, then batch verifies remaining
+            val onboard = repo.submitUniversalApiKey("gsk_details_guard_12345", "Free Groq", maxFreeProbeCount = 1).getOrThrow()
+            assertEquals(1, onboard.passedModelsCount)
+            assertEquals(1, onboard.remainingUncheckedFreeCount)
+            assertEquals(1, freePostCalls)
+
+            val remainingSummary = repo.verifyFreeModelsBatch("groq", maxCount = 8)
+            assertEquals(1, remainingSummary.checkedCount)
+            assertEquals(1, remainingSummary.passedCount)
+            assertEquals(0, remainingSummary.remainingUncheckedCount)
+            assertEquals(2, freePostCalls)
+
+            val instant = db.aiModelDao().findByProviderAndModelId("groq", "llama-3.1-8b-instant")!!
+            val detailResult = repo.inspectModelDetails("groq", instant, allowBillableExecution = false)
+            assertTrue(detailResult.healthResult.inferenceSucceeded)
+            val refreshedInstant = db.aiModelDao().findByProviderAndModelId("groq", "llama-3.1-8b-instant")!!
+            val profile = ModelRegistrationProfileCodec.decode(refreshedInstant.capabilityTestSummary)
+            assertEquals("Llama Instant", profile?.selfReportedName)
+            assertEquals("fast replies", profile?.bestFor)
+            assertEquals(true, profile?.marathiSupported)
+
+            val groqBundle = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            assertEquals(2, groqBundle.workingModels.size)
+            assertEquals(0, groqBundle.uncheckedFreeModels.size)
+            assertTrue(groqBundle.modelEvaluations["llama-3.1-8b-instant"]?.quotaExposed == true)
         } finally {
             db.close()
         }
