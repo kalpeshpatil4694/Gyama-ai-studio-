@@ -371,9 +371,18 @@ class AiRoutingEngine(
                 val safeReason = ApiKeyManager.redactSecrets(ex?.message ?: "Unknown provider error", secret)
                 val category = AdapterCommon.classifyErrorCategory(status, aiEx?.httpCode, safeReason)
 
-                // Isolate per-model failures: only skip entire provider on account-wide exhaustion or explicit Retry-After / remaining=0
+                // Isolate per-model failures: model-scoped TPM/RPM limits fall back to sibling models; only account-wide limits skip the provider
+                val lowerReason = safeReason.lowercase()
+                val isModelScopedRateLimit = status == ProviderHealthStatus.RATE_LIMITED &&
+                    (aiEx?.parsedQuota?.remainingRequests == null || aiEx.parsedQuota.remainingRequests > 0) &&
+                    (lowerReason.contains("for model") ||
+                        lowerReason.contains("on model") ||
+                        lowerReason.contains("model '") ||
+                        lowerReason.contains("model `") ||
+                        lowerReason.contains("tokens per minute"))
                 val isProviderWideLimit = status == ProviderHealthStatus.QUOTA_EXHAUSTED ||
                     (status == ProviderHealthStatus.RATE_LIMITED &&
+                        !isModelScopedRateLimit &&
                         (aiEx?.parsedQuota?.retryAfterSeconds != null || aiEx?.parsedQuota?.remainingRequests == 0))
                 if (status == ProviderHealthStatus.INVALID_KEY) {
                     skippedInvalidKeys += candidate.key.id

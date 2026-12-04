@@ -37,23 +37,42 @@ class FactoryCodeRepairEngine(
         knownAvoidanceNotes: List<String>,
         executeAi: suspend (AiRequest) -> AiRoutingOutcome
     ): RepairAttemptOutcome {
-        val targetFiles = (diagnostics.map { it.filePath } + inferFilesFromFailedTests(failedTests))
+        val diagTargets = diagnostics
+            .groupBy { it.filePath }
+            .entries
+            .sortedByDescending { it.value.size }
+            .map { it.key }
+        val testTargets = inferFilesFromFailedTests(failedTests)
+        val orderedCandidates = (diagTargets + testTargets + listOf("app.js", "index.html", "storage.js", "tests/run_tests.html", "tests/tests.json"))
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
             .distinct()
-            .filter { it.isNotBlank() && File(projectDir, it).exists() }
-            .ifEmpty { listOf("app.js", "index.html", "storage.js") }
+
+        // Repair one highest-priority failing/missing file per iteration to stay well within free-tier TPM limits
+        // and prevent LLM output truncation. Prefer files we haven't already failed to modify in prior attempts
+        // unless only one file is broken.
+        val primaryFile = orderedCandidates.firstOrNull() ?: "app.js"
+        val primaryContent = workspaceManager.readWorkspaceFile(projectDir, primaryFile).getOrNull()
 
         val previouslyFailedFixes = previousRecoveryAttempts
             .filter { it.outcome == "FAILED" }
             .map { "${it.errorCategory}: ${it.appliedFixSummary}" }
 
-        val fileSnippets = targetFiles.mapNotNull { path ->
-            val content = workspaceManager.readWorkspaceFile(projectDir, path).getOrNull() ?: return@mapNotNull null
-            "FILE: $path\n```\n$content\n```"
-        }.joinToString("\n\n")
+        val fileContextBlock = if (primaryContent != null) {
+            "Current content of failing file `$primaryFile`:\n```\n${primaryContent.take(6000)}\n```"
+        } else {
+            "Target file `$primaryFile` is currently MISSING from workspace and must be created cleanly."
+        }
 
-        val diagSummary = diagnostics.joinToString("\n") {
-            "- [${it.category}] ${it.filePath}:${it.lineNumber} -> ${it.message}"
-        }.ifBlank { "No syntax diagnostics; functional test failure(s) below." }
+        // Provide compact cross-file contracts so app.js / tests stay 100% consistent without inflating token count
+        val crossFileContracts = buildCrossFileContracts(projectDir, primaryFile)
+
+        val diagSummary = diagnostics
+            .filter { it.filePath == primaryFile || orderedCandidates.size <= 1 }
+            .ifEmpty { diagnostics }
+            .joinToString("\n") {
+                "- [${it.category}] ${it.filePath}:${it.lineNumber} -> ${it.message}"
+            }.ifBlank { "No syntax diagnostics; functional test failure(s) below." }
 
         val testSummary = failedTests.joinToString("\n") {
             "- [${it.testId}] ${it.name}: ${it.detail}"
@@ -65,9 +84,9 @@ class FactoryCodeRepairEngine(
 
         val prompt = """
             You are GYAMA's Autonomous Bug-Fixing Engineer.
-            Fix ONLY the failing files listed below for project "$projectName".
+            Fix ONLY `$primaryFile` for project "$projectName".
             Requirements summary:
-            ${requirements.take(1200)}
+            ${requirements.take(1000)}
 
             Build Diagnostics:
             $diagSummary
@@ -75,13 +94,13 @@ class FactoryCodeRepairEngine(
             Failed Automated Tests:
             $testSummary
 
+            ${if (crossFileContracts.isNotBlank()) "Cross-File Contracts (MUST match exactly):\n$crossFileContracts\n" else ""}
             ${if (avoidanceBlock.isNotBlank()) "Avoid Failed Approaches:\n$avoidanceBlock\n" else ""}
 
-            Current Failing Files:
-            $fileSnippets
+            $fileContextBlock
 
-            Return ONLY complete repaired files using exact markers:
-            ===FILE: <relative_path>===
+            Return ONLY the complete repaired `$primaryFile` using exact markers (no extra prose):
+            ===FILE: $primaryFile===
             <full repaired file contents>
             ===END_FILE===
         """.trimIndent()
@@ -91,13 +110,16 @@ class FactoryCodeRepairEngine(
                 prompt = prompt,
                 taskType = AiTaskType.PROJECT_PLANNING,
                 allowBillableExecution = false,
-                maxTokens = 2048
+                maxTokens = 2400
             )
         )
 
         return when (aiOutcome) {
             is AiRoutingOutcome.Success -> {
-                val extracted = extractMarkedFiles(aiOutcome.response.text)
+                val extracted = extractMarkedFiles(
+                    text = aiOutcome.response.text,
+                    expectedFiles = listOf(primaryFile)
+                )
                 val written = mutableListOf<String>()
                 for ((relPath, newContent) in extracted) {
                     if (newContent.isNotBlank()) {
@@ -130,38 +152,220 @@ class FactoryCodeRepairEngine(
         }
     }
 
+    private fun buildCrossFileContracts(projectDir: File, targetFile: String): String {
+        val parts = mutableListOf<String>()
+        if (targetFile != "index.html") {
+            val html = workspaceManager.readWorkspaceFile(projectDir, "index.html").getOrNull().orEmpty()
+            if (html.isNotBlank()) {
+                val ids = Regex("""\bid\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                    .findAll(html)
+                    .map { it.groupValues[1] }
+                    .distinct()
+                    .toList()
+                if (ids.isNotEmpty()) {
+                    parts += "- Exact DOM IDs in index.html: ${ids.joinToString(", ")}"
+                }
+            }
+        }
+        if (targetFile != "storage.js") {
+            val storage = workspaceManager.readWorkspaceFile(projectDir, "storage.js").getOrNull().orEmpty()
+            if (storage.isNotBlank()) {
+                val fns = Regex("""\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)""")
+                    .findAll(storage)
+                    .map { "${it.groupValues[1]}(${it.groupValues[2].trim()})" }
+                    .distinct()
+                    .toList()
+                if (fns.isNotEmpty()) {
+                    parts += "- Functions defined in storage.js: ${fns.joinToString(", ")}"
+                }
+            }
+        }
+        if (targetFile == "tests/run_tests.html") {
+            val appJs = workspaceManager.readWorkspaceFile(projectDir, "app.js").getOrNull().orEmpty()
+            if (appJs.isNotBlank()) {
+                val appFns = Regex("""\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)""")
+                    .findAll(appJs)
+                    .map { "${it.groupValues[1]}(${it.groupValues[2].trim()})" }
+                    .distinct()
+                    .take(12)
+                    .toList()
+                if (appFns.isNotEmpty()) {
+                    parts += "- Functions defined in app.js: ${appFns.joinToString(", ")}"
+                }
+            }
+        }
+        return parts.joinToString("\n")
+    }
+
     private fun inferFilesFromFailedTests(failedTests: List<TestCaseResult>): List<String> {
         val files = mutableListOf<String>()
         for (t in failedTests) {
             val d = "${t.testId} ${t.detail}".lowercase()
-            if ("index.html" in d || "html" in d || "dom" in d) files += "index.html"
-            if ("styles.css" in d || "css" in d) files += "styles.css"
-            if ("storage.js" in d || "localstorage" in d || "persistence" in d) files += "storage.js"
-            if ("app.js" in d || "validation" in d || "crud" in d) files += "app.js"
-            if ("run_tests.html" in d || "tests.json" in d) {
-                files += "tests/tests.json"
+            if ("tests/run_tests.html" in d || "run_tests.html" in d || "test runner" in d) files += "tests/run_tests.html"
+            if ("tests/tests.json" in d || "tests.json" in d) files += "tests/tests.json"
+            if ("t8_test_runner_suite" in d) {
                 files += "tests/run_tests.html"
+                files += "tests/tests.json"
             }
+            if ("app.js" in d || "validation" in d || "crud" in d || "t4_" in d || "t6_" in d || "t7_" in d) files += "app.js"
+            if ("index.html" in d || "html" in d || "dom" in d || "t3_" in d) files += "index.html"
+            if ("styles.css" in d || "css" in d) files += "styles.css"
+            if ("storage.js" in d || "localstorage" in d || "persistence" in d || "t5_" in d) files += "storage.js"
         }
         return files.distinct()
     }
 
     companion object {
-        private val FILE_BLOCK_REGEX = Regex(
-            """===FILE:\s*([^\n=]+?)\s*===\s*\n([\s\S]*?)\n===END_FILE===""",
-            setOf(RegexOption.MULTILINE)
+        private val KNOWN_PROJECT_FILES = listOf(
+            "tests/run_tests.html",
+            "tests/tests.json",
+            "index.html",
+            "styles.css",
+            "storage.js",
+            "app.js"
         )
 
-        fun extractMarkedFiles(text: String): Map<String, String> {
+        private val FILE_HEADER_REGEX = Regex("""^===FILE:\s*([^\n=]+?)\s*===\s*$""")
+        private val END_FILE_REGEX = Regex("""^===END_FILE===\s*$""")
+
+        /**
+         * Extracts generated files from AI responses with high resilience:
+         * 1. Parses standard `===FILE: path=== ... ===END_FILE===` markers (tolerating CRLF and
+         *    missing final `===END_FILE===` before next `===FILE:` or EOF).
+         * 2. Falls back to markdown headings/labels (`### app.js`, `FILE: app.js`, `` `index.html` ``)
+         *    followed by fenced code blocks (```` ``` ````) if `===FILE:` markers were omitted.
+         * 3. If [expectedFiles] has a single file and the response contains one fenced code block,
+         *    maps that code block cleanly to the single requested file.
+         */
+        fun extractMarkedFiles(
+            text: String,
+            expectedFiles: List<String> = emptyList()
+        ): Map<String, String> {
+            val normalized = text.replace("\r\n", "\n").replace('\r', '\n')
             val out = linkedMapOf<String, String>()
-            FILE_BLOCK_REGEX.findAll(text).forEach { match ->
-                val rawPath = match.groupValues[1].trim()
-                val body = stripMarkdownCodeFences(match.groupValues[2])
-                if (rawPath.isNotBlank() && body.isNotBlank()) {
-                    out[rawPath] = body
+            val lines = normalized.lines()
+
+            // Pass 1: Structured ===FILE: ...=== line scanner
+            var currentPath: String? = null
+            val currentBuffer = StringBuilder()
+            fun flushCurrent() {
+                val p = currentPath?.trim().orEmpty()
+                if (p.isNotBlank()) {
+                    val cleaned = stripMarkdownCodeFences(currentBuffer.toString())
+                    if (cleaned.isNotBlank()) {
+                        out[p] = cleaned
+                    }
+                }
+                currentPath = null
+                currentBuffer.setLength(0)
+            }
+
+            for (line in lines) {
+                val trimmed = line.trim()
+                val headerMatch = FILE_HEADER_REGEX.matchEntire(trimmed)
+                if (headerMatch != null) {
+                    flushCurrent()
+                    currentPath = headerMatch.groupValues[1].trim()
+                    continue
+                }
+                if (END_FILE_REGEX.matches(trimmed)) {
+                    flushCurrent()
+                    continue
+                }
+                if (currentPath != null) {
+                    if (currentBuffer.isNotEmpty()) currentBuffer.append('\n')
+                    currentBuffer.append(line)
                 }
             }
+            flushCurrent()
+            if (out.isNotEmpty()) return out
+
+            // Pass 2: Markdown heading/label + fenced code block fallback
+            val candidatePaths = (expectedFiles + KNOWN_PROJECT_FILES)
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .sortedByDescending { it.length }
+
+            val fencedBlocks = mutableListOf<Pair<String?, String>>()
+            var pendingLabel: String? = null
+            var inFence = false
+            var fenceLang = ""
+            val fenceBuf = StringBuilder()
+
+            for (line in lines) {
+                val trimmed = line.trim()
+                if (!inFence) {
+                    if (trimmed.startsWith("```")) {
+                        inFence = true
+                        fenceLang = trimmed.removePrefix("```").trim().lowercase()
+                        fenceBuf.setLength(0)
+                    } else if (trimmed.isNotEmpty()) {
+                        val mentioned = candidatePaths.firstOrNull { cand ->
+                            val idx = trimmed.lowercase().indexOf(cand.lowercase())
+                            idx >= 0
+                        }
+                        if (mentioned != null) {
+                            pendingLabel = mentioned
+                        }
+                    }
+                } else {
+                    if (trimmed == "```") {
+                        inFence = false
+                        val body = fenceBuf.toString().trim()
+                        if (body.isNotBlank()) {
+                            val resolvedLabel = pendingLabel ?: inferSingleTargetFromFence(fenceLang, expectedFiles)
+                            fencedBlocks += (resolvedLabel to body)
+                        }
+                        pendingLabel = null
+                    } else {
+                        if (fenceBuf.isNotEmpty()) fenceBuf.append('\n')
+                        fenceBuf.append(line)
+                    }
+                }
+            }
+            // Handle truncated trailing fence if output stopped just before closing ```
+            if (inFence && fenceBuf.isNotBlank()) {
+                val resolvedLabel = pendingLabel ?: inferSingleTargetFromFence(fenceLang, expectedFiles)
+                if (resolvedLabel != null) {
+                    fencedBlocks += (resolvedLabel to fenceBuf.toString().trim())
+                }
+            }
+
+            for ((label, body) in fencedBlocks) {
+                if (!label.isNullOrBlank()) {
+                    out[label] = body
+                }
+            }
+            if (out.isNotEmpty()) return out
+
+            // Pass 3: Single expected file with raw code response (no markers/fences)
+            val single = expectedFiles.singleOrNull()
+            if (single != null && looksLikeCodeForTarget(normalized, single)) {
+                out[single] = stripMarkdownCodeFences(normalized)
+            }
             return out
+        }
+
+        private fun inferSingleTargetFromFence(fenceLang: String, expectedFiles: List<String>): String? {
+            if (expectedFiles.size == 1) return expectedFiles.first()
+            return when {
+                fenceLang == "css" && "styles.css" in expectedFiles -> "styles.css"
+                fenceLang == "json" && "tests/tests.json" in expectedFiles -> "tests/tests.json"
+                else -> null
+            }
+        }
+
+        private fun looksLikeCodeForTarget(text: String, target: String): Boolean {
+            val t = text.trim()
+            if (t.length < 24) return false
+            return when {
+                target.endsWith(".html") -> t.contains("<html", true) || t.contains("<!doctype", true)
+                target.endsWith(".json") -> t.startsWith("{") && t.endsWith("}")
+                target.endsWith(".css") -> t.contains("{") && t.contains("}") && !t.startsWith("{")
+                target.endsWith(".js") -> t.contains("function ") || t.contains("const ") || t.contains("let ") || t.contains("localStorage") || t.contains("document.")
+                else -> false
+            }
         }
 
         private fun stripMarkdownCodeFences(body: String): String {
@@ -173,7 +377,7 @@ class FactoryCodeRepairEngine(
             return if (withoutOpen.trimEnd().endsWith("```")) {
                 withoutOpen.trimEnd().removeSuffix("```").trimEnd()
             } else {
-                withoutOpen
+                withoutOpen.trimEnd()
             }
         }
     }

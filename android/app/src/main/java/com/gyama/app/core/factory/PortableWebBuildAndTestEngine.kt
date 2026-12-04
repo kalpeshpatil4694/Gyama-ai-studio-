@@ -151,7 +151,8 @@ class PortableWebBuildAndTestEngine(
 
     fun runAutomatedTests(
         projectDir: File,
-        expectedFeatures: List<String> = emptyList()
+        expectedFeatures: List<String> = emptyList(),
+        projectContext: String = ""
     ): FactoryTestReport {
         val startedNs = System.nanoTime()
         val cases = mutableListOf<TestCaseResult>()
@@ -187,31 +188,58 @@ class PortableWebBuildAndTestEngine(
         }
 
         recordCase("T3_UI_CONTROLS_AND_STYLES", "Responsive UI controls & theme CSS rules verified") {
-            val hasFormOrInput = indexHtml.contains("<input", ignoreCase = true) &&
+            val hasFormOrInput = (indexHtml.contains("<input", ignoreCase = true) ||
+                indexHtml.contains("<select", ignoreCase = true) ||
+                indexHtml.contains("<textarea", ignoreCase = true)) &&
                 indexHtml.contains("<button", ignoreCase = true)
             val hasStyles = stylesCss.contains("{") && stylesCss.contains("}") && stylesCss.length >= 80
             when {
-                !hasFormOrInput -> false to "index.html is missing interactive <input>/<button> elements."
+                !hasFormOrInput -> false to "index.html is missing interactive <input>/<select>/<button> elements."
                 !hasStyles -> false to "styles.css is missing sufficient styling rules."
-                else -> true to "Interactive form/buttons and responsive CSS verified."
+                else -> true to "Interactive controls and responsive CSS verified."
             }
         }
 
-        recordCase("T4_CRUD_HANDLERS", "Task/Data CRUD flows (Add, Edit, Toggle/Complete, Delete) present") {
+        recordCase("T4_CORE_HANDLERS_AND_RENDER", "Interactive domain logic, event handlers & UI rendering verified") {
             val combined = "$indexHtml\n$appJs".lowercase()
-            val hasCreate = combined.contains("add") || combined.contains("create")
-            val hasEdit = combined.contains("edit") || combined.contains("update")
-            val hasToggle = combined.contains("toggle") || combined.contains("complete") || combined.contains("done")
-            val hasDelete = combined.contains("delete") || combined.contains("remove")
-            val hasRender = combined.contains("render")
-            val missing = mutableListOf<String>()
-            if (!hasCreate) missing += "add/create"
-            if (!hasEdit) missing += "edit/update"
-            if (!hasToggle) missing += "complete/toggle"
-            if (!hasDelete) missing += "delete/remove"
-            if (!hasRender) missing += "render"
-            if (missing.isEmpty()) true to "Create, Edit, Complete, Delete, and Render handlers verified in app.js."
-            else false to "Missing required CRUD handler(s): ${missing.joinToString(", ")}"
+            val ctxLower = projectContext.lowercase()
+            val isCrudDomain = expectedFeatures.any {
+                it.lowercase() in setOf("task", "todo", "crud", "edit", "complete", "toggle")
+            } || Regex("""\b(task|todo|crud|checklist|kanban)\b""").containsMatchIn(ctxLower) ||
+                (expectedFeatures.isEmpty() && ctxLower.isBlank())
+
+            if (isCrudDomain) {
+                val hasCreate = combined.contains("add") || combined.contains("create")
+                val hasEdit = combined.contains("edit") || combined.contains("update")
+                val hasToggle = combined.contains("toggle") || combined.contains("complete") || combined.contains("done")
+                val hasDelete = combined.contains("delete") || combined.contains("remove")
+                val hasRender = combined.contains("render")
+                val missing = mutableListOf<String>()
+                if (!hasCreate) missing += "add/create"
+                if (!hasEdit) missing += "edit/update"
+                if (!hasToggle) missing += "complete/toggle"
+                if (!hasDelete) missing += "delete/remove"
+                if (!hasRender) missing += "render"
+                if (missing.isEmpty()) true to "Create, Edit, Complete, Delete, and Render handlers verified in app.js."
+                else false to "Missing required CRUD handler(s): ${missing.joinToString(", ")}"
+            } else {
+                val hasEvents = appJs.contains("addEventListener", ignoreCase = true) ||
+                    indexHtml.contains("onclick=", ignoreCase = true) ||
+                    indexHtml.contains("oninput=", ignoreCase = true) ||
+                    indexHtml.contains("onchange=", ignoreCase = true)
+                val hasDomUpdate = appJs.contains(".textContent") ||
+                    appJs.contains(".innerText") ||
+                    appJs.contains(".innerHTML") ||
+                    appJs.contains(".value")
+                val fnCount = Regex("""\bfunction\s+[A-Za-z_$][A-Za-z0-9_$]*\s*\(""").findAll(appJs).count() +
+                    Regex("""(?:const|let|var)\s+[A-Za-z_$][A-Za-z0-9_$]*\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>""").findAll(appJs).count()
+                val missing = mutableListOf<String>()
+                if (!hasEvents) missing += "event listeners/handlers"
+                if (!hasDomUpdate) missing += "DOM output updates"
+                if (fnCount < 2) missing += "modular domain functions (>=2)"
+                if (missing.isEmpty()) true to "Verified $fnCount domain functions, interactive event wiring, and live DOM updates."
+                else false to "Missing core application handler(s): ${missing.joinToString(", ")}"
+            }
         }
 
         recordCase("T5_LOCAL_PERSISTENCE_AND_ERROR_HANDLING", "Local persistence (localStorage) + JSON try/catch recovery") {
@@ -227,13 +255,18 @@ class PortableWebBuildAndTestEngine(
         }
 
         recordCase("T6_INPUT_VALIDATION_GUARD", "Empty/invalid input validation and error banner handling") {
-            val validatesTrim = appJs.contains(".trim()") &&
-                (appJs.contains("length === 0") || appJs.contains("!") || appJs.contains("length <"))
-            val showsError = appJs.contains("showError") || appJs.contains("error") || appJs.contains("alertError")
+            val validatesTrimOrNumeric = (appJs.contains(".trim()") ||
+                appJs.contains("isNaN") ||
+                appJs.contains("Number.isFinite") ||
+                appJs.contains("parseFloat")) &&
+                (appJs.contains("length === 0") || appJs.contains("!") || appJs.contains("length <") || appJs.contains("isNaN") || appJs.contains("=== ''") || appJs.contains("=== \"\""))
+            val showsError = appJs.contains("showError", ignoreCase = true) ||
+                appJs.contains("error", ignoreCase = true) ||
+                appJs.contains("alertError", ignoreCase = true)
             when {
-                !validatesTrim -> false to "app.js lacks trimmed empty-input validation guard."
+                !validatesTrimOrNumeric -> false to "app.js lacks empty/invalid input validation guard."
                 !showsError -> false to "app.js lacks visible validation error feedback."
-                else -> true to "Input validation & safe error banner reporting verified."
+                else -> true to "Input validation & safe error reporting verified."
             }
         }
 
@@ -555,7 +588,10 @@ class PortableWebBuildAndTestEngine(
 
     private fun inspectJs(path: String, js: String): JsInspectionResult {
         val diags = mutableListOf<BuildDiagnostic>()
-        val stack = ArrayDeque<Pair<Char, Int>>()
+        // Boolean flag marks template interpolation `${ ... }` braces so closing `}` resumes template string lexing
+        data class BraceFrame(val open: Char, val line: Int, val isTemplateInterpolation: Boolean = false)
+
+        val stack = ArrayDeque<BraceFrame>()
         var i = 0
         var line = 1
         var inLineComment = false
@@ -563,21 +599,30 @@ class PortableWebBuildAndTestEngine(
         var blockCommentLine = 1
         var stringChar: Char? = null
         var stringStartLine = 1
+        var inRegex = false
+        var regexInClass = false
+        var canStartRegex = true
+        val tokenBuilder = StringBuilder()
+
+        val regexPrecedingKeywords = setOf(
+            "return", "case", "throw", "else", "typeof", "void", "delete", "in", "of", "new", "await", "yield"
+        )
 
         while (i < js.length) {
             val c = js[i]
             val next = if (i + 1 < js.length) js[i + 1] else '\u0000'
-            if (c == '\n') {
-                line++
-                inLineComment = false
-                i++
-                continue
-            }
+
             if (inLineComment) {
+                if (c == '\n') {
+                    line++
+                    inLineComment = false
+                }
                 i++
                 continue
             }
+
             if (inBlockComment) {
+                if (c == '\n') line++
                 if (c == '*' && next == '/') {
                     inBlockComment = false
                     i += 2
@@ -586,16 +631,108 @@ class PortableWebBuildAndTestEngine(
                 i++
                 continue
             }
-            if (stringChar != null) {
+
+            if (inRegex) {
+                if (c == '\n') {
+                    inRegex = false
+                    regexInClass = false
+                    line++
+                    i++
+                    continue
+                }
                 if (c == '\\') {
+                    if (next != '\n' && next != '\u0000') {
+                        i += 2
+                    } else {
+                        i++
+                    }
+                    continue
+                }
+                if (c == '[') {
+                    regexInClass = true
+                } else if (c == ']' && regexInClass) {
+                    regexInClass = false
+                } else if (c == '/' && !regexInClass) {
+                    inRegex = false
+                    i++
+                    while (i < js.length && js[i].isLetter()) i++
+                    canStartRegex = false
+                    continue
+                }
+                i++
+                continue
+            }
+
+            if (stringChar != null) {
+                if (c == '\n') {
+                    if (stringChar != '`') {
+                        diags += BuildDiagnostic(
+                            path,
+                            stringStartLine,
+                            "JS_UNCLOSED_STRING",
+                            "Unterminated string literal starting with $stringChar."
+                        )
+                        stringChar = null
+                        canStartRegex = true
+                    }
+                    line++
+                    i++
+                    continue
+                }
+                if (c == '\\') {
+                    if (next == '\n') {
+                        line++
+                    }
+                    i += if (next != '\u0000') 2 else 1
+                    continue
+                }
+                if (stringChar == '`' && c == '$' && next == '{') {
+                    stack.addLast(BraceFrame('{', line, isTemplateInterpolation = true))
+                    stringChar = null
+                    canStartRegex = true
                     i += 2
                     continue
                 }
                 if (c == stringChar) {
                     stringChar = null
+                    canStartRegex = false
                 }
                 i++
                 continue
+            }
+
+            if (c == '\n') {
+                if (tokenBuilder.isNotEmpty()) {
+                    val word = tokenBuilder.toString()
+                    tokenBuilder.clear()
+                    if (word in regexPrecedingKeywords) canStartRegex = true
+                }
+                line++
+                i++
+                continue
+            }
+
+            if (c.isWhitespace()) {
+                if (tokenBuilder.isNotEmpty()) {
+                    val word = tokenBuilder.toString()
+                    tokenBuilder.clear()
+                    canStartRegex = word in regexPrecedingKeywords
+                }
+                i++
+                continue
+            }
+
+            if (c.isLetterOrDigit() || c == '_' || c == '$') {
+                tokenBuilder.append(c)
+                canStartRegex = false
+                i++
+                continue
+            }
+
+            if (tokenBuilder.isNotEmpty()) {
+                val word = tokenBuilder.toString()
+                tokenBuilder.clear()
+                canStartRegex = word in regexPrecedingKeywords
             }
 
             if (c == '/' && next == '/') {
@@ -609,11 +746,19 @@ class PortableWebBuildAndTestEngine(
                 i += 2
                 continue
             }
+            if (c == '/' && canStartRegex) {
+                inRegex = true
+                regexInClass = false
+                i++
+                continue
+            }
+
             if (c == '\'' || c == '"' || c == '`') {
                 stringChar = c
                 stringStartLine = line
             } else if (c == '(' || c == '{' || c == '[') {
-                stack.addLast(c to line)
+                stack.addLast(BraceFrame(c, line))
+                canStartRegex = true
             } else if (c == ')' || c == '}' || c == ']') {
                 val expected = when (c) {
                     ')' -> '('
@@ -623,14 +768,24 @@ class PortableWebBuildAndTestEngine(
                 val top = stack.removeLastOrNull()
                 if (top == null) {
                     diags += BuildDiagnostic(path, line, "JS_SYNTAX_ERROR", "Unexpected closing '$c' in JavaScript.")
-                } else if (top.first != expected) {
+                    canStartRegex = false
+                } else if (top.open != expected) {
                     diags += BuildDiagnostic(
                         path,
                         line,
                         "JS_SYNTAX_ERROR",
-                        "Mismatched delimiter '$c'; expected closing match for '${top.first}' opened at line ${top.second}."
+                        "Mismatched delimiter '$c'; expected closing match for '${top.open}' opened at line ${top.line}."
                     )
+                    canStartRegex = false
+                } else if (top.isTemplateInterpolation) {
+                    // Resume enclosing template literal right after `${ ... }`
+                    stringChar = '`'
+                    stringStartLine = top.line
+                } else {
+                    canStartRegex = (c == '}')
                 }
+            } else {
+                canStartRegex = c in charArrayOf('=', '(', '[', '{', ',', ';', ':', '?', '!', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>')
             }
             i++
         }
@@ -645,9 +800,9 @@ class PortableWebBuildAndTestEngine(
             val unclosed = stack.removeLast()
             diags += BuildDiagnostic(
                 path,
-                unclosed.second,
+                unclosed.line,
                 "JS_SYNTAX_ERROR",
-                "Unclosed '${unclosed.first}' delimiter in JavaScript."
+                "Unclosed '${unclosed.open}' delimiter in JavaScript."
             )
         }
 

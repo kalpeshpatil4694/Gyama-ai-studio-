@@ -3,6 +3,7 @@ package com.gyama.app
 import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
+import com.gyama.app.core.ai.AdapterCommon
 import com.gyama.app.core.ai.AiHttpClient
 import com.gyama.app.core.ai.AiHttpResponse
 import com.gyama.app.core.ai.AiRequest
@@ -1761,6 +1762,102 @@ class UniversalAiIntelligenceTest {
             }
         } finally {
             context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun groqModelScopedTpmLimitWithBillingUrlFailsOverToHealthySiblingAndPreservesConnectedState() = runTest {
+        // Verify HTTP 429 body containing "Please try again in 11.97s" + billing URL is RATE_LIMITED, not QUOTA_EXHAUSTED
+        val groqTpmBody =
+            """{"error":{"message":"Rate limit reached for model `openai/gpt-oss-20b` in organization `org_test` service tier `on_demand` on tokens per minute (TPM): Limit 8000, Used 6176, Requested 3420. Please try again in 11.97s. Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing"}}"""
+        val (classifiedStatus, _) = AdapterCommon.classifyHttpError(429, groqTpmBody)
+        assertEquals(ProviderHealthStatus.RATE_LIMITED, classifiedStatus)
+
+        val enrichedQuota = AdapterCommon.enrichParsedQuotaFromBody(null, groqTpmBody, nowMillis = 1_000_000L)
+        assertNotNull(enrichedQuota)
+        assertEquals(12L, enrichedQuota!!.retryAfterSeconds)
+        assertEquals(1_011_970L, enrichedQuota.resetAtMillis)
+
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+        val attemptedModels = mutableListOf<String>()
+
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"data":[
+                            {"id":"openai/gpt-oss-20b","context_window":131072},
+                            {"id":"openai/gpt-oss-120b","context_window":131072}
+                        ]}""",
+                        headers = mapOf("x-ratelimit-limit-requests" to "1000", "x-ratelimit-remaining-requests" to "997")
+                    )
+                )
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val model = JSONObject(jsonBody).optString("model")
+                attemptedModels += model
+                return if (model == "openai/gpt-oss-20b") {
+                    Result.success(
+                        AiHttpResponse(
+                            429,
+                            groqTpmBody,
+                            headers = mapOf("x-ratelimit-limit-requests" to "1000", "x-ratelimit-remaining-requests" to "997")
+                        )
+                    )
+                } else {
+                    Result.success(
+                        AiHttpResponse(
+                            200,
+                            """{"choices":[{"message":{"content":"{\"name\":\"GPT OSS 120B\",\"best_for\":\"coding\",\"marathi\":true,\"note\":\"Working\"}"}}],"usage":{"prompt_tokens":12,"completion_tokens":14,"total_tokens":26}}""",
+                            headers = mapOf("x-ratelimit-limit-requests" to "1000", "x-ratelimit-remaining-requests" to "996")
+                        )
+                    )
+                }
+            }
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+            repo.addApiKey("groq", "Groq Free", "gsk_tpm_sibling_test_1234", autoVerify = false).getOrThrow()
+            repo.discoverModelsForProvider("groq").getOrThrow()
+
+            // Verify both models first, then trigger TPM 429 specifically on gpt-oss-20b during routing
+            val models = db.aiModelDao().getModelsForProviderSnapshot("groq")
+            val m20 = models.first { it.modelId == "openai/gpt-oss-20b" }
+            val m120 = models.first { it.modelId == "openai/gpt-oss-120b" }
+            repo.setDefaultModel(m20)
+
+            // Mark m120 active via testModelExecution
+            val m120BundlePre = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            val eval120 = m120BundlePre.modelEvaluations["openai/gpt-oss-120b"]!!
+            assertTrue(eval120.eligibleForAutoRouting)
+
+            attemptedModels.clear()
+            val outcome = repo.sendAiPrompt(
+                prompt = "Generate unit converter logic",
+                taskType = AiTaskType.PROJECT_PLANNING
+            )
+            assertTrue(outcome is AiRoutingOutcome.Success)
+            val success = outcome as AiRoutingOutcome.Success
+            assertEquals("groq", success.usedProvider.id)
+            assertEquals("openai/gpt-oss-120b", success.usedModel.modelId)
+            assertTrue(attemptedModels.contains("openai/gpt-oss-20b"))
+            assertTrue(attemptedModels.contains("openai/gpt-oss-120b"))
+
+            // Provider must remain CONNECTED & ready because openai/gpt-oss-120b is healthy
+            val bundle = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            assertEquals(ProviderHealthStatus.CONNECTED, bundle.effectiveHealthStatus)
+            assertTrue(bundle.isReadyForRequests)
+            assertEquals(1, bundle.rateLimitedModelCount)
+            assertTrue(bundle.readyModelCount >= 1)
+            assertEquals(ModelIntelligenceState.RATE_LIMITED, bundle.modelEvaluations["openai/gpt-oss-20b"]?.intelligenceState)
+            assertEquals(ModelIntelligenceState.ACTIVE, bundle.modelEvaluations["openai/gpt-oss-120b"]?.intelligenceState)
+        } finally {
+            db.close()
         }
     }
 }

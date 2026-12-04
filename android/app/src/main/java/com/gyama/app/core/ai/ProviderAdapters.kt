@@ -457,6 +457,42 @@ object AdapterCommon {
         )
     }
 
+    fun enrichParsedQuotaFromBody(
+        parsedQuota: ParsedRateLimitHeaders?,
+        body: String,
+        nowMillis: Long = System.currentTimeMillis()
+    ): ParsedRateLimitHeaders? {
+        if (parsedQuota?.resetAtMillis != null && parsedQuota.retryAfterSeconds != null) {
+            return parsedQuota
+        }
+        val match = Regex(
+            """(?:please try again in|try again in|retry in|retry after)\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s|m)""",
+            RegexOption.IGNORE_CASE
+        ).find(body) ?: return parsedQuota
+        val amount = match.groupValues[1].toDoubleOrNull() ?: return parsedQuota
+        val unit = match.groupValues[2].lowercase()
+        val delayMs = when (unit) {
+            "ms" -> amount.toLong()
+            "s" -> (amount * 1000.0).toLong()
+            "m" -> (amount * 60_000.0).toLong()
+            else -> return parsedQuota
+        }.coerceAtLeast(1000L)
+        val retrySec = ((delayMs + 999L) / 1000L).coerceAtLeast(1L)
+        val resetAt = nowMillis + delayMs
+        return if (parsedQuota == null) {
+            ParsedRateLimitHeaders(
+                retryAfterSeconds = retrySec,
+                resetAtMillis = resetAt,
+                summaryText = "Retry-After: ${retrySec}s"
+            )
+        } else {
+            parsedQuota.copy(
+                retryAfterSeconds = parsedQuota.retryAfterSeconds ?: retrySec,
+                resetAtMillis = parsedQuota.resetAtMillis ?: resetAt
+            )
+        }
+    }
+
     private fun parseDurationToResetMillis(raw: String?, nowMillis: Long): Long? {
         val clean = raw?.trim()?.lowercase() ?: return null
         if (clean.isEmpty()) return null
@@ -602,8 +638,31 @@ object AdapterCommon {
             408, 504 -> ProviderHealthStatus.NETWORK_ERROR to
                 (errorMessage.ifBlank { "Provider request timeout (HTTP $code)." })
             429 -> {
-                val isQuota = lower.contains("quota") || lower.contains("exhausted") ||
-                    lower.contains("insufficient") || lower.contains("credit") || lower.contains("billing")
+                val bodyNoUrls = lower.replace(Regex("""https?://\S+"""), " ")
+                val isDailyOrAccountQuota = bodyNoUrls.contains("insufficient_quota") ||
+                    bodyNoUrls.contains("quota exceeded") ||
+                    bodyNoUrls.contains("exceeded your current quota") ||
+                    bodyNoUrls.contains("credit balance") ||
+                    bodyNoUrls.contains("insufficient credits") ||
+                    bodyNoUrls.contains("tokens per day") ||
+                    bodyNoUrls.contains("requests per day") ||
+                    bodyNoUrls.contains("(tpd)") ||
+                    bodyNoUrls.contains("(rpd)")
+                val isPerMinuteOrModelRateLimit = !isDailyOrAccountQuota && (
+                    bodyNoUrls.contains("tokens per minute") ||
+                        bodyNoUrls.contains("requests per minute") ||
+                        bodyNoUrls.contains("rate limit reached") ||
+                        bodyNoUrls.contains("please try again in") ||
+                        bodyNoUrls.contains("(tpm)") ||
+                        bodyNoUrls.contains("(rpm)")
+                    )
+                val isQuota = isDailyOrAccountQuota || (
+                    !isPerMinuteOrModelRateLimit && (
+                        bodyNoUrls.contains("quota") ||
+                            bodyNoUrls.contains("exhausted") ||
+                            bodyNoUrls.contains("billing")
+                        )
+                    )
                 val status = if (isQuota) ProviderHealthStatus.QUOTA_EXHAUSTED else ProviderHealthStatus.RATE_LIMITED
                 status to (errorMessage.ifBlank { "Rate limit or free quota reached (HTTP 429)." })
             }
@@ -1209,9 +1268,10 @@ class OpenAiCompatibleAdapter(
                     request = request.copy(inlineSystemPrompt = true)
                 ).map { it.copy(systemInstructionSupported = false) }
             }
+            val enrichedQuota = AdapterCommon.enrichParsedQuotaFromBody(parsedQuota, response.body)
             val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
             return Result.failure(
-                AiProviderException(status, msg, response.statusCode, quotaHeader, parsedQuota)
+                AiProviderException(status, msg, response.statusCode, enrichedQuota?.summaryText ?: quotaHeader, enrichedQuota)
             )
         }
 
@@ -1585,9 +1645,10 @@ class GeminiCompatibleAdapter(
                     request = request.copy(inlineSystemPrompt = true)
                 ).map { it.copy(systemInstructionSupported = false) }
             }
+            val enrichedQuota = AdapterCommon.enrichParsedQuotaFromBody(parsedQuota, response.body)
             val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
             return Result.failure(
-                AiProviderException(status, msg, response.statusCode, quotaHeader, parsedQuota)
+                AiProviderException(status, msg, response.statusCode, enrichedQuota?.summaryText ?: quotaHeader, enrichedQuota)
             )
         }
 
@@ -1817,8 +1878,9 @@ class AnthropicCompatibleAdapter(
         val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
         val parsedQuota = AdapterCommon.parseRateLimitHeaders(response.headers)
         if (response.statusCode !in 200..299) {
+            val enrichedQuota = AdapterCommon.enrichParsedQuotaFromBody(parsedQuota, response.body)
             val (status, msg) = AdapterCommon.classifyHttpError(response.statusCode, response.body, apiKey)
-            return Result.failure(AiProviderException(status, msg, response.statusCode, parsedQuota?.summaryText, parsedQuota))
+            return Result.failure(AiProviderException(status, msg, response.statusCode, enrichedQuota?.summaryText, enrichedQuota))
         }
 
         return try {

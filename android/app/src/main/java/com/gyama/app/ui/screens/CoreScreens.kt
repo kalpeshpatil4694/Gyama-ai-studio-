@@ -1108,6 +1108,7 @@ fun ProjectDetailsScreen(
                 projectId = projectId,
                 lang = lang,
                 hasReadyAi = aiState.readyProviders.isNotEmpty(),
+                hasCooldownAi = aiState.rateLimitedModelCount > 0,
                 isActive = isFactoryActive,
                 selectedPlatform = selectedTargetPlatform,
                 onSelectPlatform = { selectedTargetPlatform = it },
@@ -1326,6 +1327,7 @@ private fun AutonomousFactoryProjectCard(
     projectId: Long,
     lang: AppLanguage,
     hasReadyAi: Boolean,
+    hasCooldownAi: Boolean = false,
     isActive: Boolean,
     selectedPlatform: TargetRuntimePlatform,
     onSelectPlatform: (TargetRuntimePlatform) -> Unit,
@@ -1385,9 +1387,13 @@ private fun AutonomousFactoryProjectCard(
 
             if (!hasReadyAi && !isActive) {
                 Text(
-                    text = AppStrings.get(lang, "factory_no_ai_warning"),
+                    text = if (hasCooldownAi) {
+                        AppStrings.get(lang, "factory_ai_cooling_down_warning")
+                    } else {
+                        AppStrings.get(lang, "factory_no_ai_warning")
+                    },
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error
+                    color = if (hasCooldownAi) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error
                 )
             }
 

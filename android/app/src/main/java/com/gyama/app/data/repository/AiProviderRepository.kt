@@ -40,8 +40,11 @@ import com.gyama.app.data.local.entity.AiModelEntity
 import com.gyama.app.data.local.entity.AiProviderEntity
 import com.gyama.app.data.local.entity.AiQuotaUsageEntity
 import com.gyama.app.data.local.entity.OperationalKnowledgeEntity
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.transformLatest
 import java.util.UUID
 
 data class AiProviderBundle(
@@ -69,6 +72,14 @@ data class AiProviderBundle(
         get() = when {
             !isSecureStorageAvailable -> ProviderHealthStatus.UNKNOWN_STATUS
             activeKeyCount == 0 -> ProviderHealthStatus.NOT_CONNECTED
+            quotaSnapshot?.isExhausted == true && readyModelCount == 0 -> ProviderHealthStatus.QUOTA_EXHAUSTED
+            (provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED ||
+                provider.healthStatus == ProviderHealthStatus.RATE_LIMITED) &&
+                quotaSnapshot?.isExhausted != true &&
+                readyModelCount > 0 -> ProviderHealthStatus.CONNECTED
+            readyModelCount == 0 &&
+                rateLimitedModelCount > 0 &&
+                quotaSnapshot?.isExhausted != true -> ProviderHealthStatus.RATE_LIMITED
             else -> provider.healthStatus
         }
 
@@ -231,6 +242,7 @@ class AiProviderRepository(
 
     fun isSecureStorageAvailable(): Boolean = apiKeyManager.isSecureStorageAvailable()
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     fun observeProviderBundles(): Flow<List<AiProviderBundle>> = combine(
         providerDao.observeAllProviders(),
         keyDao.observeAllKeys(),
@@ -238,55 +250,83 @@ class AiProviderRepository(
         entitlementDao.observeAllEntitlements(),
         quotaUsageDao.observeAllQuotaUsage()
     ) { providers, keys, models, entitlements, usages ->
-        val storageOk = apiKeyManager.isSecureStorageAvailable()
-        val keysByProvider = keys.groupBy { it.providerId }
-        val modelsByProvider = models.groupBy { it.providerId }
-        val entByProvider = entitlements.groupBy { it.providerId }
-        val usageByProvider = usages.groupBy { it.providerId }
-        val now = System.currentTimeMillis()
+        listOf(providers, keys, models, entitlements, usages)
+    }.transformLatest { tuple ->
+        @Suppress("UNCHECKED_CAST")
+        val providers = tuple[0] as List<AiProviderEntity>
+        @Suppress("UNCHECKED_CAST")
+        val keys = tuple[1] as List<AiApiKeyEntity>
+        @Suppress("UNCHECKED_CAST")
+        val models = tuple[2] as List<AiModelEntity>
+        @Suppress("UNCHECKED_CAST")
+        val entitlements = tuple[3] as List<AiEntitlementEntity>
+        @Suppress("UNCHECKED_CAST")
+        val usages = tuple[4] as List<AiQuotaUsageEntity>
 
-        providers.map { provider ->
-            val pKeys = keysByProvider[provider.id].orEmpty()
-            val verifiedKeyIds = if (storageOk) {
-                pKeys.filter { apiKeyManager.hasKey(it.id) }.map { it.id }.toSet()
-            } else {
-                emptySet()
-            }
-            val activeKeyExists = pKeys.any { it.isEnabled && it.id in verifiedKeyIds }
-            val pModels = modelsByProvider[provider.id].orEmpty().filter { m ->
-                m.isDiscovered || m.accountAccessStatus.equals("MANUAL", ignoreCase = true)
-            }
-            val pEnts = entByProvider[provider.id].orEmpty()
-            val pUsage = usageByProvider[provider.id].orEmpty()
+        fun buildBundles(now: Long): List<AiProviderBundle> {
+            val storageOk = apiKeyManager.isSecureStorageAvailable()
+            val keysByProvider = keys.groupBy { it.providerId }
+            val modelsByProvider = models.groupBy { it.providerId }
+            val entByProvider = entitlements.groupBy { it.providerId }
+            val usageByProvider = usages.groupBy { it.providerId }
 
-            val effectiveProvider = if (!activeKeyExists && provider.healthStatus == ProviderHealthStatus.CONNECTED) {
-                provider.copy(healthStatus = ProviderHealthStatus.NOT_CONNECTED)
-            } else {
-                provider
-            }
+            return providers.map { provider ->
+                val pKeys = keysByProvider[provider.id].orEmpty()
+                val verifiedKeyIds = if (storageOk) {
+                    pKeys.filter { apiKeyManager.hasKey(it.id) }.map { it.id }.toSet()
+                } else {
+                    emptySet()
+                }
+                val activeKeyExists = pKeys.any { it.isEnabled && it.id in verifiedKeyIds }
+                val pModels = modelsByProvider[provider.id].orEmpty().filter { m ->
+                    m.isDiscovered || m.accountAccessStatus.equals("MANUAL", ignoreCase = true)
+                }
+                val pEnts = entByProvider[provider.id].orEmpty()
+                val pUsage = usageByProvider[provider.id].orEmpty()
 
-            val evals = pModels.associate { m ->
-                m.modelId to ModelPolicyEngine.evaluateModel(
+                val effectiveProvider = if (!activeKeyExists && provider.healthStatus == ProviderHealthStatus.CONNECTED) {
+                    provider.copy(healthStatus = ProviderHealthStatus.NOT_CONNECTED)
+                } else {
+                    provider
+                }
+
+                val evals = pModels.associate { m ->
+                    m.modelId to ModelPolicyEngine.evaluateModel(
+                        provider = effectiveProvider,
+                        model = m,
+                        entitlements = pEnts,
+                        usageRecords = pUsage,
+                        hasValidKey = activeKeyExists,
+                        nowMillis = now
+                    )
+                }
+
+                AiProviderBundle(
                     provider = effectiveProvider,
-                    model = m,
+                    keys = pKeys,
+                    models = pModels,
+                    verifiedSecretKeyIds = verifiedKeyIds,
+                    isSecureStorageAvailable = storageOk,
                     entitlements = pEnts,
                     usageRecords = pUsage,
-                    hasValidKey = activeKeyExists,
-                    nowMillis = now
+                    quotaSnapshot = quotaManager.buildQuotaSnapshot(effectiveProvider, pUsage, now),
+                    modelEvaluations = evals
                 )
             }
+        }
 
-            AiProviderBundle(
-                provider = effectiveProvider,
-                keys = pKeys,
-                models = pModels,
-                verifiedSecretKeyIds = verifiedKeyIds,
-                isSecureStorageAvailable = storageOk,
-                entitlements = pEnts,
-                usageRecords = pUsage,
-                quotaSnapshot = quotaManager.buildQuotaSnapshot(effectiveProvider, pUsage, now),
-                modelEvaluations = evals
-            )
+        val initialNow = System.currentTimeMillis()
+        emit(buildBundles(initialNow))
+
+        // Automatically re-evaluate once upcoming short rate-limit cooldowns expire so UI & Resume unlock cleanly
+        var nextExpiry = usages.mapNotNull { it.cooldownUntilMillis }.filter { it > initialNow }.minOrNull()
+        while (nextExpiry != null) {
+            val currentNow = System.currentTimeMillis()
+            val waitMs = (nextExpiry - currentNow + 250L).coerceIn(250L, 120_000L)
+            delay(waitMs)
+            val refreshedNow = System.currentTimeMillis()
+            emit(buildBundles(refreshedNow))
+            nextExpiry = usages.mapNotNull { it.cooldownUntilMillis }.filter { it > refreshedNow }.minOrNull()
         }
     }
 
@@ -1994,11 +2034,21 @@ class AiProviderRepository(
         }
 
         providerDao.getProviderById(fail.providerId)?.let { p ->
+            val lowerReason = fail.reason.lowercase()
+            val isModelScopedRateLimit = fail.status == ProviderHealthStatus.RATE_LIMITED &&
+                (fail.parsedQuota?.remainingRequests == null || fail.parsedQuota.remainingRequests > 0) &&
+                (lowerReason.contains("for model") ||
+                    lowerReason.contains("on model") ||
+                    lowerReason.contains("model '") ||
+                    lowerReason.contains("model `") ||
+                    lowerReason.contains("tokens per minute"))
             val accountWideLimit = fail.status == ProviderHealthStatus.INVALID_KEY ||
                 fail.status == ProviderHealthStatus.QUOTA_EXHAUSTED ||
                 (fail.status == ProviderHealthStatus.RATE_LIMITED &&
+                    !isModelScopedRateLimit &&
                     (fail.parsedQuota?.retryAfterSeconds != null || fail.parsedQuota?.remainingRequests == 0))
-            val isPerModelOnlyFailure = fail.status == ProviderHealthStatus.MODEL_UNAVAILABLE ||
+            val isPerModelOnlyFailure = isModelScopedRateLimit ||
+                fail.status == ProviderHealthStatus.MODEL_UNAVAILABLE ||
                 fail.errorCategory == "MODEL_ACCESS_DENIED" ||
                 fail.errorCategory == "MODEL_RETIRED" ||
                 fail.errorCategory == "UNSUPPORTED_FORMAT"

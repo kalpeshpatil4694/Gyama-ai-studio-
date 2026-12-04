@@ -156,6 +156,10 @@ class ProductFactoryRepository(
             run.stages.firstOrNull { it.stage == FactoryStage.REQUIREMENT_UNDERSTANDING }?.outputSummary.orEmpty()
         } else ""
         var featureKeywords = extractFeatureKeywords(project)
+        val projectContextStr = "${project.name} ${project.description} ${project.requirements}".trim()
+        val isCrudDomain = featureKeywords.any {
+            it.lowercase() in setOf("task", "todo", "crud", "edit", "complete", "toggle")
+        } || Regex("""\b(task|todo|crud|checklist|kanban)\b""", RegexOption.IGNORE_CASE).containsMatchIn(projectContextStr)
         var architectureSummary = if (canResume) {
             run.stages.firstOrNull { it.stage == FactoryStage.TECHNICAL_ARCHITECTURE }?.outputSummary.orEmpty()
         } else ""
@@ -417,10 +421,11 @@ class ProductFactoryRepository(
 
                     FactoryStage.TECHNICAL_ARCHITECTURE -> {
                         markStage(stage, StageStatus.RUNNING, FactoryAgentRole.EXECUTIVE_AI, inputSummary = requirementsSummary.take(200))
+                        val domainBehaviorLabel = if (isCrudDomain) "state + validation + CRUD + XSS escaping" else "domain state + validation + accurate calculations/conversions + XSS escaping"
                         val archPrompt = """
                             You are GYAMA Technical Architect.
                             Design a clean zero-cost modular architecture for "${project.name}" (${run.targetPlatform.name}):
-                            Files: index.html (UI), styles.css (dark/responsive styling), storage.js (localStorage + JSON try/catch recovery), app.js (state + validation + CRUD + XSS escaping), tests/tests.json, tests/run_tests.html.
+                            Files: index.html (UI), styles.css (dark/responsive styling), storage.js (localStorage + JSON try/catch recovery), app.js ($domainBehaviorLabel), tests/tests.json, tests/run_tests.html.
                             Explicitly list DOM element IDs so HTML and JS stay 100% consistent.
                             Requirements context:
                             ${requirementsSummary.take(1000)}
@@ -461,10 +466,15 @@ class ProductFactoryRepository(
                     FactoryStage.DEVELOPMENT_PLANNING -> {
                         markStage(stage, StageStatus.RUNNING, FactoryAgentRole.PLANNING_AGENT, inputSummary = "Syncing Room development tasks")
                         val existingTitles = taskDao.getTasksForProjectSnapshot(project.id).map { it.title }.toSet()
+                        val backendTaskTitle = if (isCrudDomain) {
+                            "[BACKEND] Implement core CRUD, validation & error handling (app.js)"
+                        } else {
+                            "[BACKEND] Implement domain logic, validation & calculations (app.js)"
+                        }
                         val plannedTasks = listOf(
                             "[FRONTEND] Build responsive UI layout (index.html, styles.css)",
                             "[DATABASE] Implement safe localStorage persistence (storage.js)",
-                            "[BACKEND] Implement core CRUD, validation & error handling (app.js)",
+                            backendTaskTitle,
                             "[QA] Run build verifier & automated tests (tests/run_tests.html)",
                             "[SECURITY] Audit secrets, XSS & path safety",
                             "[EXECUTIVE] Package verified docs & deliverable ZIP"
@@ -477,7 +487,7 @@ class ProductFactoryRepository(
                                     TaskEntity(
                                         projectId = project.id,
                                         title = title,
-                                        notes = "Managed by GYAMA Planning Agent",
+                                        notes = "Assigned to GYAMA Specialist Team",
                                         status = TaskStatus.TODO,
                                         createdAt = ts,
                                         updatedAt = ts
@@ -529,85 +539,255 @@ class ProductFactoryRepository(
                     }
 
                     FactoryStage.SOURCE_CODE_GENERATION -> {
-                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.BACKEND_AGENT, inputSummary = "Generating complete multi-file application code")
-                        val codePrompt = """
-                            You are GYAMA's Engineering Team (Frontend, Backend, Database, QA Agents).
-                            Generate a complete, clean, working application for:
-                            Project: ${project.name}
-                            Description: ${project.description}
-                            Requirements:
-                            ${project.requirements.ifBlank { requirementsSummary }}
-                            Architecture:
-                            ${architectureSummary.take(1000)}
-
-                            Strict requirements:
-                            1. Output complete files using EXACT markers:
-                               ===FILE: index.html===
-                               ...
-                               ===END_FILE===
-                               ===FILE: styles.css===
-                               ...
-                               ===END_FILE===
-                               ===FILE: storage.js===
-                               ...
-                               ===END_FILE===
-                               ===FILE: app.js===
-                               ...
-                               ===END_FILE===
-                               ===FILE: tests/tests.json===
-                               ...
-                               ===END_FILE===
-                               ===FILE: tests/run_tests.html===
-                               ...
-                               ===END_FILE===
-                            2. Every DOM id used in app.js (getElementById / querySelector('#id')) MUST exist in index.html.
-                            3. storage.js MUST use localStorage.getItem / setItem with try/catch around JSON.parse.
-                            4. app.js MUST include empty-input validation (.trim()) with visible error message, XSS escaping helper (escapeHtml or textContent), and CRUD handlers.
-                            5. Zero API keys, zero eval(), zero http:// external URLs.
-                        """.trimIndent()
-
-                        when (val outcome = aiProviderRepository.executeAgentPrompt(AiRequest(codePrompt, taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = false, maxTokens = 4096))) {
-                            is AiRoutingOutcome.Success -> {
-                                recordAgentAiMetrics(FactoryAgentRole.BACKEND_AGENT, outcome)
-                                recordAgentAiMetrics(FactoryAgentRole.FRONTEND_AGENT, outcome)
-                                recordAgentAiMetrics(FactoryAgentRole.DATABASE_AGENT, outcome)
-                                val extracted = FactoryCodeRepairEngine.extractMarkedFiles(outcome.response.text)
-                                if (extracted.isEmpty()) {
-                                    val err = "AI did not return structured ===FILE: ...=== artifacts."
-                                    markStage(stage, StageStatus.FAILED, FactoryAgentRole.BACKEND_AGENT, errorDetail = err)
-                                    updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
-                                    projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
-                                    return run
-                                }
-                                generatedFilesInMemory = extracted
-                                val feTs = System.currentTimeMillis()
-                                updateRun { current ->
-                                    current.copy(
-                                        agentExecutions = current.agentExecutions.map { ag ->
-                                            if (ag.role == FactoryAgentRole.FRONTEND_AGENT) {
-                                                val doneCount = ag.completedTasks + 1
-                                                ag.copy(
-                                                    status = AgentExecutionStatus.COMPLETED,
-                                                    assignedTasks = maxOf(ag.assignedTasks, doneCount),
-                                                    completedTasks = doneCount,
-                                                    lastSummary = "Generated frontend UI & CSS modules.",
-                                                    updatedAtMillis = feTs
-                                                )
-                                            } else ag
-                                        }
-                                    )
-                                }
-                                markStage(
-                                    stage,
-                                    StageStatus.COMPLETED,
-                                    FactoryAgentRole.BACKEND_AGENT,
-                                    outputSummary = "Generated ${extracted.size} source/test file(s) via ${outcome.response.providerName}/${outcome.response.modelId}.",
-                                    artifactPaths = extracted.keys.toList()
-                                )
-                                stageIdx++
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.BACKEND_AGENT, inputSummary = "Dispatching modular generation across Specialist Agent Teams")
+                        val accumulatedFiles = linkedMapOf<String, String>()
+                        for (path in plannedFilePaths) {
+                            val existingOnDisk = workspaceManager.readWorkspaceFile(workspaceDir, path).getOrNull()
+                            if (!existingOnDisk.isNullOrBlank()) {
+                                accumulatedFiles[path] = existingOnDisk
                             }
-                            is AiRoutingOutcome.Failure -> return handleAiFailure(stage, FactoryAgentRole.BACKEND_AGENT, outcome)
                         }
+
+                        suspend fun persistAndCheckpoint(files: Map<String, String>) {
+                            for ((relPath, content) in files) {
+                                if (content.isNotBlank()) {
+                                    workspaceManager.writeWorkspaceFile(workspaceDir, relPath, content).onSuccess {
+                                        accumulatedFiles[relPath] = content
+                                    }
+                                }
+                            }
+                            val inv = workspaceManager.listWorkspaceFiles(workspaceDir)
+                            updateRun { it.copy(artifacts = inv) }
+                        }
+
+                        val reqContext = project.requirements.ifBlank { requirementsSummary }.take(1200)
+                        val featureHint = if (featureKeywords.isNotEmpty()) {
+                            "Include domain capabilities/terms: ${featureKeywords.joinToString(", ")}."
+                        } else ""
+                        var lastProviderLabel = ""
+
+                        // Team 1: Frontend Specialist Team (index.html + styles.css)
+                        if ("index.html" !in accumulatedFiles || "styles.css" !in accumulatedFiles) {
+                            val frontendPrompt = """
+                                You are GYAMA's Frontend Specialist Team (UI & CSS Engineering).
+                                Generate clean, accessible, mobile-responsive HTML5 & CSS for:
+                                Project: ${project.name}
+                                Description: ${project.description}
+                                Requirements: $reqContext
+                                $featureHint
+                                Architecture hints: ${architectureSummary.take(900)}
+
+                                Rules:
+                                1. Output ONLY `index.html` and `styles.css` using EXACT markers:
+                                   ===FILE: index.html===
+                                   <complete HTML5 linking styles.css, storage.js, app.js and interactive inputs/buttons + visible #errorBanner>
+                                   ===END_FILE===
+                                   ===FILE: styles.css===
+                                   <complete responsive dark-mode CSS>
+                                   ===END_FILE===
+                                2. Give every interactive input, select, button, error banner, and output container a clear `id`.
+                                3. Include `<script src="storage.js"></script>` and `<script src="app.js"></script>` at bottom of `<body>`.
+                                4. Zero API keys, zero eval(), zero http:// external URLs.
+                            """.trimIndent()
+
+                            when (val feOutcome = aiProviderRepository.executeAgentPrompt(
+                                AiRequest(frontendPrompt, taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = false, maxTokens = 2200)
+                            )) {
+                                is AiRoutingOutcome.Success -> {
+                                    recordAgentAiMetrics(FactoryAgentRole.FRONTEND_AGENT, feOutcome)
+                                    lastProviderLabel = "${feOutcome.response.providerName}/${feOutcome.response.modelId}"
+                                    val feFiles = FactoryCodeRepairEngine.extractMarkedFiles(
+                                        text = feOutcome.response.text,
+                                        expectedFiles = listOf("index.html", "styles.css")
+                                    )
+                                    if (feFiles.isEmpty()) {
+                                        val err = "Frontend Team did not return structured ===FILE: index.html=== / ===FILE: styles.css=== artifacts."
+                                        markStage(stage, StageStatus.FAILED, FactoryAgentRole.FRONTEND_AGENT, errorDetail = err)
+                                        updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                                        projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                        return run
+                                    }
+                                    persistAndCheckpoint(feFiles)
+                                    if (feFiles.size >= plannedFilePaths.size) {
+                                        recordAgentAiMetrics(FactoryAgentRole.BACKEND_AGENT, feOutcome)
+                                        recordAgentAiMetrics(FactoryAgentRole.DATABASE_AGENT, feOutcome)
+                                    }
+                                }
+                                is AiRoutingOutcome.Failure -> return handleAiFailure(stage, FactoryAgentRole.FRONTEND_AGENT, feOutcome)
+                            }
+                        }
+
+                        // Team 2: Database & Persistence Specialist Team (storage.js)
+                        if ("storage.js" !in accumulatedFiles) {
+                            val storagePrompt = """
+                                You are GYAMA's Database & Persistence Specialist Team.
+                                Generate ONLY `storage.js` for "${project.name}" ($reqContext).
+                                Rules:
+                                1. Implement browser `localStorage` persistence using `localStorage.getItem` and `localStorage.setItem`.
+                                2. Wrap `JSON.parse` inside `try { ... } catch (e) { ... }` with safe fallback defaults.
+                                3. Export clean top-level helper functions for saving/loading app state/history/records.
+                                4. Zero API keys, zero eval().
+                                Output ONLY using EXACT markers:
+                                ===FILE: storage.js===
+                                <complete storage.js>
+                                ===END_FILE===
+                            """.trimIndent()
+
+                            when (val dbOutcome = aiProviderRepository.executeAgentPrompt(
+                                AiRequest(storagePrompt, taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = false, maxTokens = 1024)
+                            )) {
+                                is AiRoutingOutcome.Success -> {
+                                    recordAgentAiMetrics(FactoryAgentRole.DATABASE_AGENT, dbOutcome)
+                                    lastProviderLabel = "${dbOutcome.response.providerName}/${dbOutcome.response.modelId}"
+                                    val dbFiles = FactoryCodeRepairEngine.extractMarkedFiles(
+                                        text = dbOutcome.response.text,
+                                        expectedFiles = listOf("storage.js")
+                                    )
+                                    if ("storage.js" !in dbFiles) {
+                                        val err = "Database Team did not return valid ===FILE: storage.js=== module."
+                                        markStage(stage, StageStatus.FAILED, FactoryAgentRole.DATABASE_AGENT, errorDetail = err)
+                                        updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                                        projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                        return run
+                                    }
+                                    persistAndCheckpoint(dbFiles)
+                                }
+                                is AiRoutingOutcome.Failure -> return handleAiFailure(stage, FactoryAgentRole.DATABASE_AGENT, dbOutcome)
+                            }
+                        }
+
+                        // Team 3: Backend & Domain Logic Specialist Team (app.js)
+                        if ("app.js" !in accumulatedFiles) {
+                            val htmlContent = accumulatedFiles["index.html"].orEmpty()
+                            val htmlIds = extractHtmlIds(htmlContent)
+                            val inlineCalls = extractInlineHandlerNames(htmlContent)
+                            val storageFns = extractJsFunctionSignatures(accumulatedFiles["storage.js"].orEmpty())
+                            val domainGuidance = if (isCrudDomain) {
+                                "Implement full create/add, edit/update, toggle/complete, delete/remove, and render functions plus empty-input `.trim()` validation."
+                            } else {
+                                "Implement accurate domain formulas/conversions, modular calculation functions, interactive event listeners (input/change/click/submit), live DOM updates, and numeric validation (`isNaN` / `Number.isFinite` / `parseFloat`). Keep units, categories, and math scientifically accurate."
+                            }
+                            val backendPrompt = """
+                                You are GYAMA's Backend & Domain Logic Specialist Team.
+                                Generate ONLY `app.js` for:
+                                Project: ${project.name} (${project.description})
+                                Requirements: $reqContext
+                                $featureHint
+
+                                Exact Contracts (MUST match 100%):
+                                - HTML DOM IDs defined in index.html: ${htmlIds.joinToString(", ").ifBlank { "none detected" }}
+                                - Every `document.getElementById('...')` or `querySelector('#...')` MUST use ONLY IDs from the list above!
+                                ${if (inlineCalls.isNotEmpty()) "- Inline HTML handlers you MUST define as functions: ${inlineCalls.joinToString(", ")}\n" else ""}- Functions already defined in storage.js: ${storageFns.joinToString(", ").ifBlank { "check storage.js" }}
+
+                                Logic & Quality Requirements:
+                                1. $domainGuidance
+                                2. Show clear visible validation errors in the UI error element whenever input is empty or invalid.
+                                3. Include an `escapeHtml(text)` helper (or `.textContent`) for XSS-safe DOM rendering.
+                                4. Ensure all quotes, template strings, regex literals, braces, and parentheses are properly balanced.
+                                5. Zero API keys, zero `eval()`, zero `http://` URLs.
+
+                                Output ONLY using EXACT markers:
+                                ===FILE: app.js===
+                                <complete app.js>
+                                ===END_FILE===
+                            """.trimIndent()
+
+                            when (val beOutcome = aiProviderRepository.executeAgentPrompt(
+                                AiRequest(backendPrompt, taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = false, maxTokens = 2600)
+                            )) {
+                                is AiRoutingOutcome.Success -> {
+                                    recordAgentAiMetrics(FactoryAgentRole.BACKEND_AGENT, beOutcome)
+                                    lastProviderLabel = "${beOutcome.response.providerName}/${beOutcome.response.modelId}"
+                                    val beFiles = FactoryCodeRepairEngine.extractMarkedFiles(
+                                        text = beOutcome.response.text,
+                                        expectedFiles = listOf("app.js")
+                                    )
+                                    if ("app.js" !in beFiles) {
+                                        val err = "Backend Team did not return valid ===FILE: app.js=== module."
+                                        markStage(stage, StageStatus.FAILED, FactoryAgentRole.BACKEND_AGENT, errorDetail = err)
+                                        updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                                        projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                        return run
+                                    }
+                                    persistAndCheckpoint(beFiles)
+                                }
+                                is AiRoutingOutcome.Failure -> return handleAiFailure(stage, FactoryAgentRole.BACKEND_AGENT, beOutcome)
+                            }
+                        }
+
+                        // Team 4: QA & Verification Specialist Team (tests/tests.json + tests/run_tests.html)
+                        if ("tests/tests.json" !in accumulatedFiles || "tests/run_tests.html" !in accumulatedFiles) {
+                            val storageFns = extractJsFunctionSignatures(accumulatedFiles["storage.js"].orEmpty())
+                            val appFns = extractJsFunctionSignatures(accumulatedFiles["app.js"].orEmpty()).take(10)
+                            val qaPrompt = """
+                                You are GYAMA's QA & Test Engineering Team.
+                                Generate ONLY `tests/tests.json` and `tests/run_tests.html` for "${project.name}" ($reqContext).
+                                Available storage.js functions: ${storageFns.joinToString(", ").ifBlank { "localStorage helpers" }}
+                                Available app.js functions: ${appFns.joinToString(", ").ifBlank { "app handlers" }}
+
+                                Rules:
+                                1. `tests/tests.json`: valid JSON object containing `"testCases"` array with at least 4 realistic domain test cases (`id`, `name`, `expected`).
+                                2. `tests/run_tests.html`: standalone browser HTML test runner with `<pre id="results"></pre>`, `<script src="../storage.js"></script>`, and inline `<script>` defining `function assert(cond, msg)` and verifying exported functions & edge cases cleanly without depending on missing DOM nodes.
+                                3. Output ONLY using EXACT markers:
+                                   ===FILE: tests/tests.json===
+                                   <valid JSON>
+                                   ===END_FILE===
+                                   ===FILE: tests/run_tests.html===
+                                   <complete HTML test runner>
+                                   ===END_FILE===
+                            """.trimIndent()
+
+                            when (val qaOutcome = aiProviderRepository.executeAgentPrompt(
+                                AiRequest(qaPrompt, taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = false, maxTokens = 1600)
+                            )) {
+                                is AiRoutingOutcome.Success -> {
+                                    recordAgentAiMetrics(FactoryAgentRole.QA_AGENT, qaOutcome)
+                                    lastProviderLabel = "${qaOutcome.response.providerName}/${qaOutcome.response.modelId}"
+                                    val qaFiles = FactoryCodeRepairEngine.extractMarkedFiles(
+                                        text = qaOutcome.response.text,
+                                        expectedFiles = listOf("tests/tests.json", "tests/run_tests.html")
+                                    )
+                                    if (qaFiles.isNotEmpty()) {
+                                        persistAndCheckpoint(qaFiles)
+                                    }
+                                }
+                                is AiRoutingOutcome.Failure -> return handleAiFailure(stage, FactoryAgentRole.QA_AGENT, qaOutcome)
+                            }
+                        }
+
+                        if (accumulatedFiles.isEmpty()) {
+                            val err = "AI did not return structured ===FILE: ...=== artifacts."
+                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.BACKEND_AGENT, errorDetail = err)
+                            updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                            return run
+                        }
+                        generatedFilesInMemory = accumulatedFiles.toMap()
+                        val feTs = System.currentTimeMillis()
+                        updateRun { current ->
+                            current.copy(
+                                agentExecutions = current.agentExecutions.map { ag ->
+                                    if (ag.role == FactoryAgentRole.FRONTEND_AGENT) {
+                                        val doneCount = ag.completedTasks + 1
+                                        ag.copy(
+                                            status = AgentExecutionStatus.COMPLETED,
+                                            assignedTasks = maxOf(ag.assignedTasks, doneCount),
+                                            completedTasks = doneCount,
+                                            lastSummary = "Frontend Team completed UI & CSS modules.",
+                                            updatedAtMillis = feTs
+                                        )
+                                    } else ag
+                                }
+                            )
+                        }
+                        markStage(
+                            stage,
+                            StageStatus.COMPLETED,
+                            FactoryAgentRole.BACKEND_AGENT,
+                            outputSummary = "Generated ${accumulatedFiles.size} source/test file(s) via Specialist Teams (${lastProviderLabel.ifBlank { "verified cache" }}).",
+                            artifactPaths = accumulatedFiles.keys.toList()
+                        )
+                        stageIdx++
                     }
 
                     FactoryStage.FILE_AND_FOLDER_CREATION -> {
@@ -678,7 +858,11 @@ class ProductFactoryRepository(
 
                     FactoryStage.AUTOMATED_TESTING -> {
                         markStage(stage, StageStatus.RUNNING, FactoryAgentRole.QA_AGENT, inputSummary = "Running automated verification & functional tests")
-                        val testReport = buildAndTestEngine.runAutomatedTests(workspaceDir, featureKeywords)
+                        val testReport = buildAndTestEngine.runAutomatedTests(
+                            projectDir = workspaceDir,
+                            expectedFeatures = featureKeywords,
+                            projectContext = projectContextStr
+                        )
                         updateRun { it.copy(testReport = testReport) }
                         executionLogs += "TESTS: ${testReport.passedTests}/${testReport.totalTests} passed in ${testReport.durationMs}ms."
                         if (testReport.passed) {
@@ -807,7 +991,11 @@ class ProductFactoryRepository(
                         markStage(stage, StageStatus.RUNNING, FactoryAgentRole.QA_AGENT, inputSummary = "Re-verifying build and full test suite after bug fix")
                         val newBuild = buildAndTestEngine.runBuildVerification(workspaceDir, run.targetPlatform)
                         val newTests = if (newBuild.passed) {
-                            buildAndTestEngine.runAutomatedTests(workspaceDir, featureKeywords)
+                            buildAndTestEngine.runAutomatedTests(
+                                projectDir = workspaceDir,
+                                expectedFeatures = featureKeywords,
+                                projectContext = projectContextStr
+                            )
                         } else {
                             null
                         }
@@ -1056,9 +1244,57 @@ class ProductFactoryRepository(
 
     private fun extractFeatureKeywords(project: ProjectEntity): List<String> {
         val raw = "${project.name} ${project.description} ${project.requirements}".lowercase()
-        val candidates = listOf("task", "add", "edit", "delete", "complete", "local")
-        return candidates.filter { raw.contains(it) }
+        val isCrud = Regex("""\b(task|todo|crud|checklist|kanban)\b""").containsMatchIn(raw)
+        if (isCrud) {
+            val candidates = listOf("task", "add", "edit", "delete", "complete", "local")
+            return candidates.filter { raw.contains(it) }
+        }
+        val mapped = linkedSetOf<String>()
+        if ("convert" in raw || "converter" in raw || "conversion" in raw) mapped += "convert"
+        if ("unit" in raw) mapped += "unit"
+        if ("calc" in raw || "calculator" in raw || "calculate" in raw) mapped += "calc"
+        if ("expense" in raw || "budget" in raw) mapped += "budget"
+        if ("timer" in raw || "stopwatch" in raw) mapped += "timer"
+        if ("note" in raw) mapped += "note"
+        if ("quiz" in raw) mapped += "quiz"
+        if (mapped.isNotEmpty()) return mapped.take(3)
+
+        val stopWords = setOf(
+            "with", "from", "that", "this", "your", "app", "application", "simple",
+            "using", "offline", "local", "web", "tool", "system", "build", "make",
+            "create", "requirements", "description", "project", "feature", "features"
+        )
+        return Regex("""[a-z]{4,}""")
+            .findAll(raw)
+            .map { it.value }
+            .filter { it !in stopWords }
+            .distinct()
+            .take(3)
+            .toList()
     }
+
+    private fun extractHtmlIds(html: String): List<String> =
+        Regex("""\bid\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .findAll(html)
+            .map { it.groupValues[1].trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .toList()
+
+    private fun extractInlineHandlerNames(html: String): List<String> =
+        Regex("""\bon[a-z]+\s*=\s*["']\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\(""", RegexOption.IGNORE_CASE)
+            .findAll(html)
+            .map { it.groupValues[1].trim() }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .toList()
+
+    private fun extractJsFunctionSignatures(js: String): List<String> =
+        Regex("""\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^)]*)\)""")
+            .findAll(js)
+            .map { "${it.groupValues[1]}(${it.groupValues[2].trim()})" }
+            .distinct()
+            .toList()
 
     private fun generateProjectDocumentation(
         project: ProjectEntity,

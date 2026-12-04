@@ -11,6 +11,7 @@ import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
 import com.gyama.app.core.export.BackupExporter
 import com.gyama.app.core.export.ExportedFileResult
+import com.gyama.app.core.factory.FactoryCodeRepairEngine
 import com.gyama.app.core.factory.FactoryJsonCodec
 import com.gyama.app.core.factory.FactoryProjectRun
 import com.gyama.app.core.factory.FactoryRunStatus
@@ -866,6 +867,293 @@ class AutonomousProductFactoryTest {
                     ProductFactoryRepository.REQUIRED_DELIVERY_ZIP_ENTRIES
                 ).isSuccess
             )
+        } finally {
+            exportedZipToDelete?.delete()
+            db.close()
+        }
+    }
+
+    @Test
+    fun jsVerifierAllowsValidRegexLiteralsAndTemplateInterpolationExpressions() {
+        val wsManager = FactoryWorkspaceManager(File(tempRoot, "js_regex_ws"))
+        val ws = wsManager.workspaceDirForProject(202L, "RegexTemplateApp")
+        wsManager.writeWorkspaceFile(
+            ws,
+            "index.html",
+            "<!DOCTYPE html><html><head><link rel=\"stylesheet\" href=\"styles.css\"></head><body><input id=\"valInput\" /><button id=\"calcBtn\">Calc</button><div id=\"out\"></div><script src=\"storage.js\"></script><script src=\"app.js\"></script></body></html>"
+        ).getOrThrow()
+        wsManager.writeWorkspaceFile(ws, "styles.css", "body { background: #111; color: #eee; padding: 16px; margin: 0; font-family: sans-serif; }").getOrThrow()
+        wsManager.writeWorkspaceFile(
+            ws,
+            "storage.js",
+            "function loadHistory(){ try { return JSON.parse(localStorage.getItem('h') || '[]'); } catch (e) { return []; } } function saveHistory(v){ localStorage.setItem('h', JSON.stringify(v)); }"
+        ).getOrThrow()
+        wsManager.writeWorkspaceFile(
+            ws,
+            "app.js",
+            """
+            function escapeHtml(text) {
+              return String(text).replace(/[&<>"']/g, function(ch) {
+                const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+                return map[ch] || ch;
+              });
+            }
+            function renderEntry(label, value) {
+              const sanitized = String(value).replace(/[^0-9.-]/g, '');
+              return `<div class="row">${'$'}{escapeHtml(label + ' [m]')}: ${'$'}{escapeHtml(sanitized)}</div>`;
+            }
+            document.getElementById('calcBtn').addEventListener('click', function() {
+              const raw = document.getElementById('valInput').value;
+              document.getElementById('out').innerHTML = renderEntry('Result', raw);
+            });
+            """.trimIndent()
+        ).getOrThrow()
+
+        val engine = PortableWebBuildAndTestEngine(wsManager)
+        val report = engine.runBuildVerification(ws, TargetRuntimePlatform.PORTABLE_WEB_APP)
+        assertTrue(
+            "Expected zero JS diagnostics, got: ${report.diagnostics.joinToString { "${it.filePath}:${it.lineNumber} ${it.message}" }}",
+            report.passed
+        )
+        assertEquals(0, report.diagnostics.size)
+    }
+
+    @Test
+    fun repairEngineExtractsMarkdownFencedFallbackBlocksAndMissingTargetFiles() {
+        val markdownOnlyResponse = """
+            Here is the repaired file:
+            ### app.js
+            ```javascript
+            function escapeHtml(t) { return String(t); }
+            ```
+
+            **`tests/run_tests.html`**
+            ```html
+            <!DOCTYPE html><html><body><pre id="results">PASS</pre></body></html>
+            ```
+        """.trimIndent()
+        val extracted = FactoryCodeRepairEngine.extractMarkedFiles(markdownOnlyResponse)
+        assertEquals(2, extracted.size)
+        assertTrue(extracted["app.js"]!!.contains("function escapeHtml"))
+        assertTrue(extracted["tests/run_tests.html"]!!.contains("PASS"))
+
+        val singleBlockResponse = """
+            ```js
+            function loadAll() { return []; }
+            ```
+        """.trimIndent()
+        val singleExtracted = FactoryCodeRepairEngine.extractMarkedFiles(
+            singleBlockResponse,
+            expectedFiles = listOf("storage.js")
+        )
+        assertEquals(1, singleExtracted.size)
+        assertTrue(singleExtracted["storage.js"]!!.contains("loadAll"))
+    }
+
+    @Test
+    fun multiTeamSpecialistPipelineCompletesNonCrudCivilEngineeringUnitConverterEndToEnd() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        var frontendTeamCalls = 0
+        var databaseTeamCalls = 0
+        var backendTeamCalls = 0
+        var qaTeamCalls = 0
+
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"openai/gpt-oss-120b","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val prompt = extractUserPrompt(jsonBody)
+                return when {
+                    prompt.contains("Frontend Specialist Team") -> {
+                        frontendTeamCalls++
+                        val fePayload = """
+                            ===FILE: index.html===
+                            <!DOCTYPE html>
+                            <html lang="en">
+                            <head>
+                              <meta charset="UTF-8" />
+                              <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+                              <title>Civil Engineering Unit Converter</title>
+                              <link rel="stylesheet" href="styles.css" />
+                            </head>
+                            <body>
+                              <main class="container">
+                                <h1>Civil Engineering Unit Converter Calculator</h1>
+                                <p id="errorBanner" class="error hidden"></p>
+                                <form id="converterForm">
+                                  <select id="categorySelect"><option value="length">Length</option><option value="stress">Stress</option></select>
+                                  <input id="valueInput" type="number" step="any" placeholder="Enter value" />
+                                  <select id="fromUnit"><option value="m">Meter (m)</option><option value="ft">Foot (ft)</option></select>
+                                  <select id="toUnit"><option value="ft">Foot (ft)</option><option value="m">Meter (m)</option></select>
+                                  <button id="convertBtn" type="submit">Convert</button>
+                                </form>
+                                <div id="resultOutput"></div>
+                                <ul id="historyList"></ul>
+                              </main>
+                              <script src="storage.js"></script>
+                              <script src="app.js"></script>
+                            </body>
+                            </html>
+                            ===END_FILE===
+                            ===FILE: styles.css===
+                            body { font-family: system-ui, sans-serif; background: #0d1117; color: #f0f6fc; margin: 0; padding: 24px; }
+                            .container { max-width: 720px; margin: 0 auto; background: #161b22; padding: 20px; border-radius: 12px; }
+                            .error { color: #ff7b72; font-size: 14px; }
+                            .hidden { display: none; }
+                            ===END_FILE===
+                        """.trimIndent()
+                        Result.success(aiTextResponse(fePayload, tokens = 70))
+                    }
+                    prompt.contains("Database & Persistence Specialist Team") -> {
+                        databaseTeamCalls++
+                        val dbPayload = """
+                            ===FILE: storage.js===
+                            const CONV_KEY = 'civil_unit_converter_history_v1';
+                            function loadConversions() {
+                              try {
+                                const raw = localStorage.getItem(CONV_KEY);
+                                return raw ? JSON.parse(raw) : [];
+                              } catch (e) {
+                                return [];
+                              }
+                            }
+                            function saveConversions(entries) {
+                              localStorage.setItem(CONV_KEY, JSON.stringify(entries));
+                            }
+                            ===END_FILE===
+                        """.trimIndent()
+                        Result.success(aiTextResponse(dbPayload, tokens = 40))
+                    }
+                    prompt.contains("Backend & Domain Logic Specialist Team") -> {
+                        backendTeamCalls++
+                        // Contract check: exact HTML DOM IDs & storage.js signatures injected into Backend team prompt
+                        assertTrue(prompt.contains("converterForm"))
+                        assertTrue(prompt.contains("valueInput"))
+                        assertTrue(prompt.contains("loadConversions()"))
+                        val bePayload = """
+                            ===FILE: app.js===
+                            const UNIT_FACTORS = { m: 1, ft: 0.3048, mpa: 1e6, psi: 6894.757 };
+                            function escapeHtml(text) {
+                              return String(text).replace(/[&<>"']/g, function(ch) {
+                                return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+                              });
+                            }
+                            function convertCivilUnits(val, fromU, toU) {
+                              const base = val * (UNIT_FACTORS[fromU] || 1);
+                              return base / (UNIT_FACTORS[toU] || 1);
+                            }
+                            function showError(msg) {
+                              const banner = document.getElementById('errorBanner');
+                              banner.textContent = msg;
+                              banner.classList.remove('hidden');
+                            }
+                            function renderHistory(items) {
+                              const list = document.getElementById('historyList');
+                              list.innerHTML = items.map(item => `<li>${'$'}{escapeHtml(item.summary)}</li>`).join('');
+                            }
+                            let historyItems = loadConversions();
+                            document.getElementById('converterForm').addEventListener('submit', function(e) {
+                              e.preventDefault();
+                              const raw = document.getElementById('valueInput').value.replace(/[^0-9.-]/g, '');
+                              const num = parseFloat(raw);
+                              if (!raw || isNaN(num) || !Number.isFinite(num)) {
+                                showError('Enter a valid engineering numeric value.');
+                                return;
+                              }
+                              const fromU = document.getElementById('fromUnit').value;
+                              const toU = document.getElementById('toUnit').value;
+                              const out = convertCivilUnits(num, fromU, toU);
+                              const summary = `${'$'}{num} ${'$'}{fromU} = ${'$'}{out.toFixed(4)} ${'$'}{toU}`;
+                              document.getElementById('resultOutput').textContent = summary;
+                              historyItems.unshift({ summary });
+                              saveConversions(historyItems.slice(0, 20));
+                              renderHistory(historyItems);
+                            });
+                            renderHistory(historyItems);
+                            ===END_FILE===
+                        """.trimIndent()
+                        Result.success(aiTextResponse(bePayload, tokens = 80))
+                    }
+                    prompt.contains("QA & Test Engineering Team") -> {
+                        qaTeamCalls++
+                        val qaPayload = """
+                            ===FILE: tests/tests.json===
+                            {
+                              "testCases": [
+                                { "id": "TC1", "name": "Convert meters to feet accurately", "expected": "1 m = 3.2808 ft" },
+                                { "id": "TC2", "name": "Reject non-numeric or empty input", "expected": "Visible error banner shown" },
+                                { "id": "TC3", "name": "Persist conversion history in localStorage", "expected": "loadConversions returns saved entries" },
+                                { "id": "TC4", "name": "Corrupt JSON recovery returns empty array", "expected": "Graceful fallback without throwing" }
+                              ]
+                            }
+                            ===END_FILE===
+                            ===FILE: tests/run_tests.html===
+                            <!DOCTYPE html>
+                            <html lang="en">
+                            <head><meta charset="UTF-8" /><title>Unit Converter Tests</title></head>
+                            <body>
+                              <h1>Civil Unit Converter Tests</h1>
+                              <pre id="results"></pre>
+                              <script src="../storage.js"></script>
+                              <script>
+                                function assert(cond, msg) { if (!cond) throw new Error(msg); }
+                                assert(typeof loadConversions === 'function', 'loadConversions exists');
+                                assert(typeof saveConversions === 'function', 'saveConversions exists');
+                                document.getElementById('results').textContent = 'PASS';
+                              </script>
+                            </body>
+                            </html>
+                            ===END_FILE===
+                        """.trimIndent()
+                        Result.success(aiTextResponse(qaPayload, tokens = 50))
+                    }
+                    prompt.contains("Technical Architect") ->
+                        Result.success(aiTextResponse("DOM IDs: converterForm, categorySelect, valueInput, fromUnit, toUnit, convertBtn, resultOutput, historyList, errorBanner.", tokens = 35))
+                    else ->
+                        Result.success(aiTextResponse("Civil engineering unit converter calculator with length & stress conversions.", tokens = 25))
+                }
+            }
+        }
+
+        var exportedZipToDelete: File? = null
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(
+                    name = "calculator",
+                    description = "civil engineering",
+                    requirements = "unit converter",
+                    priority = ProjectPriority.HIGH
+                )
+            )
+            val factoryRepo = ProductFactoryRepository(
+                db,
+                aiRepo,
+                BackupExporter(context),
+                FactoryWorkspaceManager(File(tempRoot, "workspaces")),
+                FactoryRunStore(File(tempRoot, "runs"))
+            )
+            val run = factoryRepo.startOrResumeRun(projectId)
+            exportedZipToDelete = File(run.zipDeliverablePath)
+
+            assertEquals(1, frontendTeamCalls)
+            assertEquals(1, databaseTeamCalls)
+            assertEquals(1, backendTeamCalls)
+            assertEquals(1, qaTeamCalls)
+            assertEquals(FactoryRunStatus.COMPLETED, run.status)
+            assertNotNull(run.buildReport)
+            assertTrue(run.buildReport!!.passed)
+            assertNotNull(run.testReport)
+            assertTrue(run.testReport!!.passed)
+            assertEquals(8, run.testReport!!.totalTests)
+            assertEquals(8, run.testReport!!.passedTests)
+            assertNotNull(run.securityReport)
+            assertTrue(run.securityReport!!.passed)
+            assertTrue(exportedZipToDelete.exists())
         } finally {
             exportedZipToDelete?.delete()
             db.close()
