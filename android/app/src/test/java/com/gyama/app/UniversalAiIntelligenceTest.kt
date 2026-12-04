@@ -1826,7 +1826,7 @@ class UniversalAiIntelligenceTest {
             repo.discoverModelsForProvider("groq").getOrThrow()
 
             // Verify both models first, then trigger TPM 429 specifically on gpt-oss-20b during routing
-            val models = db.aiModelDao().getModelsForProviderSnapshot("groq")
+            val models: List<AiModelEntity> = db.aiModelDao().getModelsForProvider("groq")
             val m20 = models.first { it.modelId == "openai/gpt-oss-20b" }
             val m120 = models.first { it.modelId == "openai/gpt-oss-120b" }
             repo.setDefaultModel(m20)

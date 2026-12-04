@@ -99,7 +99,12 @@ class SecurePrefs internal constructor(
     fun remove(key: String) {
         val prefs = requireEncryptedPrefs()
         try {
-            prefs.edit().remove(key).commit()
+            val committed = prefs.edit().remove(key).commit()
+            if (!committed) {
+                throw SecureStorageUnavailableException("Failed to commit encrypted preference removal securely.")
+            }
+        } catch (ex: SecureStorageUnavailableException) {
+            throw ex
         } catch (ex: Exception) {
             throw SecureStorageUnavailableException("Encrypted storage delete failed.", ex)
         }
@@ -108,7 +113,12 @@ class SecurePrefs internal constructor(
     fun clearAll() {
         val prefs = requireEncryptedPrefs()
         try {
-            prefs.edit().clear().commit()
+            val committed = prefs.edit().clear().commit()
+            if (!committed) {
+                throw SecureStorageUnavailableException("Failed to commit encrypted preferences clear securely.")
+            }
+        } catch (ex: SecureStorageUnavailableException) {
+            throw ex
         } catch (ex: Exception) {
             throw SecureStorageUnavailableException("Encrypted storage clear failed.", ex)
         }

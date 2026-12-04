@@ -180,7 +180,11 @@ class FactoryWorkspaceManager(
                 var entry = zis.nextEntry
                 while (entry != null) {
                     val name = entry.name.replace('\\', '/')
-                    if (name.isBlank() || name.startsWith("/") || name.split('/').any { it == ".." }) {
+                    if (name.isBlank() ||
+                        name.contains('\u0000') ||
+                        name.startsWith("/") ||
+                        name.split('/').any { it == ".." || it.contains(':') }
+                    ) {
                         throw SecurityException("Unsafe ZIP entry path detected: ${entry.name}")
                     }
                     if (!entry.isDirectory) {

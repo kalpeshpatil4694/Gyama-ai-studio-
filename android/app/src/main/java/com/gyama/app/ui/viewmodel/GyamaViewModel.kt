@@ -10,7 +10,9 @@ import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
 import com.gyama.app.core.factory.FactoryDashboardSummary
 import com.gyama.app.core.factory.FactoryProjectRun
+import com.gyama.app.core.factory.FactoryRunStatus
 import com.gyama.app.core.factory.TargetRuntimePlatform
+import com.gyama.app.worker.FactoryWorkScheduler
 import com.gyama.app.core.future.ExpansionModuleInfo
 import com.gyama.app.core.future.OfflineExpansionRegistry
 import com.gyama.app.data.local.entity.DeliverableFileEntity
@@ -23,6 +25,7 @@ import com.gyama.app.data.repository.ProjectWithStats
 import com.gyama.app.data.repository.SettingsRepository
 import com.gyama.app.data.repository.UserSettings
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -73,7 +76,9 @@ class GyamaViewModel(
     private val repository: GyamaRepository,
     private val settingsRepository: SettingsRepository,
     private val expansionRegistry: OfflineExpansionRegistry,
-    private val productFactoryRepository: ProductFactoryRepository? = null
+    private val productFactoryRepository: ProductFactoryRepository? = null,
+    private val factoryWorkScheduler: FactoryWorkScheduler? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
@@ -122,6 +127,9 @@ class GyamaViewModel(
             matchesQuery && matchesStatus
         }
 
+        val persistentActiveIds = factoryData.first
+            .filterValues { it.status == FactoryRunStatus.RUNNING || it.status == FactoryRunStatus.QUEUED }
+            .keys
         GyamaUiState(
             isLoading = false,
             settings = core.settings,
@@ -133,7 +141,7 @@ class GyamaViewModel(
             localAssistantNotes = transient.notes,
             factoryRuns = factoryData.first,
             factoryDashboard = factoryData.second,
-            activeFactoryProjectIds = factoryData.third,
+            activeFactoryProjectIds = factoryData.third + persistentActiveIds,
             searchQuery = transient.query,
             statusFilter = transient.statusFilter,
             feedbackMessageKey = transient.feedback,
@@ -210,6 +218,7 @@ class GyamaViewModel(
 
     fun deleteProject(project: ProjectEntity, onDeleted: () -> Unit = {}) {
         safeLaunch(errorKey = "operation_failed") {
+            factoryWorkScheduler?.cancelFactoryRun(project.id)
             repository.deleteProject(project)
             withContext(Dispatchers.IO) {
                 productFactoryRepository?.deleteRunAndWorkspace(project.id)
@@ -332,11 +341,46 @@ class GyamaViewModel(
         resume: Boolean = true
     ) {
         val factoryRepo = productFactoryRepository ?: return
-        if (projectId in _activeFactoryProjects.value) return
+        val existingStatus = factoryRepo.getRunSnapshot(projectId)?.status
+        if (projectId in _activeFactoryProjects.value ||
+            existingStatus == FactoryRunStatus.RUNNING ||
+            existingStatus == FactoryRunStatus.QUEUED
+        ) {
+            return
+        }
+
+        val scheduler = factoryWorkScheduler
+        if (scheduler != null) {
+            viewModelScope.launch {
+                _activeFactoryProjects.value = _activeFactoryProjects.value + projectId
+                try {
+                    withContext(ioDispatcher) {
+                        factoryRepo.prepareRunForBackgroundQueue(
+                            projectId = projectId,
+                            targetPlatform = targetPlatform,
+                            resumeIfPausedOrInterrupted = resume
+                        )
+                        scheduler.enqueueFactoryRun(
+                            projectId = projectId,
+                            targetPlatform = targetPlatform,
+                            resume = true
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    _error.value = "operation_failed"
+                } finally {
+                    _activeFactoryProjects.value = _activeFactoryProjects.value - projectId
+                }
+            }
+            return
+        }
+
         viewModelScope.launch {
             _activeFactoryProjects.value = _activeFactoryProjects.value + projectId
             try {
-                withContext(Dispatchers.IO) {
+                withContext(ioDispatcher) {
                     factoryRepo.startOrResumeRun(
                         projectId = projectId,
                         targetPlatform = targetPlatform,
@@ -354,13 +398,16 @@ class GyamaViewModel(
     }
 
     fun resumeAutonomousFactory(projectId: Long) {
-        startAutonomousFactory(projectId = projectId, resume = true)
+        val existingPlatform = productFactoryRepository?.getRunSnapshot(projectId)?.targetPlatform
+            ?: TargetRuntimePlatform.PORTABLE_WEB_APP
+        startAutonomousFactory(projectId = projectId, targetPlatform = existingPlatform, resume = true)
     }
 
     fun cancelAutonomousFactory(projectId: Long) {
         val factoryRepo = productFactoryRepository ?: return
         safeLaunch {
-            withContext(Dispatchers.IO) {
+            factoryWorkScheduler?.cancelFactoryRun(projectId)
+            withContext(ioDispatcher) {
                 factoryRepo.cancelRun(projectId)
             }
         }
@@ -385,7 +432,8 @@ class GyamaViewModel(
         private val repository: GyamaRepository,
         private val settingsRepository: SettingsRepository,
         private val expansionRegistry: OfflineExpansionRegistry,
-        private val productFactoryRepository: ProductFactoryRepository? = null
+        private val productFactoryRepository: ProductFactoryRepository? = null,
+        private val factoryWorkScheduler: FactoryWorkScheduler? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -393,7 +441,8 @@ class GyamaViewModel(
                 repository = repository,
                 settingsRepository = settingsRepository,
                 expansionRegistry = expansionRegistry,
-                productFactoryRepository = productFactoryRepository
+                productFactoryRepository = productFactoryRepository,
+                factoryWorkScheduler = factoryWorkScheduler
             ) as T
         }
     }

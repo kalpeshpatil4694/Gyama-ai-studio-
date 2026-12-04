@@ -925,7 +925,9 @@ fun ProjectDetailsScreen(
     val context = LocalContext.current
     val exportState by viewModel.exportState.collectAsStateWithLifecycle()
     val factoryRun = state.factoryRuns[projectId]
-    val isFactoryActive = projectId in state.activeFactoryProjectIds || factoryRun?.status == FactoryRunStatus.RUNNING
+    val isFactoryActive = projectId in state.activeFactoryProjectIds ||
+        factoryRun?.status == FactoryRunStatus.RUNNING ||
+        factoryRun?.status == FactoryRunStatus.QUEUED
     var selectedTargetPlatform by remember(projectId) {
         mutableStateOf(factoryRun?.targetPlatform ?: TargetRuntimePlatform.PORTABLE_WEB_APP)
     }

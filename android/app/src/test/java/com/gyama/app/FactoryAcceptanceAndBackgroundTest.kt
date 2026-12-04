@@ -1,0 +1,1212 @@
+package com.gyama.app
+
+import android.content.Context
+import android.content.SharedPreferences
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import androidx.work.BackoffPolicy
+import androidx.work.ListenableWorker
+import androidx.work.NetworkType
+import com.gyama.app.core.ai.AiHttpClient
+import com.gyama.app.core.ai.AiHttpResponse
+import com.gyama.app.core.ai.ProviderAdapterRegistry
+import com.gyama.app.core.domain.ProjectPriority
+import com.gyama.app.core.domain.ProjectStatus
+import com.gyama.app.core.export.BackupExporter
+import com.gyama.app.core.factory.AgentExecutionStatus
+import com.gyama.app.core.factory.FactoryAgentRole
+import com.gyama.app.core.factory.FactoryProjectRun
+import com.gyama.app.core.factory.FactoryRunStatus
+import com.gyama.app.core.factory.FactoryRunStore
+import com.gyama.app.core.factory.FactoryStage
+import com.gyama.app.core.factory.FactoryWorkspaceManager
+import com.gyama.app.core.factory.FeatureRequirementExtractor
+import com.gyama.app.core.factory.PortableWebBuildAndTestEngine
+import com.gyama.app.core.factory.StageStatus
+import com.gyama.app.core.factory.TargetRuntimePlatform
+import com.gyama.app.core.future.OfflineExpansionRegistry
+import com.gyama.app.core.security.ApiKeyManager
+import com.gyama.app.core.security.SecretKeyStore
+import com.gyama.app.core.security.SecurePrefs
+import com.gyama.app.core.security.SecureStorageUnavailableException
+import com.gyama.app.data.local.GyamaDatabase
+import com.gyama.app.data.local.entity.ProjectEntity
+import com.gyama.app.data.repository.AiProviderRepository
+import com.gyama.app.data.repository.GyamaRepository
+import com.gyama.app.data.repository.ProductFactoryRepository
+import com.gyama.app.data.repository.SettingsRepository
+import com.gyama.app.ui.viewmodel.GyamaViewModel
+import com.gyama.app.worker.AutonomousFactoryWorker
+import com.gyama.app.worker.FactoryWorkScheduler
+import com.gyama.app.worker.WorkManagerFactoryWorkScheduler
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.test.setMain
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.util.concurrent.Executor
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+@OptIn(ExperimentalCoroutinesApi::class)
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class FactoryAcceptanceAndBackgroundTest {
+
+    private lateinit var context: Context
+    private lateinit var tempRoot: File
+    private val exportedFilesToClean = mutableListOf<File>()
+    private val testDispatcher = StandardTestDispatcher()
+
+    private class MemorySecretStore : SecretKeyStore {
+        val map = mutableMapOf<String, String>()
+        override fun isAvailable(): Boolean = true
+        override fun putSecret(keyId: String, secret: String) { map[keyId] = secret }
+        override fun getSecret(keyId: String): String? = map[keyId]
+        override fun removeSecret(keyId: String) { map.remove(keyId) }
+    }
+
+    @Before
+    fun setUp() {
+        Dispatchers.setMain(testDispatcher)
+        context = ApplicationProvider.getApplicationContext()
+        tempRoot = File(context.filesDir, "factory_accept_${System.nanoTime()}").apply { mkdirs() }
+    }
+
+    @After
+    fun tearDown() {
+        exportedFilesToClean.forEach { runCatching { it.delete() } }
+        exportedFilesToClean.clear()
+        tempRoot.deleteRecursively()
+        Dispatchers.resetMain()
+    }
+
+    private fun buildInMemoryDb(): GyamaDatabase {
+        val direct = Executor(Runnable::run)
+        return Room.inMemoryDatabaseBuilder(context, GyamaDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryExecutor(direct)
+            .setTransactionExecutor(direct)
+            .build()
+    }
+
+    private suspend fun setupVerifiedFreeGroq(repo: AiProviderRepository) {
+        repo.seedBuiltInCatalogIfNeeded()
+        repo.addApiKey("groq", "Test Groq Key", "gsk_accept_test_12345678", autoVerify = false).getOrThrow()
+        repo.discoverModelsForProvider("groq").getOrThrow()
+    }
+
+    private fun aiTextResponse(text: String, tokens: Int = 35): AiHttpResponse {
+        val body = JSONObject().apply {
+            put("choices", JSONArray().put(
+                JSONObject().put("message", JSONObject().put("content", text))
+            ))
+            put("usage", JSONObject()
+                .put("prompt_tokens", 12)
+                .put("completion_tokens", (tokens - 12).coerceAtLeast(1))
+                .put("total_tokens", tokens)
+            )
+        }.toString()
+        return AiHttpResponse(200, body)
+    }
+
+    private fun extractUserPrompt(jsonBody: String): String {
+        val msgs = JSONObject(jsonBody).getJSONArray("messages")
+        for (i in msgs.length() - 1 downTo 0) {
+            val msg = msgs.getJSONObject(i)
+            if (msg.optString("role") == "user") {
+                return msg.getString("content")
+            }
+        }
+        return msgs.getJSONObject(0).getString("content")
+    }
+
+    private data class WebBundleSpec(
+        val title: String,
+        val inputMarkup: String,
+        val storagePrefix: String,
+        val appJs: String,
+        val testCasesJson: String,
+        val runTestsAssertJs: String
+    )
+
+    private fun buildBundlePayload(spec: WebBundleSpec): Map<String, String> {
+        val indexHtml = """
+            <!DOCTYPE html>
+            <html lang="en">
+            <head>
+              <meta charset="UTF-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+              <title>${spec.title}</title>
+              <link rel="stylesheet" href="styles.css" />
+            </head>
+            <body>
+              <main class="container">
+                <h1>${spec.title}</h1>
+                <p id="errorBanner" class="error hidden"></p>
+                ${spec.inputMarkup}
+                <div id="outputBox"></div>
+                <ul id="itemsList"></ul>
+              </main>
+              <script src="storage.js"></script>
+              <script src="app.js"></script>
+            </body>
+            </html>
+        """.trimIndent()
+
+        val stylesCss = """
+            body { font-family: system-ui, sans-serif; background: #0d1117; color: #f0f6fc; margin: 0; padding: 24px; }
+            .container { max-width: 720px; margin: 0 auto; background: #161b22; padding: 20px; border-radius: 12px; }
+            .error { color: #ff7b72; font-size: 14px; }
+            .hidden { display: none; }
+        """.trimIndent()
+
+        val storageJs = """
+            const STORAGE_KEY = '${spec.storagePrefix}_v1';
+            function loadRecords() {
+              try {
+                const raw = localStorage.getItem(STORAGE_KEY);
+                return raw ? JSON.parse(raw) : [];
+              } catch (e) {
+                return [];
+              }
+            }
+            function saveRecords(items) {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
+            }
+        """.trimIndent()
+
+        val testsJson = """
+            {
+              "testCases": ${spec.testCasesJson}
+            }
+        """.trimIndent()
+
+        val runTestsHtml = """
+            <!DOCTYPE html>
+            <html lang="en">
+            <head><meta charset="UTF-8" /><title>${spec.title} Tests</title></head>
+            <body>
+              <pre id="results"></pre>
+              <script src="../storage.js"></script>
+              <script>
+                function assert(cond, msg) { if (!cond) throw new Error(msg); }
+                assert(typeof loadRecords === 'function', 'loadRecords exists');
+                ${spec.runTestsAssertJs}
+                document.getElementById('results').textContent = 'PASS';
+              </script>
+            </body>
+            </html>
+        """.trimIndent()
+
+        return mapOf(
+            "index.html" to indexHtml,
+            "styles.css" to stylesCss,
+            "storage.js" to storageJs,
+            "app.js" to spec.appJs,
+            "tests/tests.json" to testsJson,
+            "tests/run_tests.html" to runTestsHtml
+        )
+    }
+
+    private fun createDomainMockHttp(bundle: Map<String, String>, onRepair: ((String) -> String)? = null): AiHttpClient =
+        object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val prompt = extractUserPrompt(jsonBody)
+                return when {
+                    prompt.contains("Autonomous Bug-Fixing Engineer") && onRepair != null -> {
+                        val repairedApp = onRepair(prompt)
+                        Result.success(aiTextResponse("===FILE: app.js===\n$repairedApp\n===END_FILE===", tokens = 50))
+                    }
+                    prompt.contains("Frontend Specialist Team") -> {
+                        val payload = """
+                            ===FILE: index.html===
+                            ${bundle["index.html"]}
+                            ===END_FILE===
+                            ===FILE: styles.css===
+                            ${bundle["styles.css"]}
+                            ===END_FILE===
+                        """.trimIndent()
+                        Result.success(aiTextResponse(payload, tokens = 60))
+                    }
+                    prompt.contains("Database & Persistence Specialist Team") -> {
+                        val payload = """
+                            ===FILE: storage.js===
+                            ${bundle["storage.js"]}
+                            ===END_FILE===
+                        """.trimIndent()
+                        Result.success(aiTextResponse(payload, tokens = 40))
+                    }
+                    prompt.contains("Backend & Domain Logic Specialist Team") -> {
+                        val payload = """
+                            ===FILE: app.js===
+                            ${bundle["app.js"]}
+                            ===END_FILE===
+                        """.trimIndent()
+                        Result.success(aiTextResponse(payload, tokens = 70))
+                    }
+                    prompt.contains("QA & Test Engineering Team") -> {
+                        val payload = """
+                            ===FILE: tests/tests.json===
+                            ${bundle["tests/tests.json"]}
+                            ===END_FILE===
+                            ===FILE: tests/run_tests.html===
+                            ${bundle["tests/run_tests.html"]}
+                            ===END_FILE===
+                        """.trimIndent()
+                        Result.success(aiTextResponse(payload, tokens = 45))
+                    }
+                    prompt.contains("Technical Architect") ->
+                        Result.success(aiTextResponse("DOM IDs: mainForm, primaryInput, actionBtn, outputBox, itemsList, errorBanner.", tokens = 30))
+                    else ->
+                        Result.success(aiTextResponse("Validated functional requirements and edge cases.", tokens = 25))
+                }
+            }
+        }
+
+    // -------------------------------------------------------------------------
+    // 1. Semantic Non-CRUD & Plural CRUD Feature Extraction / Validation Tests
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun pluralCrudDetectionAndNonCrudSemanticExtractionWorkWithoutBrittleNameWords() {
+        assertTrue(FeatureRequirementExtractor.isCrudProject("MyWork", "Manage daily tasks", "Add and delete items"))
+        assertTrue(FeatureRequirementExtractor.isCrudProject("Daily", "Track todos", "Create and complete"))
+        assertTrue(FeatureRequirementExtractor.isCrudProject("Ops", "Team checklists", "Edit and remove"))
+        assertTrue(FeatureRequirementExtractor.isCrudProject("Board", "Kanban workflow", "Move cards"))
+
+        assertFalse(FeatureRequirementExtractor.isCrudProject("ExpenseMaster", "Personal finance", "Add and edit expenses"))
+        assertFalse(FeatureRequirementExtractor.isCrudProject("QuickMemo", "Markdown notes", "Add, edit, and search notes"))
+
+        val converterKw = FeatureRequirementExtractor.extractFeatureKeywords(
+            projectName = "XylarionPro",
+            description = "A sleek offline companion for daily productivity",
+            requirements = "Convert meters to feet and celsius to fahrenheit"
+        )
+        assertTrue(converterKw.contains("domain:converter"))
+        assertFalse(converterKw.any { it in setOf("xylarionpro", "sleek", "companion", "daily", "productivity") })
+
+        val calcKw = FeatureRequirementExtractor.extractFeatureKeywords(
+            projectName = "OmniPulse",
+            description = "Modern lightweight utility",
+            requirements = "Calculate body mass index (BMI) from height and weight"
+        )
+        assertTrue(calcKw.contains("domain:calculator"))
+        assertTrue(calcKw.contains("bmi"))
+        assertFalse(calcKw.any { it in setOf("omnipulse", "modern", "lightweight", "utility") })
+
+        val customKw = FeatureRequirementExtractor.extractFeatureKeywords(
+            projectName = "Zorblax V9",
+            description = "Sleek helpful offline utility",
+            requirements = "Generate strong random passwords and copy to clipboard"
+        )
+        assertTrue(customKw.contains("password"))
+        assertTrue(customKw.contains("clipboard"))
+        assertFalse(customKw.any { it in setOf("zorblax", "sleek", "helpful", "offline", "utility") })
+
+        val adverbHeavyKw = FeatureRequirementExtractor.extractFeatureKeywords(
+            projectName = "ChronoLoom",
+            description = "Bespoke polished aesthetic experience",
+            requirements = "Smoothly, effortlessly, and reliably synthesize acoustic waveforms with ChronoLoom"
+        )
+        assertTrue(adverbHeavyKw.contains("synthesize"))
+        assertTrue(adverbHeavyKw.contains("acoustic"))
+        assertTrue(adverbHeavyKw.contains("waveforms"))
+        assertFalse(adverbHeavyKw.any {
+            it in setOf("chronoloom", "chrono", "loom", "bespoke", "polished", "smoothly", "effortlessly", "reliably")
+        })
+    }
+
+    @Test
+    fun t7ValidatesNonCrudDomainsStrictlyAndSupportsGenericSoftwareTypes() {
+        val wsManager = FactoryWorkspaceManager(File(tempRoot, "t7_ws"))
+        val engine = PortableWebBuildAndTestEngine(wsManager)
+
+        // 1) Budget app using "expense" & "income" & "balance" (without literal "budget") -> PASS
+        val budgetBundle = buildBundlePayload(
+            WebBundleSpec(
+                title = "Expense Ledger",
+                inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"number\" /><button id=\"actionBtn\" type=\"submit\">Record Expense</button></form>",
+                storagePrefix = "budget_ledger",
+                appJs = """
+                    function escapeHtml(t) { return String(t).replace(/</g, '&lt;'); }
+                    function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                    let entries = loadRecords();
+                    function calculateBalance(items) {
+                      return items.reduce((acc, it) => acc + it.amount, 0);
+                    }
+                    function renderDashboard() {
+                      const total = calculateBalance(entries);
+                      document.getElementById('outputBox').textContent = 'Balance: ' + total.toFixed(2);
+                      document.getElementById('itemsList').innerHTML = entries.map(e => '<li>' + escapeHtml(e.amount) + '</li>').join('');
+                    }
+                    document.getElementById('mainForm').addEventListener('submit', function(e) {
+                      e.preventDefault();
+                      const val = parseFloat(document.getElementById('primaryInput').value);
+                      if (isNaN(val) || !Number.isFinite(val)) { showError('Invalid amount'); return; }
+                      entries.push({ amount: val });
+                      saveRecords(entries);
+                      renderDashboard();
+                    });
+                    renderDashboard();
+                """.trimIndent(),
+                testCasesJson = """[{"id":"1","name":"a"},{"id":"2","name":"b"},{"id":"3","name":"c"}]""",
+                runTestsAssertJs = "assert(typeof saveRecords === 'function', 'saveRecords');"
+            )
+        )
+        val budgetWs = wsManager.workspaceDirForProject(501L, "WealthPulse")
+        budgetBundle.forEach { (p, c) -> wsManager.writeWorkspaceFile(budgetWs, p, c).getOrThrow() }
+
+        val budgetFeatures = FeatureRequirementExtractor.extractFeatureKeywords(
+            "WealthPulse",
+            "Personal finance tracker",
+            "Track daily expenses and income with edit support"
+        )
+        val budgetReport = engine.runAutomatedTests(budgetWs, budgetFeatures, "WealthPulse Track daily expenses and income")
+        assertTrue("Expected budget suite to pass: ${budgetReport.cases.filter { !it.passed }}", budgetReport.passed)
+
+        // 2) Strict negative check: if expectedFeatures requires timer + history, budget app MUST FAIL T7
+        val timerFeatures = FeatureRequirementExtractor.extractFeatureKeywords(
+            "FocusPulse",
+            "Pomodoro productivity app",
+            "Countdown timer with session history"
+        )
+        val mismatchedReport = engine.runAutomatedTests(budgetWs, timerFeatures, "FocusPulse Countdown timer with session history")
+        assertFalse(mismatchedReport.passed)
+        assertFalse(mismatchedReport.cases.first { it.testId == "T7_FEATURE_REQUIREMENTS_MATCH" }.passed)
+
+        // 3) Timer, Notes, Quiz, Dashboard semantic validation checks
+        val timerWs = wsManager.workspaceDirForProject(502L, "FocusClock")
+        buildBundlePayload(
+            WebBundleSpec(
+                title = "Focus Clock",
+                inputMarkup = "<input id=\"primaryInput\" type=\"number\" value=\"25\" /><button id=\"actionBtn\" type=\"button\">Start</button>",
+                storagePrefix = "timer_app",
+                appJs = """
+                    function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                    let remainingSeconds = 1500;
+                    function formatSeconds(sec) { return Math.floor(sec / 60) + ':' + (sec % 60); }
+                    function startCountdown() {
+                      const mins = parseInt(document.getElementById('primaryInput').value, 10);
+                      if (isNaN(mins) || mins <= 0) { showError('Enter positive minutes'); return; }
+                      remainingSeconds = mins * 60;
+                      document.getElementById('outputBox').textContent = formatSeconds(remainingSeconds);
+                      const history = loadRecords();
+                      history.push({ mins });
+                      saveRecords(history);
+                    }
+                    document.getElementById('actionBtn').addEventListener('click', startCountdown);
+                """.trimIndent(),
+                testCasesJson = """[{"id":"1","name":"t1"},{"id":"2","name":"t2"},{"id":"3","name":"t3"}]""",
+                runTestsAssertJs = "assert(typeof saveRecords === 'function', 'save');"
+            )
+        ).forEach { (p, c) -> wsManager.writeWorkspaceFile(timerWs, p, c).getOrThrow() }
+        val timerReport = engine.runAutomatedTests(timerWs, timerFeatures, "Pomodoro countdown timer")
+        assertTrue("Expected timer suite to pass: ${timerReport.cases.filter { !it.passed }}", timerReport.passed)
+
+        val notesWs = wsManager.workspaceDirForProject(503L, "InkVault")
+        buildBundlePayload(
+            WebBundleSpec(
+                title = "InkVault Notes",
+                inputMarkup = "<form id=\"mainForm\"><textarea id=\"primaryInput\"></textarea><button id=\"actionBtn\" type=\"submit\">Save Note</button></form>",
+                storagePrefix = "notes_vault",
+                appJs = """
+                    function escapeHtml(t) { return String(t).replace(/</g, '&lt;'); }
+                    function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                    let notes = loadRecords();
+                    function renderNotes() {
+                      document.getElementById('itemsList').innerHTML = notes.map(n => '<li>' + escapeHtml(n.body) + '</li>').join('');
+                      document.getElementById('outputBox').textContent = String(notes.length);
+                    }
+                    document.getElementById('mainForm').addEventListener('submit', function(e) {
+                      e.preventDefault();
+                      const body = document.getElementById('primaryInput').value.trim();
+                      if (body.length === 0) { showError('Note cannot be empty'); return; }
+                      notes.push({ body });
+                      saveRecords(notes);
+                      renderNotes();
+                    });
+                    renderNotes();
+                """.trimIndent(),
+                testCasesJson = """[{"id":"1","name":"n1"},{"id":"2","name":"n2"},{"id":"3","name":"n3"}]""",
+                runTestsAssertJs = "assert(typeof loadRecords === 'function', 'load');"
+            )
+        ).forEach { (p, c) -> wsManager.writeWorkspaceFile(notesWs, p, c).getOrThrow() }
+        val notesFeatures = FeatureRequirementExtractor.extractFeatureKeywords("InkVault", "Personal notes", "Create, edit, and save notes")
+        val notesReport = engine.runAutomatedTests(notesWs, notesFeatures, "InkVault Personal notes")
+        assertTrue("Expected notes suite to pass: ${notesReport.cases.filter { !it.passed }}", notesReport.passed)
+
+        val quizWs = wsManager.workspaceDirForProject(504L, "BrainSpark")
+        buildBundlePayload(
+            WebBundleSpec(
+                title = "BrainSpark Quiz",
+                inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"text\" /><button id=\"actionBtn\" type=\"submit\">Check Answer</button></form>",
+                storagePrefix = "quiz_scores",
+                appJs = """
+                    function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                    let score = 0;
+                    function evaluateAnswer(ans) { return ans.toLowerCase() === 'paris'; }
+                    function updateScoreDisplay() {
+                      document.getElementById('outputBox').textContent = 'Score: ' + score;
+                    }
+                    document.getElementById('mainForm').addEventListener('submit', function(e) {
+                      e.preventDefault();
+                      const ans = document.getElementById('primaryInput').value.trim();
+                      if (!ans) { showError('Enter an answer'); return; }
+                      if (evaluateAnswer(ans)) score++;
+                      saveRecords([{ score }]);
+                      updateScoreDisplay();
+                    });
+                    updateScoreDisplay();
+                """.trimIndent(),
+                testCasesJson = """[{"id":"1","name":"q1"},{"id":"2","name":"q2"},{"id":"3","name":"q3"}]""",
+                runTestsAssertJs = "assert(typeof loadRecords === 'function', 'load');"
+            )
+        ).forEach { (p, c) -> wsManager.writeWorkspaceFile(quizWs, p, c).getOrThrow() }
+        val quizFeatures = FeatureRequirementExtractor.extractFeatureKeywords("BrainSpark", "Interactive trivia", "Quiz questions and score tracking")
+        val quizReport = engine.runAutomatedTests(quizWs, quizFeatures, "Interactive quiz questions and score")
+        assertTrue("Expected quiz suite to pass: ${quizReport.cases.filter { !it.passed }}", quizReport.passed)
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Background Execution, WorkManager Scheduling, Interruption & Recovery
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun workManagerSchedulingPreventsDuplicatesCancelsCleanlyAndSurvivesViewModelRecreation() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val calcBundle = buildBundlePayload(
+            WebBundleSpec(
+                title = "Background Calc",
+                inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"number\" /><button id=\"actionBtn\" type=\"submit\">Calculate</button></form>",
+                storagePrefix = "bg_calc",
+                appJs = """
+                    function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                    function computeSquare(n) { return n * n; }
+                    function renderResult(val) { document.getElementById('outputBox').textContent = 'Result: ' + val; }
+                    document.getElementById('mainForm').addEventListener('submit', function(e) {
+                      e.preventDefault();
+                      const n = parseFloat(document.getElementById('primaryInput').value);
+                      if (isNaN(n)) { showError('Invalid number'); return; }
+                      const out = computeSquare(n);
+                      saveRecords([{ n, out }]);
+                      renderResult(out);
+                    });
+                """.trimIndent(),
+                testCasesJson = """[{"id":"1","name":"c1"},{"id":"2","name":"c2"},{"id":"3","name":"c3"}]""",
+                runTestsAssertJs = "assert(typeof saveRecords === 'function', 'save');"
+            )
+        )
+        val mockHttp = createDomainMockHttp(calcBundle)
+        val enqueuedEvents = mutableListOf<Pair<Long, TargetRuntimePlatform>>()
+        val cancelledProjects = mutableListOf<Long>()
+        val recordingScheduler = object : FactoryWorkScheduler {
+            override fun enqueueFactoryRun(
+                projectId: Long,
+                targetPlatform: TargetRuntimePlatform,
+                resume: Boolean,
+                initialDelayMillis: Long
+            ) {
+                enqueuedEvents += projectId to targetPlatform
+            }
+
+            override fun cancelFactoryRun(projectId: Long) {
+                cancelledProjects += projectId
+            }
+        }
+
+        try {
+            // Verify real WorkManagerFactoryWorkScheduler builds connected, exponential-backoff OneTimeWorkRequest
+            val realScheduler = WorkManagerFactoryWorkScheduler(context)
+            val builtRequest = realScheduler.buildWorkRequest(
+                projectId = 99L,
+                targetPlatform = TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION,
+                resume = true
+            )
+            assertEquals(AutonomousFactoryWorker::class.java.name, builtRequest.workSpec.workerClassName)
+            assertEquals(NetworkType.CONNECTED, builtRequest.workSpec.constraints.requiredNetworkType)
+            assertEquals(BackoffPolicy.EXPONENTIAL, builtRequest.workSpec.backoffPolicy)
+            assertEquals(99L, builtRequest.workSpec.input.getLong(AutonomousFactoryWorker.KEY_PROJECT_ID, -1L))
+            assertEquals(
+                TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION.name,
+                builtRequest.workSpec.input.getString(AutonomousFactoryWorker.KEY_TARGET_PLATFORM)
+            )
+            assertTrue(builtRequest.workSpec.input.getBoolean(AutonomousFactoryWorker.KEY_RESUME, false))
+            assertTrue(builtRequest.tags.contains(WorkManagerFactoryWorkScheduler.TAG_FACTORY_WORK))
+            assertTrue(builtRequest.tags.contains(WorkManagerFactoryWorkScheduler.projectTag(99L)))
+
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(
+                    name = "BgCalc",
+                    description = "Background calculator",
+                    requirements = "Calculate numeric square values offline",
+                    priority = ProjectPriority.HIGH
+                )
+            )
+            val wsManager = FactoryWorkspaceManager(File(tempRoot, "bg_ws"))
+            val runStore = FactoryRunStore(File(tempRoot, "bg_runs"))
+            val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
+
+            val gyamaRepo = GyamaRepository(db, BackupExporter(context))
+            val settingsRepo = SettingsRepository(context)
+            val vm1 = GyamaViewModel(
+                repository = gyamaRepo,
+                settingsRepository = settingsRepo,
+                expansionRegistry = OfflineExpansionRegistry(),
+                productFactoryRepository = factoryRepo,
+                factoryWorkScheduler = recordingScheduler,
+                ioDispatcher = testDispatcher
+            )
+            val collectJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                vm1.uiState.collect { }
+            }
+            advanceUntilIdle()
+
+            // Enqueue via ViewModel (connects to FactoryWorkScheduler, NOT viewModelScope long-running work)
+            vm1.startAutonomousFactory(projectId, TargetRuntimePlatform.PORTABLE_WEB_APP, resume = false)
+            advanceUntilIdle()
+
+            val firstRun = factoryRepo.getRunSnapshot(projectId)!!
+            assertEquals(FactoryRunStatus.QUEUED, firstRun.status)
+            assertEquals(1, enqueuedEvents.size)
+
+            // Duplicate start call while QUEUED must NOT overwrite runId or schedule duplicate work
+            vm1.startAutonomousFactory(projectId, TargetRuntimePlatform.PORTABLE_WEB_APP, resume = false)
+            advanceUntilIdle()
+            assertEquals(firstRun.runId, factoryRepo.getRunSnapshot(projectId)!!.runId)
+            assertEquals(1, enqueuedEvents.size)
+
+            // Simulate Activity recreation: cancel vm1 collector, instantiate vm2
+            collectJob.cancel()
+            val vm2 = GyamaViewModel(
+                repository = gyamaRepo,
+                settingsRepository = settingsRepo,
+                expansionRegistry = OfflineExpansionRegistry(),
+                productFactoryRepository = factoryRepo,
+                factoryWorkScheduler = recordingScheduler,
+                ioDispatcher = testDispatcher
+            )
+            val collectJob2 = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                vm2.uiState.collect { }
+            }
+            advanceUntilIdle()
+            assertTrue(projectId in vm2.uiState.value.activeFactoryProjectIds)
+
+            // Execute Worker logic
+            val workerResult = AutonomousFactoryWorker.executeFactoryWork(
+                repository = factoryRepo,
+                projectId = projectId,
+                platform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resumeRequested = true
+            )
+            assertEquals(ListenableWorker.Result.success(), workerResult)
+            val completed = factoryRepo.getRunSnapshot(projectId)!!
+            assertEquals(FactoryRunStatus.COMPLETED, completed.status)
+            assertEquals(firstRun.runId, completed.runId)
+            exportedFilesToClean += File(completed.zipDeliverablePath)
+
+            // Re-running Worker when already COMPLETED + resumeRequested must be a safe no-op
+            val dupResult = AutonomousFactoryWorker.executeFactoryWork(
+                repository = factoryRepo,
+                projectId = projectId,
+                platform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resumeRequested = true
+            )
+            assertEquals(ListenableWorker.Result.success(), dupResult)
+
+            // Verify cancellation cancels both scheduler work and RunStore
+            vm2.startAutonomousFactory(projectId, TargetRuntimePlatform.PORTABLE_WEB_APP, resume = false)
+            advanceUntilIdle()
+            vm2.cancelAutonomousFactory(projectId)
+            advanceUntilIdle()
+            assertTrue(projectId in cancelledProjects)
+            assertEquals(FactoryRunStatus.CANCELLED, factoryRepo.getRunSnapshot(projectId)!!.status)
+            // Worker must NOT restart a cancelled run
+            assertEquals(
+                ListenableWorker.Result.failure(),
+                AutonomousFactoryWorker.executeFactoryWork(factoryRepo, projectId, TargetRuntimePlatform.PORTABLE_WEB_APP, true)
+            )
+            collectJob2.cancel()
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun workerHandlesProcessDeathInterruptionQuotaPauseRetryAndZeroCostResume() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        var stage2Calls = 0
+        var openAiCalls = 0
+        var trigger429 = false
+
+        val bundle = buildBundlePayload(
+            WebBundleSpec(
+                title = "Resume Budget",
+                inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"number\" /><button id=\"actionBtn\" type=\"submit\">Add Expense</button></form>",
+                storagePrefix = "resume_budget",
+                appJs = """
+                    function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                    let items = loadRecords();
+                    function renderBudget() {
+                      const total = items.reduce((a, b) => a + b.amount, 0);
+                      document.getElementById('outputBox').textContent = 'Total: ' + total;
+                    }
+                    document.getElementById('mainForm').addEventListener('submit', function(e) {
+                      e.preventDefault();
+                      const v = parseFloat(document.getElementById('primaryInput').value);
+                      if (isNaN(v)) { showError('Invalid expense'); return; }
+                      items.push({ amount: v });
+                      saveRecords(items);
+                      renderBudget();
+                    });
+                    renderBudget();
+                """.trimIndent(),
+                testCasesJson = """[{"id":"1","name":"b1"},{"id":"2","name":"b2"},{"id":"3","name":"b3"}]""",
+                runTestsAssertJs = "assert(typeof loadRecords === 'function', 'load');"
+            )
+        )
+
+        val baseMock = createDomainMockHttp(bundle)
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                baseMock.get(url, headers)
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                if (url.contains("openai.com")) {
+                    openAiCalls++
+                    return Result.failure(AssertionError("Unauthorized paid provider must never execute!"))
+                }
+                val prompt = extractUserPrompt(jsonBody)
+                if (prompt.contains("Analyze this founder request")) {
+                    stage2Calls++
+                    trigger429 = true
+                } else if (prompt.contains("Technical Architect") && trigger429) {
+                    return Result.success(
+                        AiHttpResponse(
+                            429,
+                            """{"error":{"message":"TPM rate limit reached"}}""",
+                            headers = mapOf("retry-after" to "1")
+                        )
+                    )
+                }
+                return baseMock.postJson(url, headers, jsonBody)
+            }
+        }
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            // Add unapproved paid OpenAI key — must stay blocked during both initial run and resume
+            aiRepo.addApiKey("openai", "Paid Key", "sk-proj-unapproved_123456", autoVerify = false)
+            aiRepo.discoverModelsForProvider("openai")
+
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(
+                    name = "BudgetRecovery",
+                    description = "Offline budget tool",
+                    requirements = "Track expenses and income locally"
+                )
+            )
+            val runsDir = File(tempRoot, "worker_runs")
+            val wsManager = FactoryWorkspaceManager(File(tempRoot, "worker_ws"))
+            val runStore1 = FactoryRunStore(runsDir)
+            val repo1 = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore1)
+
+            // 1. Worker hits 429 at Stage 4 -> PAUSED_QUOTA + Result.retry(), 0 paid calls
+            val res1 = AutonomousFactoryWorker.executeFactoryWork(
+                repository = repo1,
+                projectId = projectId,
+                platform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resumeRequested = true
+            )
+            assertEquals(ListenableWorker.Result.retry(), res1)
+            val paused = repo1.getRunSnapshot(projectId)!!
+            assertEquals(FactoryRunStatus.PAUSED_QUOTA, paused.status)
+            assertEquals(1, stage2Calls)
+            assertEquals(0, openAiCalls)
+
+            // 2. Simulate process death while QUEUED/RUNNING on disk -> reopening store marks INTERRUPTED (never COMPLETED)
+            runStore1.saveRun(paused.copy(status = FactoryRunStatus.RUNNING))
+            val runStoreAfterDeath = FactoryRunStore(runsDir)
+            val recovered = runStoreAfterDeath.getRunSnapshot(projectId)!!
+            assertEquals(FactoryRunStatus.INTERRUPTED, recovered.status)
+
+            // 3. Clear cooldown and resume via Worker -> completes without duplicating Stage 2 and without paid fallback
+            trigger429 = false
+            db.aiQuotaUsageDao().getQuotaUsageForProvider("groq").forEach {
+                db.aiQuotaUsageDao().upsertUsage(it.copy(cooldownUntilMillis = 1L))
+            }
+            val repo2 = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStoreAfterDeath)
+            val res2 = AutonomousFactoryWorker.executeFactoryWork(
+                repository = repo2,
+                projectId = projectId,
+                platform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resumeRequested = true
+            )
+            assertEquals(ListenableWorker.Result.success(), res2)
+            val completed = repo2.getRunSnapshot(projectId)!!
+            assertEquals(FactoryRunStatus.COMPLETED, completed.status)
+            assertEquals(1, stage2Calls)
+            assertEquals(0, openAiCalls)
+            exportedFilesToClean += File(completed.zipDeliverablePath)
+        } finally {
+            db.close()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Full 17-Stage Acceptance Test Matrix (All 6 Required Scenarios)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun acceptanceMatrix_executesAll6ProjectScenariosThrough17StagePipeline() = runTest {
+        data class Scenario(
+            val label: String,
+            val name: String,
+            val description: String,
+            val requirements: String,
+            val bundle: Map<String, String>?,
+            val injectInitialError: Boolean = false,
+            val expectCompleted: Boolean
+        )
+
+        val scenarios = listOf(
+            Scenario(
+                label = "1. CRUD Task Manager",
+                name = "TaskMaster",
+                description = "Offline tasks manager",
+                requirements = "Add, edit, complete, delete tasks locally",
+                bundle = buildBundlePayload(
+                    WebBundleSpec(
+                        title = "TaskMaster",
+                        inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"text\" /><button id=\"actionBtn\" type=\"submit\">Add Task</button></form>",
+                        storagePrefix = "taskmaster",
+                        appJs = """
+                            function escapeHtml(t) { return String(t).replace(/</g, '&lt;'); }
+                            function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                            let tasks = loadRecords();
+                            function addTask(title) {
+                              const clean = title.trim();
+                              if (clean.length === 0) { showError('Empty task'); return; }
+                              tasks.push({ id: Date.now(), title: clean, complete: false });
+                              saveRecords(tasks);
+                              renderTasks();
+                            }
+                            function editTask(id, title) { tasks = tasks.map(t => t.id === id ? { ...t, title } : t); saveRecords(tasks); renderTasks(); }
+                            function toggleTask(id) { tasks = tasks.map(t => t.id === id ? { ...t, complete: !t.complete } : t); saveRecords(tasks); renderTasks(); }
+                            function deleteTask(id) { tasks = tasks.filter(t => t.id !== id); saveRecords(tasks); renderTasks(); }
+                            function renderTasks() { document.getElementById('itemsList').innerHTML = tasks.map(t => '<li>' + escapeHtml(t.title) + '</li>').join(''); }
+                            document.getElementById('mainForm').addEventListener('submit', function(e) {
+                              e.preventDefault();
+                              addTask(document.getElementById('primaryInput').value);
+                            });
+                            renderTasks();
+                        """.trimIndent(),
+                        testCasesJson = """[{"id":"1","name":"add"},{"id":"2","name":"edit"},{"id":"3","name":"delete"}]""",
+                        runTestsAssertJs = "assert(typeof saveRecords === 'function', 'save');"
+                    )
+                ),
+                expectCompleted = true
+            ),
+            Scenario(
+                label = "2. Unit Converter",
+                name = "MetricBridge",
+                description = "Offline unit converter",
+                requirements = "Convert meters to feet and kilograms to pounds",
+                bundle = buildBundlePayload(
+                    WebBundleSpec(
+                        title = "MetricBridge",
+                        inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"number\" /><select id=\"unitSel\"><option value=\"m\">m</option></select><button id=\"actionBtn\" type=\"submit\">Convert</button></form>",
+                        storagePrefix = "metricbridge",
+                        appJs = """
+                            function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                            function convertMetersToFeet(m) { return m * 3.28084; }
+                            function renderConversion(out) { document.getElementById('outputBox').textContent = out.toFixed(2) + ' ft'; }
+                            document.getElementById('mainForm').addEventListener('submit', function(e) {
+                              e.preventDefault();
+                              const v = parseFloat(document.getElementById('primaryInput').value);
+                              if (isNaN(v) || !Number.isFinite(v)) { showError('Enter numeric value'); return; }
+                              const res = convertMetersToFeet(v);
+                              saveRecords([{ v, res }]);
+                              renderConversion(res);
+                            });
+                        """.trimIndent(),
+                        testCasesJson = """[{"id":"1","name":"m_to_ft"},{"id":"2","name":"invalid"},{"id":"3","name":"persist"}]""",
+                        runTestsAssertJs = "assert(typeof loadRecords === 'function', 'load');"
+                    )
+                ),
+                expectCompleted = true
+            ),
+            Scenario(
+                label = "3. Calculator",
+                name = "CalcNova",
+                description = "Offline scientific & BMI calculator",
+                requirements = "Calculate BMI and arithmetic formulas locally",
+                bundle = buildBundlePayload(
+                    WebBundleSpec(
+                        title = "CalcNova",
+                        inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"number\" /><button id=\"actionBtn\" type=\"submit\">Calculate</button></form>",
+                        storagePrefix = "calcnova",
+                        appJs = """
+                            function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                            function computeBmi(kg) { return kg / (1.75 * 1.75); }
+                            function renderFormula(bmi) { document.getElementById('outputBox').textContent = 'BMI: ' + bmi.toFixed(1); }
+                            document.getElementById('mainForm').addEventListener('submit', function(e) {
+                              e.preventDefault();
+                              const w = parseFloat(document.getElementById('primaryInput').value);
+                              if (isNaN(w) || w <= 0) { showError('Enter valid weight'); return; }
+                              const bmi = computeBmi(w);
+                              saveRecords([{ w, bmi }]);
+                              renderFormula(bmi);
+                            });
+                        """.trimIndent(),
+                        testCasesJson = """[{"id":"1","name":"bmi"},{"id":"2","name":"zero"},{"id":"3","name":"storage"}]""",
+                        runTestsAssertJs = "assert(typeof saveRecords === 'function', 'save');"
+                    )
+                ),
+                expectCompleted = true
+            ),
+            Scenario(
+                label = "4. Budget Management Tool",
+                name = "WealthLedger",
+                description = "Personal budget and expense tool",
+                requirements = "Track monthly budget, expenses, income, and categories",
+                bundle = buildBundlePayload(
+                    WebBundleSpec(
+                        title = "WealthLedger",
+                        inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"number\" /><select id=\"catSel\"><option value=\"Food\">Food</option></select><button id=\"actionBtn\" type=\"submit\">Save</button></form>",
+                        storagePrefix = "wealthledger",
+                        appJs = """
+                            function escapeHtml(t) { return String(t).replace(/</g, '&lt;'); }
+                            function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                            let ledger = loadRecords();
+                            function computeBudgetBalance(rows) { return rows.reduce((s, r) => s + r.amount, 0); }
+                            function renderBudget() {
+                              document.getElementById('outputBox').textContent = 'Balance: ' + computeBudgetBalance(ledger);
+                              document.getElementById('itemsList').innerHTML = ledger.map(r => '<li>' + escapeHtml(r.category) + '</li>').join('');
+                            }
+                            document.getElementById('mainForm').addEventListener('submit', function(e) {
+                              e.preventDefault();
+                              const amount = parseFloat(document.getElementById('primaryInput').value);
+                              if (isNaN(amount)) { showError('Invalid expense'); return; }
+                              const category = document.getElementById('catSel').value;
+                              ledger.push({ amount, category });
+                              saveRecords(ledger);
+                              renderBudget();
+                            });
+                            renderBudget();
+                        """.trimIndent(),
+                        testCasesJson = """[{"id":"1","name":"expense"},{"id":"2","name":"category"},{"id":"3","name":"balance"}]""",
+                        runTestsAssertJs = "assert(typeof loadRecords === 'function', 'load');"
+                    )
+                ),
+                expectCompleted = true
+            ),
+            Scenario(
+                label = "5. Notes Application",
+                name = "InkVault",
+                description = "Personal offline markdown notes studio",
+                requirements = "Create, search, and persist notes locally",
+                bundle = buildBundlePayload(
+                    WebBundleSpec(
+                        title = "InkVault Notes",
+                        inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"text\" /><button id=\"actionBtn\" type=\"submit\">Save Note</button></form>",
+                        storagePrefix = "inkvault_notes",
+                        appJs = """
+                            function escapeHtml(t) { return String(t).replace(/</g, '&lt;'); }
+                            function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                            let notes = loadRecords();
+                            function searchNotes(query) { return notes.filter(n => n.body.toLowerCase().includes(query.toLowerCase())); }
+                            function renderNotes() {
+                              document.getElementById('outputBox').textContent = 'Notes: ' + notes.length;
+                              document.getElementById('itemsList').innerHTML = notes.map(n => '<li>' + escapeHtml(n.body) + '</li>').join('');
+                            }
+                            document.getElementById('mainForm').addEventListener('submit', function(e) {
+                              e.preventDefault();
+                              const body = document.getElementById('primaryInput').value.trim();
+                              if (body.length === 0) { showError('Note cannot be empty'); return; }
+                              notes.push({ body });
+                              saveRecords(notes);
+                              renderNotes();
+                            });
+                            renderNotes();
+                        """.trimIndent(),
+                        testCasesJson = """[{"id":"1","name":"create_note"},{"id":"2","name":"search_notes"},{"id":"3","name":"persist_notes"}]""",
+                        runTestsAssertJs = "assert(typeof loadRecords === 'function', 'load');"
+                    )
+                ),
+                expectCompleted = true
+            ),
+            Scenario(
+                label = "6. Uncommon Project + Repair Loop",
+                name = "Zorblax V9",
+                description = "Sleek offline daily utility",
+                requirements = "Generate strong random passwords and copy to clipboard smoothly",
+                bundle = buildBundlePayload(
+                    WebBundleSpec(
+                        title = "Password Utility",
+                        inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"number\" value=\"16\" /><button id=\"actionBtn\" type=\"submit\">Generate</button></form>",
+                        storagePrefix = "zorblax_pw",
+                        appJs = """
+                            function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                            function generatePassword(len) {
+                              const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#';
+                              let out = '';
+                              for (let i = 0; i < len; i++) out += chars[Math.floor(Math.random() * chars.length)];
+                              return out;
+                            }
+                            function copyToClipboard(val) {
+                              if (navigator.clipboard) navigator.clipboard.writeText(val);
+                              document.getElementById('outputBox').textContent = val;
+                            }
+                            document.getElementById('mainForm').addEventListener('submit', function(e) {
+                              e.preventDefault();
+                              const len = parseInt(document.getElementById('primaryInput').value, 10);
+                              if (isNaN(len) || len < 8) { showError('Length must be >= 8'); return; }
+                              const pw = generatePassword(len);
+                              saveRecords([{ len }]);
+                              copyToClipboard(pw);
+                            });
+                        """.trimIndent(),
+                        testCasesJson = """[{"id":"1","name":"len"},{"id":"2","name":"copy"},{"id":"3","name":"guard"}]""",
+                        runTestsAssertJs = "assert(typeof loadRecords === 'function', 'load');"
+                    )
+                ),
+                injectInitialError = true,
+                expectCompleted = true
+            ),
+            Scenario(
+                label = "7. Complex Multi-Feature Analytics Dashboard",
+                name = "KinetixPulse",
+                description = "Portable metrics hub with interactive filtering",
+                requirements = "Build analytics dashboard with search, category filter, bar chart, and csv export",
+                bundle = buildBundlePayload(
+                    WebBundleSpec(
+                        title = "KinetixPulse Dashboard",
+                        inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"text\" /><select id=\"catFilter\"><option value=\"all\">all</option></select><button id=\"actionBtn\" type=\"submit\">Export CSV</button></form>",
+                        storagePrefix = "kinetix_dash",
+                        appJs = """
+                            function escapeHtml(t) { return String(t).replace(/</g, '&lt;'); }
+                            function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                            let rows = loadRecords();
+                            function filterCategory(query, category) {
+                              return rows.filter(r => r.label.toLowerCase().includes(query.toLowerCase()) && (category === 'all' || r.category === category));
+                            }
+                            function renderChartAndCsv() {
+                              document.getElementById('outputBox').textContent = 'Chart metrics CSV ready: ' + rows.length;
+                              document.getElementById('itemsList').innerHTML = rows.map(r => '<li>' + escapeHtml(r.label) + '</li>').join('');
+                            }
+                            document.getElementById('mainForm').addEventListener('submit', function(e) {
+                              e.preventDefault();
+                              const query = document.getElementById('primaryInput').value.trim();
+                              if (query.length === 0) { showError('Enter metric search filter'); return; }
+                              rows.push({ label: query, category: document.getElementById('catFilter').value });
+                              saveRecords(rows);
+                              filterCategory(query, 'all');
+                              renderChartAndCsv();
+                            });
+                            renderChartAndCsv();
+                        """.trimIndent(),
+                        testCasesJson = """[{"id":"1","name":"search"},{"id":"2","name":"category_filter"},{"id":"3","name":"csv_chart"}]""",
+                        runTestsAssertJs = "assert(typeof saveRecords === 'function', 'save');"
+                    )
+                ),
+                expectCompleted = true
+            ),
+            Scenario(
+                label = "8. Missing or Invalid Requirements",
+                name = "InvalidSpecApp",
+                description = "",
+                requirements = "???",
+                bundle = null,
+                expectCompleted = false
+            )
+        )
+
+        for ((idx, sc) in scenarios.withIndex()) {
+            val db = buildInMemoryDb()
+            val keyManager = ApiKeyManager(MemorySecretStore())
+            val bundle = sc.bundle
+            val effectiveBundle = if (sc.injectInitialError && bundle != null) {
+                bundle.toMutableMap().apply {
+                    this["app.js"] = bundle["app.js"]!!.replace(
+                        "document.getElementById('outputBox')",
+                        "document.getElementById('nonExistentOutputId')"
+                    )
+                }
+            } else {
+                bundle ?: emptyMap()
+            }
+            val mockHttp = createDomainMockHttp(
+                bundle = effectiveBundle,
+                onRepair = if (sc.injectInitialError && bundle != null) { _ -> bundle["app.js"]!! } else null
+            )
+
+            try {
+                val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+                setupVerifiedFreeGroq(aiRepo)
+
+                val projectId = db.projectDao().insertProject(
+                    ProjectEntity(
+                        name = sc.name,
+                        description = sc.description,
+                        requirements = sc.requirements,
+                        priority = ProjectPriority.HIGH
+                    )
+                )
+                val wsManager = FactoryWorkspaceManager(File(tempRoot, "matrix_ws_$idx"))
+                val runStore = FactoryRunStore(File(tempRoot, "matrix_runs_$idx"))
+                val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
+
+                val run = factoryRepo.startOrResumeRun(projectId)
+                val deliverables = db.deliverableDao().observeDeliverables().first().filter { it.projectId == projectId }
+                val projectState = db.projectDao().getProjectById(projectId)!!
+
+                if (sc.expectCompleted) {
+                    assertEquals("${sc.label} status", FactoryRunStatus.COMPLETED, run.status)
+                    assertEquals("${sc.label} Room status", ProjectStatus.COMPLETED, projectState.status)
+                    assertEquals("${sc.label} 17 stages", 17, run.stages.size)
+                    assertTrue("${sc.label} no pending/failed stages", run.stages.none { it.status == StageStatus.PENDING || it.status == StageStatus.FAILED })
+                    assertNotNull(run.buildReport)
+                    assertTrue("${sc.label} build passed", run.buildReport!!.passed)
+                    assertNotNull(run.testReport)
+                    assertTrue("${sc.label} QA passed", run.testReport!!.passed)
+                    assertEquals("${sc.label} 8/8 QA", 8, run.testReport!!.passedTests)
+                    assertNotNull(run.securityReport)
+                    assertTrue("${sc.label} security passed", run.securityReport!!.passed)
+                    if (sc.injectInitialError) {
+                        assertEquals(1, run.fixAttemptsCount)
+                        assertEquals("VERIFIED_FIX", run.recoveryHistory.single().outcome)
+                    } else {
+                        assertEquals(0, run.fixAttemptsCount)
+                    }
+
+                    val zipFile = File(run.zipDeliverablePath)
+                    exportedFilesToClean += zipFile
+                    assertTrue("${sc.label} physical ZIP exists", zipFile.exists() && zipFile.length() > 0L)
+                    val entries = wsManager.validatePhysicalZipFile(zipFile, ProductFactoryRepository.REQUIRED_DELIVERY_ZIP_ENTRIES).getOrThrow()
+                    assertTrue(entries.contains("index.html"))
+                    assertTrue(entries.contains("styles.css"))
+                    assertTrue(entries.contains("storage.js"))
+                    assertTrue(entries.contains("app.js"))
+                    assertTrue(entries.contains("tests/tests.json"))
+                    assertTrue(entries.contains("tests/run_tests.html"))
+                    assertTrue(entries.contains("docs/README.md"))
+                    assertTrue(entries.contains("docs/ARCHITECTURE.md"))
+                    assertTrue(entries.contains("docs/USER_GUIDE.md"))
+                    assertTrue(entries.contains("docs/BUILD_TEST_REPORT.md"))
+                    assertTrue(entries.contains("docs/BLUEPRINT.json"))
+                    for (teamRole in listOf(
+                        FactoryAgentRole.FRONTEND_AGENT,
+                        FactoryAgentRole.DATABASE_AGENT,
+                        FactoryAgentRole.BACKEND_AGENT,
+                        FactoryAgentRole.QA_AGENT
+                    )) {
+                        assertEquals(
+                            "${sc.label} ${teamRole.name} completed",
+                            AgentExecutionStatus.COMPLETED,
+                            run.agentExecutions.first { it.role == teamRole }.status
+                        )
+                    }
+                    assertEquals("${sc.label} deliverable registered", 1, deliverables.size)
+                    assertEquals(zipFile.absolutePath, deliverables.single().filePath)
+                } else {
+                    assertEquals("${sc.label} must fail", FactoryRunStatus.FAILED, run.status)
+                    assertEquals("${sc.label} Room status", ProjectStatus.ON_HOLD, projectState.status)
+                    assertEquals(StageStatus.FAILED, run.stages.first { it.stage == FactoryStage.FOUNDER_COMMAND }.status)
+                    assertTrue("${sc.label} no ZIP path", run.zipDeliverablePath.isBlank())
+                    assertEquals("${sc.label} no deliverables", 0, deliverables.size)
+                }
+            } finally {
+                db.close()
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Security & Integrity Regression (SecurePrefs commit check & ZIP entry guard)
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun securePrefsFailsClosedOnCommitFailureAndZipValidatorRejectsDriveColonEntries() {
+        val failingCommitEditor = object : SharedPreferences.Editor {
+            override fun putString(key: String?, value: String?) = this
+            override fun putStringSet(key: String?, values: MutableSet<String>?) = this
+            override fun putInt(key: String?, value: Int) = this
+            override fun putLong(key: String?, value: Long) = this
+            override fun putFloat(key: String?, value: Float) = this
+            override fun putBoolean(key: String?, value: Boolean) = this
+            override fun remove(key: String?) = this
+            override fun clear() = this
+            override fun commit(): Boolean = false
+            override fun apply() = Unit
+        }
+        val failingPrefs = object : SharedPreferences {
+            override fun getAll() = emptyMap<String, Any?>()
+            override fun getString(key: String?, defValue: String?) = defValue
+            override fun getStringSet(key: String?, defValues: MutableSet<String>?) = defValues
+            override fun getInt(key: String?, defValue: Int) = defValue
+            override fun getLong(key: String?, defValue: Long) = defValue
+            override fun getFloat(key: String?, defValue: Float) = defValue
+            override fun getBoolean(key: String?, defValue: Boolean) = defValue
+            override fun contains(key: String?) = false
+            override fun edit(): SharedPreferences.Editor = failingCommitEditor
+            override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+            override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        }
+
+        val securePrefs = SecurePrefs(prefsFactory = { failingPrefs })
+        try {
+            securePrefs.remove("k1")
+            fail("Expected SecureStorageUnavailableException on remove commit failure")
+        } catch (_: SecureStorageUnavailableException) {
+            // expected
+        }
+        try {
+            securePrefs.clearAll()
+            fail("Expected SecureStorageUnavailableException on clearAll commit failure")
+        } catch (_: SecureStorageUnavailableException) {
+            // expected
+        }
+
+        val badZip = File(tempRoot, "drive_escape.zip")
+        ByteArrayOutputStream().use { baos ->
+            ZipOutputStream(baos).use { zos ->
+                zos.putNextEntry(ZipEntry("C:evil.txt"))
+                zos.write("bad".toByteArray())
+                zos.closeEntry()
+            }
+            badZip.writeBytes(baos.toByteArray())
+        }
+        val validation = FactoryWorkspaceManager.validateZipFile(badZip)
+        assertTrue(validation.isFailure)
+        assertTrue(validation.exceptionOrNull() is SecurityException)
+    }
+}

@@ -19,6 +19,8 @@ import com.gyama.app.data.repository.GyamaRepository
 import com.gyama.app.data.repository.ProductFactoryRepository
 import com.gyama.app.data.repository.SettingsRepository
 import com.gyama.app.worker.CatalogRefreshWorker
+import com.gyama.app.worker.FactoryWorkScheduler
+import com.gyama.app.worker.WorkManagerFactoryWorkScheduler
 import java.io.File
 import java.util.concurrent.TimeUnit
 
@@ -41,6 +43,8 @@ class GyamaApplication : Application() {
         private set
     lateinit var productFactoryRepository: ProductFactoryRepository
         private set
+    lateinit var factoryWorkScheduler: FactoryWorkScheduler
+        private set
     val expansionRegistry: OfflineExpansionRegistry = OfflineExpansionRegistry()
 
     override fun onCreate() {
@@ -61,6 +65,7 @@ class GyamaApplication : Application() {
             workspaceManager = workspaceManager,
             runStore = runStore
         )
+        factoryWorkScheduler = WorkManagerFactoryWorkScheduler(this)
         scheduleControlledCatalogRefresh()
     }
 

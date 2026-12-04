@@ -559,7 +559,7 @@ class SecurityMigrationAndIntegrityTest {
     // 23. Real SQLite/Room v3 -> v4 non-destructive migration preserves paid policies, quota usage & adds intelligence telemetry
     @Test
     fun roomMigrationFromV3ToV4PreservesExistingPaidPoliciesUsageAndAddsIntelligenceColumns() = runTest {
-        val dbName = "gyama_migration_v3_v4_${System.currentTimeMillis()}.db"
+        val dbName = "m34_${System.currentTimeMillis() % 100000}.db"
         context.deleteDatabase(dbName)
 
         val v3Helper = object : SQLiteOpenHelper(context, dbName, null, 3) {

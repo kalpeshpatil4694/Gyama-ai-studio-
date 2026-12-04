@@ -3,6 +3,7 @@ package com.gyama.app.data.repository
 import com.gyama.app.core.ai.AiRequest
 import com.gyama.app.core.ai.AiRoutingOutcome
 import com.gyama.app.core.ai.AiTaskType
+import com.gyama.app.core.domain.InputValidator
 import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
 import com.gyama.app.core.export.BackupExporter
@@ -18,6 +19,7 @@ import com.gyama.app.core.factory.FactoryRunStore
 import com.gyama.app.core.factory.FactoryStage
 import com.gyama.app.core.factory.FactoryStageRecord
 import com.gyama.app.core.factory.FactoryWorkspaceManager
+import com.gyama.app.core.factory.FeatureRequirementExtractor
 import com.gyama.app.core.factory.PortableWebBuildAndTestEngine
 import com.gyama.app.core.factory.RecoveryAttemptRecord
 import com.gyama.app.core.factory.StageStatus
@@ -31,6 +33,8 @@ import com.gyama.app.data.local.entity.TaskEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -63,6 +67,7 @@ class ProductFactoryRepository(
     private val notificationDao = database.notificationDao()
 
     private val cancelFlags = ConcurrentHashMap<Long, Boolean>()
+    private val projectMutexes = ConcurrentHashMap<Long, Mutex>()
 
     fun observeAllRuns(): Flow<Map<Long, FactoryProjectRun>> = runStore.runsFlow
 
@@ -73,6 +78,62 @@ class ProductFactoryRepository(
         runStore.runsFlow.map { FactoryRunStore.computeDashboardSummary(it.values) }
 
     fun getRunSnapshot(projectId: Long): FactoryProjectRun? = runStore.getRunSnapshot(projectId)
+
+    suspend fun prepareRunForBackgroundQueue(
+        projectId: Long,
+        targetPlatform: TargetRuntimePlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+        resumeIfPausedOrInterrupted: Boolean = true
+    ): FactoryProjectRun {
+        val lock = projectMutexes.computeIfAbsent(projectId) { Mutex() }
+        return lock.withLock {
+            val project = projectDao.getProjectById(projectId)
+                ?: throw IllegalArgumentException("Project $projectId not found.")
+            val existing = runStore.getRunSnapshot(projectId)
+            if (existing?.status == FactoryRunStatus.RUNNING) {
+                return@withLock existing
+            }
+            val now = System.currentTimeMillis()
+            val resumable = existing?.takeIf {
+                resumeIfPausedOrInterrupted && (
+                    it.status == FactoryRunStatus.PAUSED_QUOTA ||
+                        it.status == FactoryRunStatus.INTERRUPTED ||
+                        it.status == FactoryRunStatus.QUEUED
+                    )
+            }
+            val queuedRun = if (resumable != null) {
+                resumable.copy(
+                    status = FactoryRunStatus.QUEUED,
+                    updatedAtMillis = now,
+                    lastErrorSummary = ""
+                )
+            } else {
+                val workspaceDir = workspaceManager.workspaceDirForProject(project.id, project.name)
+                val founderCommand = buildFounderCommand(project)
+                FactoryProjectRun(
+                    runId = UUID.randomUUID().toString().take(12),
+                    projectId = project.id,
+                    projectName = project.name,
+                    founderCommand = founderCommand,
+                    targetPlatform = targetPlatform,
+                    status = FactoryRunStatus.QUEUED,
+                    currentStageIndex = 0,
+                    startedAtMillis = now,
+                    updatedAtMillis = now,
+                    workspaceDirPath = workspaceDir.absolutePath,
+                    stages = FactoryProjectRun.defaultStages(),
+                    agentExecutions = FactoryProjectRun.defaultAgents()
+                )
+            }
+            runStore.saveRun(queuedRun)
+            queuedRun
+        }
+    }
+
+    private fun buildFounderCommand(project: ProjectEntity): String = buildString {
+        append(project.name)
+        if (project.description.isNotBlank()) append("\nDescription: ${project.description}")
+        if (project.requirements.isNotBlank()) append("\nRequirements:\n${project.requirements}")
+    }
 
     suspend fun cancelRun(projectId: Long) {
         cancelFlags[projectId] = true
@@ -107,31 +168,42 @@ class ProductFactoryRepository(
         targetPlatform: TargetRuntimePlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
         resumeIfPausedOrInterrupted: Boolean = true
     ): FactoryProjectRun {
+        val lock = projectMutexes.computeIfAbsent(projectId) { Mutex() }
+        return lock.withLock {
+            startOrResumeRunLocked(projectId, targetPlatform, resumeIfPausedOrInterrupted)
+        }
+    }
+
+    private suspend fun startOrResumeRunLocked(
+        projectId: Long,
+        targetPlatform: TargetRuntimePlatform,
+        resumeIfPausedOrInterrupted: Boolean
+    ): FactoryProjectRun {
         cancelFlags[projectId] = false
         val project = projectDao.getProjectById(projectId)
             ?: throw IllegalArgumentException("Project $projectId not found.")
 
         val existing = runStore.getRunSnapshot(projectId)
-        val canResume = resumeIfPausedOrInterrupted && existing != null && (
-            existing.status == FactoryRunStatus.PAUSED_QUOTA ||
-                existing.status == FactoryRunStatus.INTERRUPTED
-            )
+        val resumableRun = existing?.takeIf {
+            resumeIfPausedOrInterrupted && (
+                it.status == FactoryRunStatus.PAUSED_QUOTA ||
+                    it.status == FactoryRunStatus.INTERRUPTED ||
+                    it.status == FactoryRunStatus.QUEUED
+                )
+        }
+        val canResume = resumableRun != null
 
         val now = System.currentTimeMillis()
         val workspaceDir = workspaceManager.workspaceDirForProject(project.id, project.name)
-        var run = if (canResume && existing != null) {
-            existing.copy(
+        var run = if (resumableRun != null) {
+            resumableRun.copy(
                 status = FactoryRunStatus.RUNNING,
                 updatedAtMillis = now,
                 resumeQuotaResetAtMillis = null,
                 lastErrorSummary = ""
             )
         } else {
-            val founderCommand = buildString {
-                append(project.name)
-                if (project.description.isNotBlank()) append("\nDescription: ${project.description}")
-                if (project.requirements.isNotBlank()) append("\nRequirements:\n${project.requirements}")
-            }
+            val founderCommand = buildFounderCommand(project)
             FactoryProjectRun(
                 runId = UUID.randomUUID().toString().take(12),
                 projectId = project.id,
@@ -157,9 +229,11 @@ class ProductFactoryRepository(
         } else ""
         var featureKeywords = extractFeatureKeywords(project)
         val projectContextStr = "${project.name} ${project.description} ${project.requirements}".trim()
-        val isCrudDomain = featureKeywords.any {
-            it.lowercase() in setOf("task", "todo", "crud", "edit", "complete", "toggle")
-        } || Regex("""\b(task|todo|crud|checklist|kanban)\b""", RegexOption.IGNORE_CASE).containsMatchIn(projectContextStr)
+        val isCrudDomain = FeatureRequirementExtractor.isCrudProject(
+            projectName = project.name,
+            description = project.description,
+            requirements = project.requirements
+        )
         var architectureSummary = if (canResume) {
             run.stages.firstOrNull { it.stage == FactoryStage.TECHNICAL_ARCHITECTURE }?.outputSummary.orEmpty()
         } else ""
@@ -370,9 +444,21 @@ class ProductFactoryRepository(
                 when (stage) {
                     FactoryStage.FOUNDER_COMMAND -> {
                         markStage(stage, StageStatus.RUNNING, FactoryAgentRole.EXECUTIVE_AI, inputSummary = run.founderCommand.take(240))
-                        if (run.founderCommand.isBlank()) {
-                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.EXECUTIVE_AI, errorDetail = "Founder command cannot be empty.")
-                            updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = "Founder command is empty.") }
+                        val projectValidation = InputValidator.validateProject(project.name, project.description, project.requirements)
+                        val detailText = project.requirements.trim().ifBlank { project.description.trim() }
+                        val meaningfulWords = Regex("""[A-Za-z0-9\p{L}]{2,}""").findAll(detailText).count()
+                        if (run.founderCommand.isBlank() || !projectValidation.isValid || detailText.isBlank() || meaningfulWords < 2) {
+                            val ts = System.currentTimeMillis()
+                            val err = "Missing or invalid project requirements. Provide clear functional requirements before running the factory."
+                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.EXECUTIVE_AI, errorDetail = err)
+                            updateRun {
+                                it.copy(
+                                    status = FactoryRunStatus.FAILED,
+                                    completedAtMillis = ts,
+                                    lastErrorSummary = err
+                                )
+                            }
+                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, ts)
                             return run
                         }
                         executionLogs += "FOUNDER_COMMAND validated (${run.targetPlatform.name}, ₹0 default cap)."
@@ -1207,14 +1293,17 @@ class ProductFactoryRepository(
                 }
             }
         } catch (ce: CancellationException) {
-            val ts = System.currentTimeMillis()
-            runStore.saveRun(
-                run.copy(
-                    status = FactoryRunStatus.INTERRUPTED,
-                    updatedAtMillis = ts,
-                    lastErrorSummary = "Run paused/interrupted at stage ${run.stages.getOrNull(run.currentStageIndex)?.stage?.name}."
+            val latestStatus = runStore.getRunSnapshot(projectId)?.status
+            if (cancelFlags[projectId] != true && latestStatus != FactoryRunStatus.CANCELLED) {
+                val ts = System.currentTimeMillis()
+                runStore.saveRun(
+                    run.copy(
+                        status = FactoryRunStatus.INTERRUPTED,
+                        updatedAtMillis = ts,
+                        lastErrorSummary = "Run paused/interrupted at stage ${run.stages.getOrNull(run.currentStageIndex)?.stage?.name}."
+                    )
                 )
-            )
+            }
             throw ce
         } catch (ex: Exception) {
             val ts = System.currentTimeMillis()
@@ -1242,36 +1331,12 @@ class ProductFactoryRepository(
         }
     }
 
-    private fun extractFeatureKeywords(project: ProjectEntity): List<String> {
-        val raw = "${project.name} ${project.description} ${project.requirements}".lowercase()
-        val isCrud = Regex("""\b(task|todo|crud|checklist|kanban)\b""").containsMatchIn(raw)
-        if (isCrud) {
-            val candidates = listOf("task", "add", "edit", "delete", "complete", "local")
-            return candidates.filter { raw.contains(it) }
-        }
-        val mapped = linkedSetOf<String>()
-        if ("convert" in raw || "converter" in raw || "conversion" in raw) mapped += "convert"
-        if ("unit" in raw) mapped += "unit"
-        if ("calc" in raw || "calculator" in raw || "calculate" in raw) mapped += "calc"
-        if ("expense" in raw || "budget" in raw) mapped += "budget"
-        if ("timer" in raw || "stopwatch" in raw) mapped += "timer"
-        if ("note" in raw) mapped += "note"
-        if ("quiz" in raw) mapped += "quiz"
-        if (mapped.isNotEmpty()) return mapped.take(3)
-
-        val stopWords = setOf(
-            "with", "from", "that", "this", "your", "app", "application", "simple",
-            "using", "offline", "local", "web", "tool", "system", "build", "make",
-            "create", "requirements", "description", "project", "feature", "features"
+    private fun extractFeatureKeywords(project: ProjectEntity): List<String> =
+        FeatureRequirementExtractor.extractFeatureKeywords(
+            projectName = project.name,
+            description = project.description,
+            requirements = project.requirements
         )
-        return Regex("""[a-z]{4,}""")
-            .findAll(raw)
-            .map { it.value }
-            .filter { it !in stopWords }
-            .distinct()
-            .take(3)
-            .toList()
-    }
 
     private fun extractHtmlIds(html: String): List<String> =
         Regex("""\bid\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)

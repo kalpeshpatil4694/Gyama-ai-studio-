@@ -1,15 +1,95 @@
 package com.gyama.app.worker
 
 import android.content.Context
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
+import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.gyama.app.GyamaApplication
 import com.gyama.app.core.factory.FactoryRunStatus
 import com.gyama.app.core.factory.TargetRuntimePlatform
+import com.gyama.app.data.repository.ProductFactoryRepository
+import kotlinx.coroutines.CancellationException
+import java.util.concurrent.TimeUnit
+
+interface FactoryWorkScheduler {
+    fun enqueueFactoryRun(
+        projectId: Long,
+        targetPlatform: TargetRuntimePlatform,
+        resume: Boolean,
+        initialDelayMillis: Long = 0L
+    )
+
+    fun cancelFactoryRun(projectId: Long)
+}
+
+class WorkManagerFactoryWorkScheduler(
+    private val context: Context
+) : FactoryWorkScheduler {
+
+    internal fun buildWorkRequest(
+        projectId: Long,
+        targetPlatform: TargetRuntimePlatform,
+        resume: Boolean,
+        initialDelayMillis: Long = 0L
+    ): androidx.work.OneTimeWorkRequest {
+        val input = Data.Builder()
+            .putLong(AutonomousFactoryWorker.KEY_PROJECT_ID, projectId)
+            .putString(AutonomousFactoryWorker.KEY_TARGET_PLATFORM, targetPlatform.name)
+            .putBoolean(AutonomousFactoryWorker.KEY_RESUME, resume)
+            .build()
+
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+
+        val builder = OneTimeWorkRequestBuilder<AutonomousFactoryWorker>()
+            .setInputData(input)
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30L, TimeUnit.SECONDS)
+            .addTag(TAG_FACTORY_WORK)
+            .addTag(projectTag(projectId))
+
+        if (initialDelayMillis > 0L) {
+            builder.setInitialDelay(initialDelayMillis, TimeUnit.MILLISECONDS)
+        }
+        return builder.build()
+    }
+
+    override fun enqueueFactoryRun(
+        projectId: Long,
+        targetPlatform: TargetRuntimePlatform,
+        resume: Boolean,
+        initialDelayMillis: Long
+    ) {
+        val request = buildWorkRequest(projectId, targetPlatform, resume, initialDelayMillis)
+        WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
+            uniqueWorkName(projectId),
+            ExistingWorkPolicy.REPLACE,
+            request
+        )
+    }
+
+    override fun cancelFactoryRun(projectId: Long) {
+        WorkManager.getInstance(context.applicationContext)
+            .cancelUniqueWork(uniqueWorkName(projectId))
+    }
+
+    companion object {
+        const val TAG_FACTORY_WORK = "gyama_autonomous_factory"
+        fun uniqueWorkName(projectId: Long): String = "gyama_factory_run_$projectId"
+        fun projectTag(projectId: Long): String = "gyama_factory_project_$projectId"
+    }
+}
 
 /**
  * Resumable WorkManager worker for executing GYAMA's 17-stage autonomous factory pipeline
- * reliably in the background and supporting quota-reset resumption.
+ * reliably in the background across Activity recreation, process death, network loss, and quota resets.
  */
 class AutonomousFactoryWorker(
     appContext: Context,
@@ -26,25 +106,53 @@ class AutonomousFactoryWorker(
             else TargetRuntimePlatform.PORTABLE_WEB_APP
         }.getOrDefault(TargetRuntimePlatform.PORTABLE_WEB_APP)
 
-        return try {
-            val app = applicationContext as? GyamaApplication ?: return Result.failure()
-            val run = app.productFactoryRepository.startOrResumeRun(
-                projectId = projectId,
-                targetPlatform = platform,
-                resumeIfPausedOrInterrupted = true
-            )
-            when (run.status) {
-                FactoryRunStatus.COMPLETED -> Result.success()
-                FactoryRunStatus.PAUSED_QUOTA, FactoryRunStatus.INTERRUPTED -> Result.retry()
-                else -> Result.failure()
-            }
-        } catch (_: Exception) {
-            Result.retry()
-        }
+        val resumeRequested = inputData.getBoolean(KEY_RESUME, true) || runAttemptCount > 0
+        val app = applicationContext as? GyamaApplication ?: return Result.failure()
+        return executeFactoryWork(
+            repository = app.productFactoryRepository,
+            projectId = projectId,
+            platform = platform,
+            resumeRequested = resumeRequested
+        )
     }
 
     companion object {
         const val KEY_PROJECT_ID = "factory_project_id"
         const val KEY_TARGET_PLATFORM = "factory_target_platform"
+        const val KEY_RESUME = "factory_resume"
+
+        suspend fun executeFactoryWork(
+            repository: ProductFactoryRepository,
+            projectId: Long,
+            platform: TargetRuntimePlatform,
+            resumeRequested: Boolean
+        ): Result {
+            val existing = repository.getRunSnapshot(projectId)
+            if (existing?.status == FactoryRunStatus.CANCELLED) {
+                return Result.failure()
+            }
+            if (existing?.status == FactoryRunStatus.COMPLETED && resumeRequested) {
+                return Result.success()
+            }
+
+            return try {
+                val run = repository.startOrResumeRun(
+                    projectId = projectId,
+                    targetPlatform = platform,
+                    resumeIfPausedOrInterrupted = resumeRequested
+                )
+                when (run.status) {
+                    FactoryRunStatus.COMPLETED -> Result.success()
+                    FactoryRunStatus.PAUSED_QUOTA,
+                    FactoryRunStatus.INTERRUPTED,
+                    FactoryRunStatus.QUEUED -> Result.retry()
+                    else -> Result.failure()
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                Result.retry()
+            }
+        }
     }
 }

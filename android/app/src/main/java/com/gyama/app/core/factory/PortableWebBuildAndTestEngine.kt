@@ -204,8 +204,8 @@ class PortableWebBuildAndTestEngine(
             val combined = "$indexHtml\n$appJs".lowercase()
             val ctxLower = projectContext.lowercase()
             val isCrudDomain = expectedFeatures.any {
-                it.lowercase() in setOf("task", "todo", "crud", "edit", "complete", "toggle")
-            } || Regex("""\b(task|todo|crud|checklist|kanban)\b""").containsMatchIn(ctxLower) ||
+                it.lowercase() in setOf("domain:crud", "task", "todo", "crud", "checklist", "kanban", "complete", "toggle")
+            } || Regex("""\b(tasks?|todos?|to-dos?|crud|checklists?|kanban)\b""").containsMatchIn(ctxLower) ||
                 (expectedFeatures.isEmpty() && ctxLower.isBlank())
 
             if (isCrudDomain) {
@@ -258,8 +258,10 @@ class PortableWebBuildAndTestEngine(
             val validatesTrimOrNumeric = (appJs.contains(".trim()") ||
                 appJs.contains("isNaN") ||
                 appJs.contains("Number.isFinite") ||
-                appJs.contains("parseFloat")) &&
-                (appJs.contains("length === 0") || appJs.contains("!") || appJs.contains("length <") || appJs.contains("isNaN") || appJs.contains("=== ''") || appJs.contains("=== \"\""))
+                appJs.contains("parseFloat") ||
+                appJs.contains("parseInt") ||
+                appJs.contains("Number(")) &&
+                (appJs.contains("length === 0") || appJs.contains("!") || appJs.contains("length <") || appJs.contains("<=") || appJs.contains("isNaN") || appJs.contains("=== ''") || appJs.contains("=== \"\""))
             val showsError = appJs.contains("showError", ignoreCase = true) ||
                 appJs.contains("error", ignoreCase = true) ||
                 appJs.contains("alertError", ignoreCase = true)
@@ -276,11 +278,10 @@ class PortableWebBuildAndTestEngine(
                 true to "No extra custom feature keywords restricted."
             } else {
                 val uncovered = expectedFeatures.filter { kw ->
-                    val token = kw.lowercase().trim()
-                    token.length >= 3 && !combined.contains(token)
+                    !FeatureRequirementExtractor.matchesRequirement(kw, combined)
                 }
-                if (uncovered.isEmpty()) true to "All ${expectedFeatures.size} feature keywords verified in generated app."
-                else false to "Unverified feature keywords in implementation: ${uncovered.joinToString(", ")}"
+                if (uncovered.isEmpty()) true to "All ${expectedFeatures.size} feature requirement(s) verified in generated app."
+                else false to "Unverified feature requirements in implementation: ${uncovered.joinToString(", ")}"
             }
         }
 
@@ -842,6 +843,241 @@ class PortableWebBuildAndTestEngine(
             listOf(BuildDiagnostic(path, line, category, "Unclosed '{' brace(s) in $path."))
         } else {
             emptyList()
+        }
+    }
+}
+
+/**
+ * Semantic feature extractor & requirement matcher for both CRUD and non-CRUD projects.
+ *
+ * Ensures:
+ * - Arbitrary project-name tokens (brand/codename words) are never treated as mandatory requirements.
+ * - Ordinary descriptive prose words are separated from actual functional capabilities.
+ * - Plural/singular CRUD terms (task/tasks, todo/todos, checklist/checklists, kanban) are detected accurately.
+ * - Generic software categories (calculators, converters, budget tools, timers, notes, quizzes,
+ *   dashboards, generators) are validated semantically without disabling strict requirement checks.
+ */
+object FeatureRequirementExtractor {
+
+    private val CRUD_DOMAIN_REGEX = Regex("""\b(tasks?|todos?|to-dos?|crud|checklists?|kanban)\b""", RegexOption.IGNORE_CASE)
+
+    private val CONVERTER_REGEX = Regex("""\b(convert(er|ers|s|ed|ing|sion|sions)?|units?|meters?|feet|kilograms?|pounds?|celsius|fahrenheit|kelvin|mpa|psi)\b""")
+    private val CALCULATOR_REGEX = Regex("""\b(calc(ulator|ulators|ulate|ulates|ulating|ulated|ulation|ulations)?|arithmetic|scientific|equations?|formulas?|bmi|mortgage|loan|emi|gpa|interest|tip)\b""")
+    private val BUDGET_REGEX = Regex("""\b(budget(s|ing)?|expenses?|incomes?|transactions?|spending|ledger|savings|finances?|cashflow)\b""")
+    private val TIMER_REGEX = Regex("""\b(timers?|stopwatches|stopwatch|countdowns?|pomodoro|intervals?|lap|laps)\b""")
+    private val NOTES_REGEX = Regex("""\b(notes?|memos?|journals?|diaries|diary|scratchpad|markdown)\b""")
+    private val QUIZ_REGEX = Regex("""\b(quiz(zes)?|flashcards?|trivia|questions?|scorecard)\b""")
+    private val DASHBOARD_REGEX = Regex("""\b(dashboards?|analytics|metrics?|charts?|kpi|kpis|widgets?|statistics)\b""")
+
+    private val KNOWN_DOMAIN_KEYWORDS = setOf(
+        "task", "tasks", "todo", "todos", "crud", "checklist", "checklists", "kanban",
+        "convert", "converter", "conversion", "unit", "units",
+        "calc", "calculator", "calculate", "calculation", "scientific", "arithmetic",
+        "budget", "expense", "expenses", "income", "finance", "ledger",
+        "timer", "stopwatch", "countdown", "pomodoro",
+        "note", "notes", "memo", "journal", "diary", "markdown",
+        "quiz", "quizzes", "flashcard", "flashcards", "trivia",
+        "dashboard", "analytics", "metrics", "chart", "charts",
+        "password", "passwords", "clipboard", "calendar", "habit", "habits", "weather",
+        "bmi", "mortgage", "loan", "currency", "invoice", "qr", "csv", "json"
+    )
+
+    private val DOMAIN_COVERED_WORDS = setOf(
+        "convert", "converter", "converters", "conversion", "conversions", "unit", "units",
+        "calc", "calculator", "calculators", "calculate", "calculates", "calculating", "calculation", "calculations",
+        "budget", "budgets", "budgeting", "expense", "expenses", "income", "incomes", "transaction", "transactions",
+        "timer", "timers", "stopwatch", "stopwatches", "countdown", "countdowns",
+        "note", "notes", "memo", "memos", "journal", "journals", "diary", "diaries",
+        "quiz", "quizzes", "flashcard", "flashcards", "trivia",
+        "dashboard", "dashboards", "analytics", "metric", "metrics", "chart", "charts", "widget", "widgets"
+    )
+
+    private val SPECIFIC_FUNCTIONAL_FEATURES = setOf(
+        "bmi", "mortgage", "loan", "emi", "gpa", "interest", "amortization", "tax", "tip",
+        "currency", "password", "passwords", "passphrase", "clipboard", "copy", "history", "search",
+        "filter", "export", "csv", "json", "markdown", "chart", "charts", "graph",
+        "pomodoro", "countdown", "stopwatch", "calendar", "habit", "habits", "weather",
+        "qr", "hash", "invoice", "morse", "sudoku", "palette", "color", "colors", "category", "categories"
+    )
+
+    private fun normalizeFeatureToken(token: String): String = when (token) {
+        "passwords" -> "password"
+        "passphrases" -> "passphrase"
+        "charts" -> "chart"
+        "habits" -> "habit"
+        "colors" -> "color"
+        "categories" -> "category"
+        else -> token
+    }
+
+    private val DESCRIPTIVE_STOP_WORDS = setOf(
+        "the", "and", "for", "with", "from", "that", "this", "these", "those", "your", "our", "their",
+        "into", "onto", "over", "under", "about", "after", "before", "between", "through", "without",
+        "within", "across", "using", "used", "uses", "use", "have", "has", "had", "will", "would",
+        "should", "could", "must", "need", "needs", "want", "wants", "able", "also", "only", "just",
+        "more", "most", "some", "each", "every", "both", "such", "when", "where", "which", "while",
+        "app", "apps", "application", "applications", "simple", "clean", "modern", "fast", "quick",
+        "smart", "easy", "sleek", "minimal", "lightweight", "interactive", "intuitive", "responsive",
+        "personal", "custom", "daily", "weekly", "monthly", "yearly", "useful", "helpful", "accurate",
+        "reliable", "offline", "local", "web", "tool", "tools", "utility", "utilities", "system",
+        "platform", "studio", "hub", "pro", "lite", "mini", "plus", "suite", "companion", "helper",
+        "assistant", "manager", "tracker", "build", "make", "create", "develop", "implement", "design",
+        "designed", "built", "powered", "project", "projects", "feature", "features", "requirement",
+        "requirements", "description", "support", "supports", "allow", "allows", "enable", "enables",
+        "provide", "provides", "include", "includes", "including", "user", "users", "data", "state",
+        "interface", "layout", "mobile", "desktop", "browser", "screen", "page", "view", "display",
+        "show", "store", "save", "persist", "persistence", "localstorage", "handle", "handling",
+        "error", "errors", "valid", "validation", "input", "inputs", "output", "outputs", "button",
+        "buttons", "form", "forms", "list", "lists", "item", "items", "value", "values", "entry",
+        "entries", "record", "records", "based", "pure", "native", "html", "css", "javascript",
+        "frontend", "backend", "storage", "mode", "dark", "light", "style", "styling", "nice",
+        "good", "best", "great", "full", "complete", "basic", "advanced", "general", "generic",
+        "specific", "extra", "other", "multiple", "single", "various", "all", "keep", "track",
+        "tracking", "manage", "management", "organizing", "organize", "help", "work", "working",
+        "works", "ready", "safe", "secure", "zero", "cost", "free", "internet", "network",
+        "generate", "generator", "strong", "session", "sessions", "total", "totals", "summary",
+        "seamless", "effortless", "polished", "vibrant", "robust", "versatile", "bespoke",
+        "elegant", "instant", "dynamic", "awesome", "amazing", "better", "faster", "easier"
+    )
+
+    private val NON_ADVERB_LY_WORDS = setOf(
+        "apply", "reply", "supply", "multiply", "tally", "rally", "assembly", "family", "anomaly", "monopoly"
+    )
+
+    private fun isDescriptiveAdverb(token: String): Boolean =
+        token.length >= 5 && token.endsWith("ly") && token !in NON_ADVERB_LY_WORDS
+
+    fun isCrudProject(projectName: String, description: String, requirements: String): Boolean {
+        val fullText = "$projectName $description $requirements"
+        return CRUD_DOMAIN_REGEX.containsMatchIn(fullText)
+    }
+
+    fun extractFeatureKeywords(
+        projectName: String,
+        description: String,
+        requirements: String
+    ): List<String> {
+        val fullText = "$projectName $description $requirements".lowercase()
+        if (isCrudProject(projectName, description, requirements)) {
+            val out = linkedSetOf("domain:crud")
+            if (Regex("""\btasks?\b""").containsMatchIn(fullText)) out += "task"
+            if (Regex("""\btodos?|to-dos?\b""").containsMatchIn(fullText)) out += "todo"
+            if (Regex("""\b(add|create|new)\b""").containsMatchIn(fullText)) out += "add"
+            if (Regex("""\b(edit|update|rename)\b""").containsMatchIn(fullText)) out += "edit"
+            if (Regex("""\b(delete|remove)\b""").containsMatchIn(fullText)) out += "delete"
+            if (Regex("""\b(complete|toggle|done|check)\b""").containsMatchIn(fullText)) out += "complete"
+            if (Regex("""\b(local|offline|storage|persist)\b""").containsMatchIn(fullText)) out += "local"
+            return out.toList()
+        }
+
+        val normalizedProjectNameWords = projectName
+            .replace(Regex("""([a-z])([A-Z])"""), "$1 $2")
+            .lowercase()
+
+        val functionalSource = buildString {
+            append(description)
+            append(' ')
+            append(requirements)
+            // Include recognized domain nouns from projectName, never arbitrary brand names
+            val nameDomainTokens = Regex("""[a-z]{2,}""")
+                .findAll("$normalizedProjectNameWords ${projectName.lowercase()}")
+                .map { it.value }
+                .filter { it in KNOWN_DOMAIN_KEYWORDS }
+                .distinct()
+                .toList()
+            if (nameDomainTokens.isNotEmpty()) {
+                append(' ')
+                append(nameDomainTokens.joinToString(" "))
+            }
+        }.lowercase()
+
+        val projectBrandTokens = Regex("""[a-z]{3,}""")
+            .findAll("${projectName.lowercase()} $normalizedProjectNameWords")
+            .map { it.value }
+            .filter { it !in KNOWN_DOMAIN_KEYWORDS }
+            .toSet()
+
+        val extracted = linkedSetOf<String>()
+        if (CONVERTER_REGEX.containsMatchIn(functionalSource)) extracted += "domain:converter"
+        if (CALCULATOR_REGEX.containsMatchIn(functionalSource)) extracted += "domain:calculator"
+        if (BUDGET_REGEX.containsMatchIn(functionalSource)) extracted += "domain:budget"
+        if (TIMER_REGEX.containsMatchIn(functionalSource)) extracted += "domain:timer"
+        if (NOTES_REGEX.containsMatchIn(functionalSource)) extracted += "domain:notes"
+        if (QUIZ_REGEX.containsMatchIn(functionalSource)) extracted += "domain:quiz"
+        if (DASHBOARD_REGEX.containsMatchIn(functionalSource)) extracted += "domain:dashboard"
+
+        // Extract genuine functional feature tokens from requirements (or description if requirements is blank)
+        val detailSource = requirements.ifBlank { description }.lowercase()
+        val rawTokens = Regex("""[a-z]{2,}""")
+            .findAll(detailSource)
+            .map { it.value }
+            .filter { tok ->
+                (tok.length >= 3 || tok == "qr") &&
+                    tok !in DESCRIPTIVE_STOP_WORDS &&
+                    !isDescriptiveAdverb(tok) &&
+                    tok !in projectBrandTokens &&
+                    (extracted.isEmpty() || tok !in DOMAIN_COVERED_WORDS)
+            }
+            .distinct()
+            .toList()
+
+        val specificTokens = if (extracted.isNotEmpty()) {
+            // When a domain archetype is already identified, only add explicit secondary functional features
+            rawTokens.filter { it in SPECIFIC_FUNCTIONAL_FEATURES }.map(::normalizeFeatureToken).distinct().take(2)
+        } else {
+            // For custom/uncommon software types without a standard archetype, prioritize known functional words first
+            val known = rawTokens.filter { it in SPECIFIC_FUNCTIONAL_FEATURES || it in KNOWN_DOMAIN_KEYWORDS }
+            if (known.isNotEmpty()) known.map(::normalizeFeatureToken).distinct().take(3) else rawTokens.take(3)
+        }
+
+        extracted += specificTokens
+        return extracted.take(4)
+    }
+
+    fun matchesRequirement(requirement: String, combinedCodeLower: String): Boolean {
+        val token = requirement.lowercase().trim()
+        if (token.isEmpty()) return true
+        if (token.length < 3 && token != "qr" && !token.startsWith("domain:")) return true
+
+        return when (token) {
+            "domain:crud" ->
+                (combinedCodeLower.contains("add") || combinedCodeLower.contains("create")) &&
+                    (combinedCodeLower.contains("delete") || combinedCodeLower.contains("remove") || combinedCodeLower.contains("render"))
+            "domain:converter", "convert", "unit" ->
+                Regex("""\b(convert(er|ers|s|ed|ing|sion|sions)?|fromunit|tounit|unit_?factors?|factor|meters?|feet|kilograms?|pounds?|celsius|fahrenheit|kelvin|mpa|psi)\b""")
+                    .containsMatchIn(combinedCodeLower)
+            "domain:calculator", "calc" ->
+                Regex("""\b(calc(ulator|ulators|ulate|ulates|ulating|ulated|ulation|ulations)?|compute|formula|result|sum|total|operator|operand|expression|arithmetic|bmi|mortgage|loan|emi|gpa|interest|tip)\b""")
+                    .containsMatchIn(combinedCodeLower)
+            "domain:budget", "budget" ->
+                Regex("""\b(budget(s|ing)?|expenses?|incomes?|transactions?|balance|spend(ing)?|amount|category|total|ledger|savings)\b""")
+                    .containsMatchIn(combinedCodeLower)
+            "domain:timer", "timer" ->
+                Regex("""\b(timers?|stopwatch(es)?|countdowns?|pomodoro|elapsed|interval|setinterval|seconds?|minutes?|start|pause|reset|lap)\b""")
+                    .containsMatchIn(combinedCodeLower)
+            "domain:notes", "note" ->
+                Regex("""\b(notes?|memos?|journals?|diary|diaries|entry|entries|title|content|body|editor|scratchpad)\b""")
+                    .containsMatchIn(combinedCodeLower)
+            "domain:quiz", "quiz" ->
+                Regex("""\b(quiz(zes)?|questions?|answers?|options?|choices?|score|correct|flashcard|flashcards|trivia)\b""")
+                    .containsMatchIn(combinedCodeLower)
+            "domain:dashboard", "dashboard" ->
+                Regex("""\b(dashboards?|metrics?|charts?|stats|statistics|summary|totals?|count|kpi|kpis|cards?|canvas|svg|widget)\b""")
+                    .containsMatchIn(combinedCodeLower)
+            "add" -> Regex("""\b(add|create|new|insert|push)\w*\b""").containsMatchIn(combinedCodeLower)
+            "edit" -> Regex("""\b(edit|update|rename|modify)\w*\b""").containsMatchIn(combinedCodeLower)
+            "delete" -> Regex("""\b(delete|remove|clear|trash)\w*\b""").containsMatchIn(combinedCodeLower)
+            "complete" -> Regex("""\b(complete|toggle|done|check|finish)\w*\b""").containsMatchIn(combinedCodeLower)
+            "local" -> combinedCodeLower.contains("local") || combinedCodeLower.contains("persist")
+            "password", "passphrase" -> Regex("""\b(password|passphrase|charset|getrandomvalues|random)\b""").containsMatchIn(combinedCodeLower)
+            "clipboard", "copy" -> Regex("""\b(clipboard|copy|execcommand)\b""").containsMatchIn(combinedCodeLower)
+            "export", "csv" -> Regex("""\b(export|download|blob|csv)\b""").containsMatchIn(combinedCodeLower)
+            "search", "filter" -> Regex("""\b(search|filter|query|find)\b""").containsMatchIn(combinedCodeLower)
+            "history" -> Regex("""\b(history|recent|log|entries)\b""").containsMatchIn(combinedCodeLower)
+            "chart", "charts", "graph" -> Regex("""\b(chart|charts|graph|canvas|svg|bar)\b""").containsMatchIn(combinedCodeLower)
+            "category", "categories" -> Regex("""\b(category|categories|tag|group)\b""").containsMatchIn(combinedCodeLower)
+            "qr" -> Regex("""\bqr\b|qrcode""").containsMatchIn(combinedCodeLower)
+            else -> combinedCodeLower.contains(token)
         }
     }
 }
