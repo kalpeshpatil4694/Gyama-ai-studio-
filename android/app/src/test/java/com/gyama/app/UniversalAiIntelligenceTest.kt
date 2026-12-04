@@ -1111,9 +1111,9 @@ class UniversalAiIntelligenceTest {
             assertEquals(1, freePostCalls)
 
             val remainingSummary = repo.verifyFreeModelsBatch("groq", maxCount = 8)
-            assertEquals(1, remainingSummary.checkedCount)
+            assertEquals(1, remainingSummary.totalChecked)
             assertEquals(1, remainingSummary.passedCount)
-            assertEquals(0, remainingSummary.remainingUncheckedCount)
+            assertEquals(0, remainingSummary.remainingUncheckedFree)
             assertEquals(2, freePostCalls)
 
             val instant = db.aiModelDao().findByProviderAndModelId("groq", "llama-3.1-8b-instant")!!
