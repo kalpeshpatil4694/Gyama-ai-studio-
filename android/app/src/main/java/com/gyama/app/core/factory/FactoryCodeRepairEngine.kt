@@ -35,6 +35,7 @@ class FactoryCodeRepairEngine(
         failedTests: List<TestCaseResult>,
         previousRecoveryAttempts: List<RecoveryAttemptRecord>,
         knownAvoidanceNotes: List<String>,
+        targetPlatform: TargetRuntimePlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
         executeAi: suspend (AiRequest) -> AiRoutingOutcome
     ): RepairAttemptOutcome {
         val diagTargets = diagnostics
@@ -42,8 +43,33 @@ class FactoryCodeRepairEngine(
             .entries
             .sortedByDescending { it.value.size }
             .map { it.key }
-        val testTargets = inferFilesFromFailedTests(failedTests)
-        val orderedCandidates = (diagTargets + testTargets + listOf("app.js", "index.html", "storage.js", "tests/run_tests.html", "tests/tests.json"))
+        val testTargets = inferFilesFromFailedTests(failedTests, targetPlatform)
+        val defaultCandidates = when (targetPlatform) {
+            TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> listOf(
+                "app/src/main/java/com/generated/app/AppLogic.kt",
+                "app/src/main/java/com/generated/app/MainActivity.kt",
+                "app/src/main/java/com/generated/app/AppStorage.kt",
+                "app/src/main/AndroidManifest.xml",
+                "app/src/test/java/com/generated/app/AppLogicTest.kt",
+                "app/build.gradle.kts"
+            )
+            TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> listOf(
+                "app_logic.py",
+                "main.py",
+                "storage.py",
+                "tests/test_app.py",
+                "requirements.txt"
+            )
+            TargetRuntimePlatform.PORTABLE_WEB_APP,
+            TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION -> listOf(
+                "app.js",
+                "index.html",
+                "storage.js",
+                "tests/run_tests.html",
+                "tests/tests.json"
+            )
+        }
+        val orderedCandidates = (diagTargets + testTargets + defaultCandidates)
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinct()
@@ -197,20 +223,43 @@ class FactoryCodeRepairEngine(
         return parts.joinToString("\n")
     }
 
-    private fun inferFilesFromFailedTests(failedTests: List<TestCaseResult>): List<String> {
+    private fun inferFilesFromFailedTests(
+        failedTests: List<TestCaseResult>,
+        targetPlatform: TargetRuntimePlatform = TargetRuntimePlatform.PORTABLE_WEB_APP
+    ): List<String> {
         val files = mutableListOf<String>()
         for (t in failedTests) {
             val d = "${t.testId} ${t.detail}".lowercase()
-            if ("tests/run_tests.html" in d || "run_tests.html" in d || "test runner" in d) files += "tests/run_tests.html"
-            if ("tests/tests.json" in d || "tests.json" in d) files += "tests/tests.json"
-            if ("t8_test_runner_suite" in d) {
-                files += "tests/run_tests.html"
-                files += "tests/tests.json"
+            when (targetPlatform) {
+                TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> {
+                    if ("applogictest.kt" in d || "t8_" in d) files += "app/src/test/java/com/generated/app/AppLogicTest.kt"
+                    if ("applogic.kt" in d || "validation" in d || "t4_" in d || "t6_" in d || "t7_" in d) {
+                        files += "app/src/main/java/com/generated/app/AppLogic.kt"
+                    }
+                    if ("mainactivity.kt" in d || "compose" in d || "t3_" in d) files += "app/src/main/java/com/generated/app/MainActivity.kt"
+                    if ("appstorage.kt" in d || "persistence" in d || "t5_" in d) files += "app/src/main/java/com/generated/app/AppStorage.kt"
+                    if ("androidmanifest" in d) files += "app/src/main/AndroidManifest.xml"
+                }
+                TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> {
+                    if ("test_app.py" in d || "t8_" in d) files += "tests/test_app.py"
+                    if ("app_logic.py" in d || "validation" in d || "t4_" in d || "t6_" in d || "t7_" in d) files += "app_logic.py"
+                    if ("main.py" in d || "t3_" in d) files += "main.py"
+                    if ("storage.py" in d || "persistence" in d || "t5_" in d) files += "storage.py"
+                }
+                TargetRuntimePlatform.PORTABLE_WEB_APP,
+                TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION -> {
+                    if ("tests/run_tests.html" in d || "run_tests.html" in d || "test runner" in d) files += "tests/run_tests.html"
+                    if ("tests/tests.json" in d || "tests.json" in d) files += "tests/tests.json"
+                    if ("t8_test_runner_suite" in d) {
+                        files += "tests/run_tests.html"
+                        files += "tests/tests.json"
+                    }
+                    if ("app.js" in d || "validation" in d || "crud" in d || "t4_" in d || "t6_" in d || "t7_" in d) files += "app.js"
+                    if ("index.html" in d || "html" in d || "dom" in d || "t3_" in d) files += "index.html"
+                    if ("styles.css" in d || "css" in d) files += "styles.css"
+                    if ("storage.js" in d || "localstorage" in d || "persistence" in d || "t5_" in d) files += "storage.js"
+                }
             }
-            if ("app.js" in d || "validation" in d || "crud" in d || "t4_" in d || "t6_" in d || "t7_" in d) files += "app.js"
-            if ("index.html" in d || "html" in d || "dom" in d || "t3_" in d) files += "index.html"
-            if ("styles.css" in d || "css" in d) files += "styles.css"
-            if ("storage.js" in d || "localstorage" in d || "persistence" in d || "t5_" in d) files += "storage.js"
         }
         return files.distinct()
     }
@@ -222,7 +271,18 @@ class FactoryCodeRepairEngine(
             "index.html",
             "styles.css",
             "storage.js",
-            "app.js"
+            "app.js",
+            "app/src/main/java/com/generated/app/MainActivity.kt",
+            "app/src/main/java/com/generated/app/AppStorage.kt",
+            "app/src/main/java/com/generated/app/AppLogic.kt",
+            "app/src/test/java/com/generated/app/AppLogicTest.kt",
+            "app/src/main/AndroidManifest.xml",
+            "app/build.gradle.kts",
+            "tests/test_app.py",
+            "app_logic.py",
+            "storage.py",
+            "main.py",
+            "requirements.txt"
         )
 
         private val FILE_HEADER_REGEX = Regex("""^===FILE:\s*([^\n=]+?)\s*===\s*$""")
@@ -349,9 +409,26 @@ class FactoryCodeRepairEngine(
 
         private fun inferSingleTargetFromFence(fenceLang: String, expectedFiles: List<String>): String? {
             if (expectedFiles.size == 1) return expectedFiles.first()
-            return when {
-                fenceLang == "css" && "styles.css" in expectedFiles -> "styles.css"
-                fenceLang == "json" && "tests/tests.json" in expectedFiles -> "tests/tests.json"
+            return when (fenceLang.lowercase()) {
+                "html", "htm" ->
+                    expectedFiles.firstOrNull { it == "index.html" }
+                        ?: expectedFiles.firstOrNull { it.endsWith(".html", ignoreCase = true) }
+                "css" ->
+                    expectedFiles.firstOrNull { it == "styles.css" }
+                        ?: expectedFiles.firstOrNull { it.endsWith(".css", ignoreCase = true) }
+                "js", "javascript" ->
+                    expectedFiles.firstOrNull { it == "app.js" }
+                        ?: expectedFiles.firstOrNull { it.endsWith(".js", ignoreCase = true) }
+                "json" ->
+                    expectedFiles.firstOrNull { it.endsWith(".json", ignoreCase = true) }
+                "kotlin", "kt" ->
+                    expectedFiles.firstOrNull { it.endsWith(".kt", ignoreCase = true) }
+                "kts", "gradle" ->
+                    expectedFiles.firstOrNull { it.endsWith(".kts", ignoreCase = true) }
+                "xml" ->
+                    expectedFiles.firstOrNull { it.endsWith(".xml", ignoreCase = true) }
+                "python", "py" ->
+                    expectedFiles.firstOrNull { it.endsWith(".py", ignoreCase = true) }
                 else -> null
             }
         }
@@ -364,6 +441,10 @@ class FactoryCodeRepairEngine(
                 target.endsWith(".json") -> t.startsWith("{") && t.endsWith("}")
                 target.endsWith(".css") -> t.contains("{") && t.contains("}") && !t.startsWith("{")
                 target.endsWith(".js") -> t.contains("function ") || t.contains("const ") || t.contains("let ") || t.contains("localStorage") || t.contains("document.")
+                target.endsWith(".kt") || target.endsWith(".kts") -> t.contains("package ") || t.contains("fun ") || t.contains("class ") || t.contains("plugins {") || t.contains("android {")
+                target.endsWith(".xml") -> t.contains("<manifest") || t.contains("<application") || t.contains("<?xml")
+                target.endsWith(".py") -> t.contains("def ") || t.contains("import ") || t.contains("class ")
+                target.endsWith("requirements.txt") -> t.isNotBlank() && !t.contains("```")
                 else -> false
             }
         }

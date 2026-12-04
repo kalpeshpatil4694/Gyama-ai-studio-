@@ -150,7 +150,8 @@ data class AiRequest(
     val requireReasoning: Boolean = false,
     val allowBillableExecution: Boolean = false,
     val maxTokens: Int = 1024,
-    val inlineSystemPrompt: Boolean = false
+    val inlineSystemPrompt: Boolean = false,
+    val excludedModelIds: Set<String> = emptySet()
 )
 
 data class ParsedRateLimitHeaders(

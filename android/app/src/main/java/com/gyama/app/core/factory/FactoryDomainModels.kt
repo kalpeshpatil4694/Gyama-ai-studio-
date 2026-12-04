@@ -4,16 +4,73 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Target platform supported honestly by GYAMA's on-device factory.
- * - PORTABLE_WEB_APP: Full multi-file HTML5/CSS3/ES6 app + runnable test suite,
- *   verified, tested, security-scanned, and packaged locally on Android.
- * - ANDROID_BLUEPRINT_WITH_WEB_COMPANION: Generates both portable verified web preview
- *   AND structured Kotlin/Android project specs, explicitly reporting native Gradle APK
- *   compilation as EXTERNAL_TOOLCHAIN_REQUIRED when running on-device without JDK/Gradle.
+ * Target application stack supported honestly by GYAMA's on-device factory.
+ * - PORTABLE_WEB_APP: Full multi-file HTML5/CSS3/ES6 app + runnable test suite.
+ * - ANDROID_NATIVE_KOTLIN: Pure Android Kotlin + Jetpack Compose project (zero web HTML/JS files).
+ * - PYTHON_CLI_DESKTOP: Pure Python CLI / desktop utility (zero web HTML/JS files).
+ * - ANDROID_BLUEPRINT_WITH_WEB_COMPANION: Portable verified web preview paired with Android specs.
  */
 enum class TargetRuntimePlatform {
     PORTABLE_WEB_APP,
-    ANDROID_BLUEPRINT_WITH_WEB_COMPANION
+    ANDROID_NATIVE_KOTLIN,
+    PYTHON_CLI_DESKTOP,
+    ANDROID_BLUEPRINT_WITH_WEB_COMPANION;
+
+    val isWebBased: Boolean
+        get() = this == PORTABLE_WEB_APP || this == ANDROID_BLUEPRINT_WITH_WEB_COMPANION
+
+    val plannedFilePaths: List<String>
+        get() = when (this) {
+            ANDROID_NATIVE_KOTLIN -> listOf(
+                "app/src/main/java/com/generated/app/MainActivity.kt",
+                "app/build.gradle.kts",
+                "app/src/main/java/com/generated/app/AppStorage.kt",
+                "app/src/main/java/com/generated/app/AppLogic.kt",
+                "app/src/main/AndroidManifest.xml",
+                "app/src/test/java/com/generated/app/AppLogicTest.kt"
+            )
+            PYTHON_CLI_DESKTOP -> listOf(
+                "main.py",
+                "requirements.txt",
+                "storage.py",
+                "app_logic.py",
+                "tests/test_app.py"
+            )
+            PORTABLE_WEB_APP,
+            ANDROID_BLUEPRINT_WITH_WEB_COMPANION -> listOf(
+                "index.html",
+                "styles.css",
+                "storage.js",
+                "app.js",
+                "tests/tests.json",
+                "tests/run_tests.html"
+            )
+        }
+
+    val requiredBuildFiles: List<String>
+        get() = when (this) {
+            ANDROID_NATIVE_KOTLIN -> listOf(
+                "app/src/main/java/com/generated/app/MainActivity.kt",
+                "app/src/main/java/com/generated/app/AppStorage.kt",
+                "app/src/main/java/com/generated/app/AppLogic.kt",
+                "app/src/main/AndroidManifest.xml"
+            )
+            PYTHON_CLI_DESKTOP -> listOf("main.py", "storage.py", "app_logic.py")
+            PORTABLE_WEB_APP,
+            ANDROID_BLUEPRINT_WITH_WEB_COMPANION -> listOf("index.html", "styles.css", "storage.js", "app.js")
+        }
+
+    val requiredDeliveryZipEntries: Set<String>
+        get() = when (this) {
+            ANDROID_NATIVE_KOTLIN,
+            PYTHON_CLI_DESKTOP -> requiredBuildFiles.toSet()
+            PORTABLE_WEB_APP,
+            ANDROID_BLUEPRINT_WITH_WEB_COMPANION -> setOf("index.html", "app.js", "storage.js")
+        } + setOf(
+            "docs/README.md",
+            "docs/USER_GUIDE.md",
+            "docs/BUILD_TEST_REPORT.md"
+        )
 }
 
 /**

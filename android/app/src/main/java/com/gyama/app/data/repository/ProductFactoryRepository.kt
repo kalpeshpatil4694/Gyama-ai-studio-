@@ -251,14 +251,8 @@ class ProductFactoryRepository(
                 .map { "${it.errorCategory}: ${it.failureReason}" }
         } else listOf()
         var generatedFilesInMemory = mapOf<String, String>()
-        var plannedFilePaths = listOf(
-            "index.html",
-            "styles.css",
-            "storage.js",
-            "app.js",
-            "tests/tests.json",
-            "tests/run_tests.html"
-        )
+        val targetPlatform = run.targetPlatform
+        val plannedFilePaths = targetPlatform.plannedFilePaths
 
         suspend fun updateRun(transform: (FactoryProjectRun) -> FactoryProjectRun) {
             val next = transform(run).copy(
@@ -499,7 +493,13 @@ class ProductFactoryRepository(
                             .filter { it.recoverySucceeded == false && !it.failureReason.isNullOrBlank() }
                             .take(5)
                             .map { "${it.errorCategory}: ${it.failureReason}" }
-                        val note = "Retrieved ${knownGoodPatterns.size} verified patterns & ${knownFailureAvoidance.size} failure-avoidance rules; zero-cost HTML5/JS local runtime selected."
+                        val stackLabel = when (targetPlatform) {
+                            TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> "Kotlin/Jetpack Compose Android project (zero web files)"
+                            TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> "pure Python CLI/desktop utility (zero web files)"
+                            TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION -> "HTML5/JS web + Android companion blueprint"
+                            TargetRuntimePlatform.PORTABLE_WEB_APP -> "zero-cost HTML5/JS local runtime"
+                        }
+                        val note = "Retrieved ${knownGoodPatterns.size} verified patterns & ${knownFailureAvoidance.size} failure-avoidance rules; $stackLabel selected."
                         executionLogs += note
                         markStage(stage, StageStatus.COMPLETED, FactoryAgentRole.RESEARCH_AGENT, outputSummary = note)
                         stageIdx++
@@ -507,12 +507,19 @@ class ProductFactoryRepository(
 
                     FactoryStage.TECHNICAL_ARCHITECTURE -> {
                         markStage(stage, StageStatus.RUNNING, FactoryAgentRole.EXECUTIVE_AI, inputSummary = requirementsSummary.take(200))
-                        val domainBehaviorLabel = if (isCrudDomain) "state + validation + CRUD + XSS escaping" else "domain state + validation + accurate calculations/conversions + XSS escaping"
+                        val domainBehaviorLabel = if (isCrudDomain) "state + validation + CRUD" else "domain state + validation + accurate calculations/conversions"
+                        val fileSpec = when (targetPlatform) {
+                            TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN ->
+                                "Files (NO HTML/CSS/JS web files): app/src/main/java/com/generated/app/MainActivity.kt (Compose UI), app/build.gradle.kts, app/src/main/java/com/generated/app/AppStorage.kt (local persistence + try/catch), app/src/main/java/com/generated/app/AppLogic.kt ($domainBehaviorLabel), app/src/main/AndroidManifest.xml, app/src/test/java/com/generated/app/AppLogicTest.kt."
+                            TargetRuntimePlatform.PYTHON_CLI_DESKTOP ->
+                                "Files (NO HTML/CSS/JS web files): main.py (interactive CLI/UI entry), requirements.txt, storage.py (JSON persistence + try/except), app_logic.py ($domainBehaviorLabel), tests/test_app.py (unittest)."
+                            else ->
+                                "Files: index.html (UI), styles.css (dark/responsive styling), storage.js (localStorage + JSON try/catch recovery), app.js ($domainBehaviorLabel + XSS escaping), tests/tests.json, tests/run_tests.html.\nExplicitly list DOM element IDs so HTML and JS stay 100% consistent."
+                        }
                         val archPrompt = """
                             You are GYAMA Technical Architect.
-                            Design a clean zero-cost modular architecture for "${project.name}" (${run.targetPlatform.name}):
-                            Files: index.html (UI), styles.css (dark/responsive styling), storage.js (localStorage + JSON try/catch recovery), app.js ($domainBehaviorLabel), tests/tests.json, tests/run_tests.html.
-                            Explicitly list DOM element IDs so HTML and JS stay 100% consistent.
+                            Design a clean zero-cost modular architecture for "${project.name}" (${targetPlatform.name}):
+                            $fileSpec
                             Requirements context:
                             ${requirementsSummary.take(1000)}
                             ${if (knownFailureAvoidance.isNotEmpty()) "Avoid past pitfalls: ${knownFailureAvoidance.joinToString("; ")}" else ""}
@@ -552,19 +559,39 @@ class ProductFactoryRepository(
                     FactoryStage.DEVELOPMENT_PLANNING -> {
                         markStage(stage, StageStatus.RUNNING, FactoryAgentRole.PLANNING_AGENT, inputSummary = "Syncing Room development tasks")
                         val existingTitles = taskDao.getTasksForProjectSnapshot(project.id).map { it.title }.toSet()
-                        val backendTaskTitle = if (isCrudDomain) {
-                            "[BACKEND] Implement core CRUD, validation & error handling (app.js)"
-                        } else {
-                            "[BACKEND] Implement domain logic, validation & calculations (app.js)"
+                        val plannedTasks = when (targetPlatform) {
+                            TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> listOf(
+                                "[FRONTEND] Build Compose MainActivity.kt & build.gradle.kts",
+                                "[DATABASE] Implement safe AppStorage.kt persistence",
+                                "[BACKEND] Implement Kotlin domain logic & AndroidManifest.xml",
+                                "[QA] Run Kotlin static verifier & AppLogicTest.kt",
+                                "[SECURITY] Audit secrets, unsafe exec & path safety",
+                                "[EXECUTIVE] Package verified docs & Android ZIP"
+                            )
+                            TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> listOf(
+                                "[FRONTEND] Build interactive main.py & requirements.txt",
+                                "[DATABASE] Implement safe JSON persistence (storage.py)",
+                                "[BACKEND] Implement Python domain logic & validation (app_logic.py)",
+                                "[QA] Run Python verifier & unittest suite (tests/test_app.py)",
+                                "[SECURITY] Audit secrets, eval/exec & path safety",
+                                "[EXECUTIVE] Package verified docs & Python ZIP"
+                            )
+                            else -> {
+                                val backendTaskTitle = if (isCrudDomain) {
+                                    "[BACKEND] Implement core CRUD, validation & error handling (app.js)"
+                                } else {
+                                    "[BACKEND] Implement domain logic, validation & calculations (app.js)"
+                                }
+                                listOf(
+                                    "[FRONTEND] Build responsive UI layout (index.html, styles.css)",
+                                    "[DATABASE] Implement safe localStorage persistence (storage.js)",
+                                    backendTaskTitle,
+                                    "[QA] Run build verifier & automated tests (tests/run_tests.html)",
+                                    "[SECURITY] Audit secrets, XSS & path safety",
+                                    "[EXECUTIVE] Package verified docs & deliverable ZIP"
+                                )
+                            }
                         }
-                        val plannedTasks = listOf(
-                            "[FRONTEND] Build responsive UI layout (index.html, styles.css)",
-                            "[DATABASE] Implement safe localStorage persistence (storage.js)",
-                            backendTaskTitle,
-                            "[QA] Run build verifier & automated tests (tests/run_tests.html)",
-                            "[SECURITY] Audit secrets, XSS & path safety",
-                            "[EXECUTIVE] Package verified docs & deliverable ZIP"
-                        )
                         val createdNow = mutableListOf<String>()
                         val ts = System.currentTimeMillis()
                         for (title in plannedTasks) {
@@ -652,6 +679,322 @@ class ProductFactoryRepository(
                         } else ""
                         var lastProviderLabel = ""
 
+                        suspend fun runStructuredTeamCall(
+                            role: FactoryAgentRole,
+                            prompt: String,
+                            expectedFiles: List<String>,
+                            maxTokens: Int
+                        ): Result<Pair<String, Map<String, String>>> {
+                            val firstOutcome = aiProviderRepository.executeAgentPrompt(
+                                AiRequest(prompt, taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = false, maxTokens = maxTokens)
+                            )
+                            when (firstOutcome) {
+                                is AiRoutingOutcome.Failure -> {
+                                    handleAiFailure(stage, role, firstOutcome)
+                                    return Result.failure(IllegalStateException("ABORT_AI_FAILURE"))
+                                }
+                                is AiRoutingOutcome.Success -> {
+                                    recordAgentAiMetrics(role, firstOutcome)
+                                    var label = "${firstOutcome.response.providerName}/${firstOutcome.response.modelId}"
+                                    var files = FactoryCodeRepairEngine.extractMarkedFiles(
+                                        text = firstOutcome.response.text,
+                                        expectedFiles = expectedFiles
+                                    )
+                                    if (files.isNotEmpty()) {
+                                        return Result.success(label to files)
+                                    }
+
+                                    val teamName = when (role) {
+                                        FactoryAgentRole.FRONTEND_AGENT -> "Frontend Specialist Team"
+                                        FactoryAgentRole.DATABASE_AGENT -> "Database & Persistence Specialist Team"
+                                        FactoryAgentRole.BACKEND_AGENT -> "Backend & Domain Logic Specialist Team"
+                                        FactoryAgentRole.QA_AGENT -> "QA & Test Engineering Team"
+                                        else -> role.titleEn
+                                    }
+                                    // Retry once with strict format-correction and prefer switching away from non-compliant model
+                                    val strictFormatPrompt = """
+                                        You are GYAMA's $teamName (Strict Format Retry).
+                                        Your previous output did not follow the exact file markers.
+                                        Re-output ONLY complete source files for "${project.name}" ($reqContext) with ZERO conversational prose before or after.
+                                        Use exact markers for EVERY requested file:
+                                        ${expectedFiles.joinToString("\n") { "===FILE: $it===\n<complete source for $it>\n===END_FILE===" }}
+                                    """.trimIndent()
+
+                                    var retryOutcome = aiProviderRepository.executeAgentPrompt(
+                                        AiRequest(
+                                            prompt = strictFormatPrompt,
+                                            taskType = AiTaskType.PROJECT_PLANNING,
+                                            allowBillableExecution = false,
+                                            maxTokens = maxTokens,
+                                            excludedModelIds = setOf(firstOutcome.response.modelId)
+                                        )
+                                    )
+                                    if (retryOutcome is AiRoutingOutcome.Failure && retryOutcome.errorKey == "ai_no_ready_provider") {
+                                        retryOutcome = aiProviderRepository.executeAgentPrompt(
+                                            AiRequest(
+                                                prompt = strictFormatPrompt,
+                                                taskType = AiTaskType.PROJECT_PLANNING,
+                                                allowBillableExecution = false,
+                                                maxTokens = maxTokens
+                                            )
+                                        )
+                                    }
+                                    when (retryOutcome) {
+                                        is AiRoutingOutcome.Failure -> {
+                                            handleAiFailure(stage, role, retryOutcome)
+                                            return Result.failure(IllegalStateException("ABORT_AI_FAILURE"))
+                                        }
+                                        is AiRoutingOutcome.Success -> {
+                                            recordAgentAiMetrics(role, retryOutcome)
+                                            label = "${retryOutcome.response.providerName}/${retryOutcome.response.modelId}"
+                                            files = FactoryCodeRepairEngine.extractMarkedFiles(
+                                                text = retryOutcome.response.text,
+                                                expectedFiles = expectedFiles
+                                            )
+                                            return Result.success(label to files)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!targetPlatform.isWebBased) {
+                            when (targetPlatform) {
+                                TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> {
+                                    // Team 1: Frontend Kotlin Compose Activity + Gradle
+                                    if ("app/src/main/java/com/generated/app/MainActivity.kt" !in accumulatedFiles ||
+                                        "app/build.gradle.kts" !in accumulatedFiles
+                                    ) {
+                                        val ktFePrompt = """
+                                            You are GYAMA's Frontend Specialist Team (Android Jetpack Compose UI).
+                                            Generate a pure Android Kotlin app (DO NOT generate HTML, CSS, or JavaScript) for:
+                                            Project: ${project.name}
+                                            Description: ${project.description}
+                                            Requirements: $reqContext
+                                            $featureHint
+                                            Architecture hints: ${architectureSummary.take(900)}
+
+                                            Output ONLY using EXACT markers:
+                                            ===FILE: app/src/main/java/com/generated/app/MainActivity.kt===
+                                            <complete ComponentActivity + Jetpack Compose UI using package com.generated.app>
+                                            ===END_FILE===
+                                            ===FILE: app/build.gradle.kts===
+                                            <valid Android Gradle script for com.generated.app>
+                                            ===END_FILE===
+                                        """.trimIndent()
+                                        val feRes = runStructuredTeamCall(
+                                            FactoryAgentRole.FRONTEND_AGENT,
+                                            ktFePrompt,
+                                            listOf("app/src/main/java/com/generated/app/MainActivity.kt", "app/build.gradle.kts"),
+                                            2400
+                                        ).getOrElse { return run }
+                                        lastProviderLabel = feRes.first
+                                        val feFiles = feRes.second
+                                        if (feFiles.isEmpty()) {
+                                            val err = "Frontend Team did not return structured Kotlin Compose MainActivity.kt artifacts."
+                                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.FRONTEND_AGENT, errorDetail = err)
+                                            updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                            return run
+                                        }
+                                        persistAndCheckpoint(feFiles)
+                                    }
+                                    // Team 2: Storage Kotlin
+                                    if ("app/src/main/java/com/generated/app/AppStorage.kt" !in accumulatedFiles) {
+                                        val ktDbPrompt = """
+                                            You are GYAMA's Database & Persistence Specialist Team.
+                                            Generate ONLY `app/src/main/java/com/generated/app/AppStorage.kt` for "${project.name}" ($reqContext).
+                                            Rules: package com.generated.app; use SharedPreferences/File/org.json inside try { ... } catch (e: Exception) { ... }. Zero web files.
+                                            ===FILE: app/src/main/java/com/generated/app/AppStorage.kt===
+                                            <complete AppStorage.kt>
+                                            ===END_FILE===
+                                        """.trimIndent()
+                                        val dbRes = runStructuredTeamCall(
+                                            FactoryAgentRole.DATABASE_AGENT,
+                                            ktDbPrompt,
+                                            listOf("app/src/main/java/com/generated/app/AppStorage.kt"),
+                                            1200
+                                        ).getOrElse { return run }
+                                        lastProviderLabel = dbRes.first
+                                        val dbFiles = dbRes.second
+                                        if ("app/src/main/java/com/generated/app/AppStorage.kt" !in dbFiles) {
+                                            val err = "Database Team did not return valid AppStorage.kt module."
+                                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.DATABASE_AGENT, errorDetail = err)
+                                            updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                            return run
+                                        }
+                                        persistAndCheckpoint(dbFiles)
+                                    }
+                                    // Team 3: Backend Logic + Manifest
+                                    if ("app/src/main/java/com/generated/app/AppLogic.kt" !in accumulatedFiles ||
+                                        "app/src/main/AndroidManifest.xml" !in accumulatedFiles
+                                    ) {
+                                        val domainGuidance = if (isCrudDomain) {
+                                            "Implement add/create, edit/update, toggle/complete, delete/remove Kotlin functions and .isBlank()/.trim() input validation."
+                                        } else {
+                                            "Implement accurate Kotlin domain functions, .trim()/toDoubleOrNull() input validation, and clear error states."
+                                        }
+                                        val ktBePrompt = """
+                                            You are GYAMA's Backend & Domain Logic Specialist Team.
+                                            Generate pure Kotlin `AppLogic.kt` and `AndroidManifest.xml` (NO HTML/JS/CSS) for "${project.name}" ($reqContext).
+                                            $featureHint
+                                            $domainGuidance
+                                            Output ONLY using EXACT markers:
+                                            ===FILE: app/src/main/java/com/generated/app/AppLogic.kt===
+                                            <complete package com.generated.app AppLogic.kt>
+                                            ===END_FILE===
+                                            ===FILE: app/src/main/AndroidManifest.xml===
+                                            <valid AndroidManifest.xml declaring MainActivity>
+                                            ===END_FILE===
+                                        """.trimIndent()
+                                        val beRes = runStructuredTeamCall(
+                                            FactoryAgentRole.BACKEND_AGENT,
+                                            ktBePrompt,
+                                            listOf("app/src/main/java/com/generated/app/AppLogic.kt", "app/src/main/AndroidManifest.xml"),
+                                            2400
+                                        ).getOrElse { return run }
+                                        lastProviderLabel = beRes.first
+                                        val beFiles = beRes.second
+                                        if ("app/src/main/java/com/generated/app/AppLogic.kt" !in beFiles) {
+                                            val err = "Backend Team did not return valid AppLogic.kt module."
+                                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.BACKEND_AGENT, errorDetail = err)
+                                            updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                            return run
+                                        }
+                                        persistAndCheckpoint(beFiles)
+                                    }
+                                    // Team 4: QA Unit Tests
+                                    if ("app/src/test/java/com/generated/app/AppLogicTest.kt" !in accumulatedFiles) {
+                                        val ktQaPrompt = """
+                                            You are GYAMA's QA & Test Engineering Team.
+                                            Generate JUnit 4 unit tests in `app/src/test/java/com/generated/app/AppLogicTest.kt` for "${project.name}" ($reqContext).
+                                            ===FILE: app/src/test/java/com/generated/app/AppLogicTest.kt===
+                                            <complete @Test JUnit class in package com.generated.app>
+                                            ===END_FILE===
+                                        """.trimIndent()
+                                        val qaRes = runStructuredTeamCall(
+                                            FactoryAgentRole.QA_AGENT,
+                                            ktQaPrompt,
+                                            listOf("app/src/test/java/com/generated/app/AppLogicTest.kt"),
+                                            1400
+                                        ).getOrElse { return run }
+                                        lastProviderLabel = qaRes.first
+                                        if (qaRes.second.isNotEmpty()) persistAndCheckpoint(qaRes.second)
+                                    }
+                                }
+                                TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> {
+                                    // Team 1: Python UI/CLI Entrypoint
+                                    if ("main.py" !in accumulatedFiles || "requirements.txt" !in accumulatedFiles) {
+                                        val pyFePrompt = """
+                                            You are GYAMA's Frontend Specialist Team (Python CLI / Desktop UI).
+                                            Generate a pure Python application (DO NOT generate HTML, CSS, or JavaScript) for:
+                                            Project: ${project.name}
+                                            Description: ${project.description}
+                                            Requirements: $reqContext
+                                            $featureHint
+                                            Output ONLY using EXACT markers:
+                                            ===FILE: main.py===
+                                            <complete main.py importing storage & app_logic with def main() and if __name__ == '__main__':>
+                                            ===END_FILE===
+                                            ===FILE: requirements.txt===
+                                            # Pure Python standard library (zero required paid deps)
+                                            ===END_FILE===
+                                        """.trimIndent()
+                                        val feRes = runStructuredTeamCall(
+                                            FactoryAgentRole.FRONTEND_AGENT,
+                                            pyFePrompt,
+                                            listOf("main.py", "requirements.txt"),
+                                            2000
+                                        ).getOrElse { return run }
+                                        lastProviderLabel = feRes.first
+                                        val feFiles = feRes.second
+                                        if ("main.py" !in feFiles) {
+                                            val err = "Frontend Team did not return structured main.py Python module."
+                                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.FRONTEND_AGENT, errorDetail = err)
+                                            updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                            return run
+                                        }
+                                        persistAndCheckpoint(feFiles)
+                                    }
+                                    // Team 2: Python Storage
+                                    if ("storage.py" !in accumulatedFiles) {
+                                        val pyDbPrompt = """
+                                            You are GYAMA's Database & Persistence Specialist Team.
+                                            Generate ONLY `storage.py` for "${project.name}" ($reqContext) using Python json module inside try:/except. Zero web files.
+                                            ===FILE: storage.py===
+                                            <complete storage.py>
+                                            ===END_FILE===
+                                        """.trimIndent()
+                                        val dbRes = runStructuredTeamCall(
+                                            FactoryAgentRole.DATABASE_AGENT,
+                                            pyDbPrompt,
+                                            listOf("storage.py"),
+                                            1024
+                                        ).getOrElse { return run }
+                                        lastProviderLabel = dbRes.first
+                                        val dbFiles = dbRes.second
+                                        if ("storage.py" !in dbFiles) {
+                                            val err = "Database Team did not return valid storage.py module."
+                                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.DATABASE_AGENT, errorDetail = err)
+                                            updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                            return run
+                                        }
+                                        persistAndCheckpoint(dbFiles)
+                                    }
+                                    // Team 3: Python Domain Logic
+                                    if ("app_logic.py" !in accumulatedFiles) {
+                                        val pyBePrompt = """
+                                            You are GYAMA's Backend & Domain Logic Specialist Team.
+                                            Generate ONLY `app_logic.py` (NO HTML/JS/CSS) for "${project.name}" ($reqContext).
+                                            $featureHint
+                                            Include input validation (.strip()/ValueError), clean domain functions, and zero eval()/exec().
+                                            ===FILE: app_logic.py===
+                                            <complete app_logic.py>
+                                            ===END_FILE===
+                                        """.trimIndent()
+                                        val beRes = runStructuredTeamCall(
+                                            FactoryAgentRole.BACKEND_AGENT,
+                                            pyBePrompt,
+                                            listOf("app_logic.py"),
+                                            2200
+                                        ).getOrElse { return run }
+                                        lastProviderLabel = beRes.first
+                                        val beFiles = beRes.second
+                                        if ("app_logic.py" !in beFiles) {
+                                            val err = "Backend Team did not return valid app_logic.py module."
+                                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.BACKEND_AGENT, errorDetail = err)
+                                            updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                            return run
+                                        }
+                                        persistAndCheckpoint(beFiles)
+                                    }
+                                    // Team 4: Python QA Unit Tests
+                                    if ("tests/test_app.py" !in accumulatedFiles) {
+                                        val pyQaPrompt = """
+                                            You are GYAMA's QA & Test Engineering Team.
+                                            Generate Python `unittest` tests in `tests/test_app.py` for "${project.name}" ($reqContext).
+                                            ===FILE: tests/test_app.py===
+                                            <complete unittest.TestCase suite>
+                                            ===END_FILE===
+                                        """.trimIndent()
+                                        val qaRes = runStructuredTeamCall(
+                                            FactoryAgentRole.QA_AGENT,
+                                            pyQaPrompt,
+                                            listOf("tests/test_app.py"),
+                                            1200
+                                        ).getOrElse { return run }
+                                        lastProviderLabel = qaRes.first
+                                        if (qaRes.second.isNotEmpty()) persistAndCheckpoint(qaRes.second)
+                                    }
+                                }
+                                else -> Unit
+                            }
+                        } else {
                         // Team 1: Frontend Specialist Team (index.html + styles.css)
                         if ("index.html" !in accumulatedFiles || "styles.css" !in accumulatedFiles) {
                             val frontendPrompt = """
@@ -676,31 +1019,22 @@ class ProductFactoryRepository(
                                 4. Zero API keys, zero eval(), zero http:// external URLs.
                             """.trimIndent()
 
-                            when (val feOutcome = aiProviderRepository.executeAgentPrompt(
-                                AiRequest(frontendPrompt, taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = false, maxTokens = 2200)
-                            )) {
-                                is AiRoutingOutcome.Success -> {
-                                    recordAgentAiMetrics(FactoryAgentRole.FRONTEND_AGENT, feOutcome)
-                                    lastProviderLabel = "${feOutcome.response.providerName}/${feOutcome.response.modelId}"
-                                    val feFiles = FactoryCodeRepairEngine.extractMarkedFiles(
-                                        text = feOutcome.response.text,
-                                        expectedFiles = listOf("index.html", "styles.css")
-                                    )
-                                    if (feFiles.isEmpty()) {
-                                        val err = "Frontend Team did not return structured ===FILE: index.html=== / ===FILE: styles.css=== artifacts."
-                                        markStage(stage, StageStatus.FAILED, FactoryAgentRole.FRONTEND_AGENT, errorDetail = err)
-                                        updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
-                                        projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
-                                        return run
-                                    }
-                                    persistAndCheckpoint(feFiles)
-                                    if (feFiles.size >= plannedFilePaths.size) {
-                                        recordAgentAiMetrics(FactoryAgentRole.BACKEND_AGENT, feOutcome)
-                                        recordAgentAiMetrics(FactoryAgentRole.DATABASE_AGENT, feOutcome)
-                                    }
-                                }
-                                is AiRoutingOutcome.Failure -> return handleAiFailure(stage, FactoryAgentRole.FRONTEND_AGENT, feOutcome)
+                            val feRes = runStructuredTeamCall(
+                                FactoryAgentRole.FRONTEND_AGENT,
+                                frontendPrompt,
+                                listOf("index.html", "styles.css"),
+                                2200
+                            ).getOrElse { return run }
+                            lastProviderLabel = feRes.first
+                            val feFiles = feRes.second
+                            if (feFiles.isEmpty()) {
+                                val err = "Frontend Team did not return structured ===FILE: index.html=== / ===FILE: styles.css=== artifacts."
+                                markStage(stage, StageStatus.FAILED, FactoryAgentRole.FRONTEND_AGENT, errorDetail = err)
+                                updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                                projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                return run
                             }
+                            persistAndCheckpoint(feFiles)
                         }
 
                         // Team 2: Database & Persistence Specialist Team (storage.js)
@@ -719,27 +1053,22 @@ class ProductFactoryRepository(
                                 ===END_FILE===
                             """.trimIndent()
 
-                            when (val dbOutcome = aiProviderRepository.executeAgentPrompt(
-                                AiRequest(storagePrompt, taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = false, maxTokens = 1024)
-                            )) {
-                                is AiRoutingOutcome.Success -> {
-                                    recordAgentAiMetrics(FactoryAgentRole.DATABASE_AGENT, dbOutcome)
-                                    lastProviderLabel = "${dbOutcome.response.providerName}/${dbOutcome.response.modelId}"
-                                    val dbFiles = FactoryCodeRepairEngine.extractMarkedFiles(
-                                        text = dbOutcome.response.text,
-                                        expectedFiles = listOf("storage.js")
-                                    )
-                                    if ("storage.js" !in dbFiles) {
-                                        val err = "Database Team did not return valid ===FILE: storage.js=== module."
-                                        markStage(stage, StageStatus.FAILED, FactoryAgentRole.DATABASE_AGENT, errorDetail = err)
-                                        updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
-                                        projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
-                                        return run
-                                    }
-                                    persistAndCheckpoint(dbFiles)
-                                }
-                                is AiRoutingOutcome.Failure -> return handleAiFailure(stage, FactoryAgentRole.DATABASE_AGENT, dbOutcome)
+                            val dbRes = runStructuredTeamCall(
+                                FactoryAgentRole.DATABASE_AGENT,
+                                storagePrompt,
+                                listOf("storage.js"),
+                                1024
+                            ).getOrElse { return run }
+                            lastProviderLabel = dbRes.first
+                            val dbFiles = dbRes.second
+                            if ("storage.js" !in dbFiles) {
+                                val err = "Database Team did not return valid ===FILE: storage.js=== module."
+                                markStage(stage, StageStatus.FAILED, FactoryAgentRole.DATABASE_AGENT, errorDetail = err)
+                                updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                                projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                return run
                             }
+                            persistAndCheckpoint(dbFiles)
                         }
 
                         // Team 3: Backend & Domain Logic Specialist Team (app.js)
@@ -778,27 +1107,22 @@ class ProductFactoryRepository(
                                 ===END_FILE===
                             """.trimIndent()
 
-                            when (val beOutcome = aiProviderRepository.executeAgentPrompt(
-                                AiRequest(backendPrompt, taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = false, maxTokens = 2600)
-                            )) {
-                                is AiRoutingOutcome.Success -> {
-                                    recordAgentAiMetrics(FactoryAgentRole.BACKEND_AGENT, beOutcome)
-                                    lastProviderLabel = "${beOutcome.response.providerName}/${beOutcome.response.modelId}"
-                                    val beFiles = FactoryCodeRepairEngine.extractMarkedFiles(
-                                        text = beOutcome.response.text,
-                                        expectedFiles = listOf("app.js")
-                                    )
-                                    if ("app.js" !in beFiles) {
-                                        val err = "Backend Team did not return valid ===FILE: app.js=== module."
-                                        markStage(stage, StageStatus.FAILED, FactoryAgentRole.BACKEND_AGENT, errorDetail = err)
-                                        updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
-                                        projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
-                                        return run
-                                    }
-                                    persistAndCheckpoint(beFiles)
-                                }
-                                is AiRoutingOutcome.Failure -> return handleAiFailure(stage, FactoryAgentRole.BACKEND_AGENT, beOutcome)
+                            val beRes = runStructuredTeamCall(
+                                FactoryAgentRole.BACKEND_AGENT,
+                                backendPrompt,
+                                listOf("app.js"),
+                                2600
+                            ).getOrElse { return run }
+                            lastProviderLabel = beRes.first
+                            val beFiles = beRes.second
+                            if ("app.js" !in beFiles) {
+                                val err = "Backend Team did not return valid ===FILE: app.js=== module."
+                                markStage(stage, StageStatus.FAILED, FactoryAgentRole.BACKEND_AGENT, errorDetail = err)
+                                updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                                projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                return run
                             }
+                            persistAndCheckpoint(beFiles)
                         }
 
                         // Team 4: QA & Verification Specialist Team (tests/tests.json + tests/run_tests.html)
@@ -823,22 +1147,17 @@ class ProductFactoryRepository(
                                    ===END_FILE===
                             """.trimIndent()
 
-                            when (val qaOutcome = aiProviderRepository.executeAgentPrompt(
-                                AiRequest(qaPrompt, taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = false, maxTokens = 1600)
-                            )) {
-                                is AiRoutingOutcome.Success -> {
-                                    recordAgentAiMetrics(FactoryAgentRole.QA_AGENT, qaOutcome)
-                                    lastProviderLabel = "${qaOutcome.response.providerName}/${qaOutcome.response.modelId}"
-                                    val qaFiles = FactoryCodeRepairEngine.extractMarkedFiles(
-                                        text = qaOutcome.response.text,
-                                        expectedFiles = listOf("tests/tests.json", "tests/run_tests.html")
-                                    )
-                                    if (qaFiles.isNotEmpty()) {
-                                        persistAndCheckpoint(qaFiles)
-                                    }
-                                }
-                                is AiRoutingOutcome.Failure -> return handleAiFailure(stage, FactoryAgentRole.QA_AGENT, qaOutcome)
+                            val qaRes = runStructuredTeamCall(
+                                FactoryAgentRole.QA_AGENT,
+                                qaPrompt,
+                                listOf("tests/tests.json", "tests/run_tests.html"),
+                                1600
+                            ).getOrElse { return run }
+                            lastProviderLabel = qaRes.first
+                            if (qaRes.second.isNotEmpty()) {
+                                persistAndCheckpoint(qaRes.second)
                             }
+                        }
                         }
 
                         if (accumulatedFiles.isEmpty()) {
@@ -947,7 +1266,8 @@ class ProductFactoryRepository(
                         val testReport = buildAndTestEngine.runAutomatedTests(
                             projectDir = workspaceDir,
                             expectedFeatures = featureKeywords,
-                            projectContext = projectContextStr
+                            projectContext = projectContextStr,
+                            targetPlatform = run.targetPlatform
                         )
                         updateRun { it.copy(testReport = testReport) }
                         executionLogs += "TESTS: ${testReport.passedTests}/${testReport.totalTests} passed in ${testReport.durationMs}ms."
@@ -1010,6 +1330,7 @@ class ProductFactoryRepository(
                             failedTests = failedTests,
                             previousRecoveryAttempts = run.recoveryHistory,
                             knownAvoidanceNotes = knownFailureAvoidance,
+                            targetPlatform = run.targetPlatform,
                             executeAi = { req ->
                                 aiProviderRepository.executeAgentPrompt(req)
                             }
@@ -1080,7 +1401,8 @@ class ProductFactoryRepository(
                             buildAndTestEngine.runAutomatedTests(
                                 projectDir = workspaceDir,
                                 expectedFeatures = featureKeywords,
-                                projectContext = projectContextStr
+                                projectContext = projectContextStr,
+                                targetPlatform = run.targetPlatform
                             )
                         } else {
                             null
@@ -1209,12 +1531,13 @@ class ProductFactoryRepository(
                             projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, ts)
                             return run
                         }
+                        val requiredZipEntries = run.targetPlatform.requiredDeliveryZipEntries
                         val safeSlug = project.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { "project_${project.id}" }
                         val exportRes = runCatching {
                             exporter.exportZipBytes(
                                 desiredFileName = "${safeSlug}_${project.id}_product.zip",
                                 zipBytes = zipBytes,
-                                requiredEntries = REQUIRED_DELIVERY_ZIP_ENTRIES
+                                requiredEntries = requiredZipEntries
                             )
                         }.getOrElse { ex ->
                             val ts = System.currentTimeMillis()
@@ -1232,7 +1555,7 @@ class ProductFactoryRepository(
                         }
 
                         val physicalZipFile = File(exportRes.absolutePath)
-                        workspaceManager.validatePhysicalZipFile(physicalZipFile, REQUIRED_DELIVERY_ZIP_ENTRIES).getOrElse { ex ->
+                        workspaceManager.validatePhysicalZipFile(physicalZipFile, requiredZipEntries).getOrElse { ex ->
                             val ts = System.currentTimeMillis()
                             val msg = ApiKeyManager.redactSecrets(ex.message ?: "Physical ZIP verification failed.")
                             markStage(stage, StageStatus.FAILED, FactoryAgentRole.EXECUTIVE_AI, errorDetail = msg)
@@ -1406,9 +1729,23 @@ class ProductFactoryRepository(
             appendLine("# User Guide — ${project.name}")
             appendLine()
             appendLine("1. Extract the delivered `.zip` package.")
-            appendLine("2. Open `index.html` in any modern desktop or mobile browser.")
-            appendLine("3. Open `tests/run_tests.html` in a browser to view/run the bundled self-test page.")
-            appendLine("4. All app data persists locally in browser `localStorage` with JSON error recovery.")
+            when (run.targetPlatform) {
+                TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> {
+                    appendLine("2. Open the extracted folder in Android Studio or run `./gradlew assembleDebug` with Android SDK configured.")
+                    appendLine("3. Run unit tests in `app/src/test/java/com/generated/app/AppLogicTest.kt`.")
+                    appendLine("4. No web HTML/JS files were generated for this native Kotlin target.")
+                }
+                TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> {
+                    appendLine("2. Run `python main.py` in Python 3.9+.")
+                    appendLine("3. Run automated tests with `python -m unittest tests/test_app.py`.")
+                    appendLine("4. App data persists locally via `storage.py` JSON files; zero web HTML/JS files were generated.")
+                }
+                else -> {
+                    appendLine("2. Open `index.html` in any modern desktop or mobile browser.")
+                    appendLine("3. Open `tests/run_tests.html` in a browser to view/run the bundled self-test page.")
+                    appendLine("4. All app data persists locally in browser `localStorage` with JSON error recovery.")
+                }
+            }
         }
         workspaceManager.writeWorkspaceFile(workspaceDir, "docs/USER_GUIDE.md", guideDoc)
             .onSuccess { written += it.relativePath }

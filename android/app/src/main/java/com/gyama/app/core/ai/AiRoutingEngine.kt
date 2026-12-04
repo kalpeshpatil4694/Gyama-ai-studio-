@@ -130,6 +130,7 @@ class AiRoutingEngine(
                     !it.accountAccessStatus.equals("SEEDED_REMOVED", ignoreCase = true)
             }
             for (model in providerModels) {
+                if (model.modelId in request.excludedModelIds) continue
                 // Capability checks
                 if (request.requireJsonMode && !model.supportsJsonMode) continue
                 if (request.requireReasoning && !model.supportsReasoning) continue
@@ -222,9 +223,13 @@ class AiRoutingEngine(
 
     private fun taskSuitabilityScore(model: AiModelEntity, taskType: AiTaskType): Int {
         var score = 0
+        val idLower = model.modelId.lowercase()
         if (taskType == AiTaskType.PROJECT_PLANNING || taskType == AiTaskType.REQUIREMENTS_DRAFTING) {
             if (model.supportsReasoning) score += 2
             if ((model.contextWindow ?: 0) >= 100_000) score += 1
+            if (idLower.contains("allam") || (idLower.contains("7b") && !idLower.contains("coder"))) {
+                score -= 3
+            }
         }
         if (model.isFreeVerified || model.freeTierEligible == true) score += 1
         return score

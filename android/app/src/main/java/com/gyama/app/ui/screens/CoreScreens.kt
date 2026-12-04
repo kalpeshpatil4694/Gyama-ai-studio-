@@ -1115,7 +1115,10 @@ fun ProjectDetailsScreen(
                 selectedPlatform = selectedTargetPlatform,
                 onSelectPlatform = { selectedTargetPlatform = it },
                 run = factoryRun,
-                onStart = { viewModel.startAutonomousFactory(projectId, selectedTargetPlatform, resume = false) },
+                onStart = { chosenPlatform ->
+                    selectedTargetPlatform = chosenPlatform
+                    viewModel.startAutonomousFactory(projectId, chosenPlatform, resume = false)
+                },
                 onResume = { viewModel.resumeAutonomousFactory(projectId) },
                 onCancel = { viewModel.cancelAutonomousFactory(projectId) },
                 onOpenZip = { zipDeliverable ->
@@ -1334,7 +1337,7 @@ private fun AutonomousFactoryProjectCard(
     selectedPlatform: TargetRuntimePlatform,
     onSelectPlatform: (TargetRuntimePlatform) -> Unit,
     run: FactoryProjectRun?,
-    onStart: () -> Unit,
+    onStart: (TargetRuntimePlatform) -> Unit,
     onResume: () -> Unit,
     onCancel: () -> Unit,
     onOpenZip: (DeliverableFileEntity) -> Unit,
@@ -1342,7 +1345,77 @@ private fun AutonomousFactoryProjectCard(
 ) {
     var showAllStages by remember(projectId) { mutableStateOf(false) }
     var showArtifacts by remember(projectId) { mutableStateOf(false) }
+    var showPlatformPrompt by remember(projectId) { mutableStateOf(false) }
+    var pendingDialogPlatform by remember(projectId, selectedPlatform) { mutableStateOf(selectedPlatform) }
     val isResumable = run != null && (run.status == FactoryRunStatus.PAUSED_QUOTA || run.status == FactoryRunStatus.INTERRUPTED)
+
+    fun platformLabel(platform: TargetRuntimePlatform): String = when (platform) {
+        TargetRuntimePlatform.PORTABLE_WEB_APP -> AppStrings.get(lang, "factory_platform_web")
+        TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> AppStrings.get(lang, "factory_platform_android_native")
+        TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> AppStrings.get(lang, "factory_platform_python_cli")
+        TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION -> AppStrings.get(lang, "factory_platform_android_blueprint")
+    }
+
+    if (showPlatformPrompt) {
+        AlertDialog(
+            onDismissRequest = { showPlatformPrompt = false },
+            title = { Text(AppStrings.get(lang, "factory_pick_type_title")) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = AppStrings.get(lang, "factory_pick_type_sub"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TargetRuntimePlatform.entries.forEach { platform ->
+                        val isSelected = pendingDialogPlatform == platform
+                        Surface(
+                            onClick = { pendingDialogPlatform = platform },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                            border = BorderStroke(
+                                width = if (isSelected) 1.5.dp else 1.dp,
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = if (isSelected) "●" else "○",
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = platformLabel(platform),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showPlatformPrompt = false
+                        onSelectPlatform(pendingDialogPlatform)
+                        onStart(pendingDialogPlatform)
+                    }
+                ) {
+                    Text(AppStrings.get(lang, "factory_confirm_build_btn"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPlatformPrompt = false }) {
+                    Text(AppStrings.get(lang, "cancel"))
+                }
+            }
+        )
+    }
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -1364,25 +1437,20 @@ private fun AutonomousFactoryProjectCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            // Target runtime selector
+            // Application Type selector (full-width wrapped items so labels are never clipped on small screens)
             Text(
                 text = AppStrings.get(lang, "factory_platform_label"),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                item {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                TargetRuntimePlatform.entries.forEach { platform ->
+                    val isSelected = selectedPlatform == platform
                     FilterChip(
-                        selected = selectedPlatform == TargetRuntimePlatform.PORTABLE_WEB_APP,
-                        onClick = { if (!isActive) onSelectPlatform(TargetRuntimePlatform.PORTABLE_WEB_APP) },
-                        label = { Text(AppStrings.get(lang, "factory_platform_web")) }
-                    )
-                }
-                item {
-                    FilterChip(
-                        selected = selectedPlatform == TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION,
-                        onClick = { if (!isActive) onSelectPlatform(TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION) },
-                        label = { Text(AppStrings.get(lang, "factory_platform_android_blueprint")) }
+                        selected = isSelected,
+                        onClick = { if (!isActive) onSelectPlatform(platform) },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = { Text(platformLabel(platform)) }
                     )
                 }
             }
@@ -1429,7 +1497,10 @@ private fun AutonomousFactoryProjectCard(
                     }
                 } else {
                     Button(
-                        onClick = onStart,
+                        onClick = {
+                            pendingDialogPlatform = selectedPlatform
+                            showPlatformPrompt = true
+                        },
                         enabled = hasReadyAi,
                         modifier = Modifier.fillMaxWidth()
                     ) {

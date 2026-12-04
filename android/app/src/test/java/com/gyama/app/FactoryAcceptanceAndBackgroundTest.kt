@@ -1209,4 +1209,353 @@ class FactoryAcceptanceAndBackgroundTest {
         assertTrue(validation.isFailure)
         assertTrue(validation.exceptionOrNull() is SecurityException)
     }
+
+    // -------------------------------------------------------------------------
+    // 5. Stage 8 Non-Compliant Model Recovery & Non-Web Application Targets
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun stage8AvoidsAlphabeticalAllamDefaultAndRecoversFromMalformedOutputOrHtmlCssFences() = runTest {
+        // Verify fence-only ```html + ```css extraction works without ===FILE: headers
+        val bareFencedResponse = """
+            Here is your app:
+            ```html
+            <!DOCTYPE html><html><body><input id="n" /><button id="b">Go</button></body></html>
+            ```
+            ```css
+            body { background: #111; color: #fff; padding: 12px; margin: 0; font-family: sans-serif; }
+            ```
+        """.trimIndent()
+        val extracted = com.gyama.app.core.factory.FactoryCodeRepairEngine.extractMarkedFiles(
+            text = bareFencedResponse,
+            expectedFiles = listOf("index.html", "styles.css")
+        )
+        assertTrue(extracted.containsKey("index.html"))
+        assertTrue(extracted.containsKey("styles.css"))
+
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        var allamCalls = 0
+        var llamaCalls = 0
+
+        val calcBundle = buildBundlePayload(
+            WebBundleSpec(
+                title = "Scientific Calc",
+                inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"number\" /><button id=\"actionBtn\" type=\"submit\">Calc</button></form>",
+                storagePrefix = "allam_recovery",
+                appJs = """
+                    function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                    function convertUnit(v) { return v * 2.54; }
+                    function renderOut(v) { document.getElementById('outputBox').textContent = 'Result: ' + v; }
+                    document.getElementById('mainForm').addEventListener('submit', function(e) {
+                      e.preventDefault();
+                      const v = parseFloat(document.getElementById('primaryInput').value);
+                      if (isNaN(v)) { showError('Invalid number'); return; }
+                      const out = convertUnit(v);
+                      saveRecords([{ v, out }]);
+                      renderOut(out);
+                    });
+                """.trimIndent(),
+                testCasesJson = """[{"id":"1","name":"c1"},{"id":"2","name":"c2"},{"id":"3","name":"c3"}]""",
+                runTestsAssertJs = "assert(typeof saveRecords === 'function', 'save');"
+            )
+        )
+        val baseMock = createDomainMockHttp(calcBundle)
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"data":[{"id":"allam-2-7b","context_window":4096},{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""
+                    )
+                )
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val model = JSONObject(jsonBody).optString("model")
+                val prompt = extractUserPrompt(jsonBody)
+                if (model == "allam-2-7b") {
+                    allamCalls++
+                    // Simulate allam-2-7b returning useless prose for Frontend Specialist Team
+                    if (prompt.contains("Frontend Specialist Team")) {
+                        return Result.success(aiTextResponse("Sure, I can help design an HTML interface for your calculator!", tokens = 25))
+                    }
+                }
+                if (model == "llama-3.3-70b-versatile") {
+                    llamaCalls++
+                }
+                return baseMock.postJson(url, headers, jsonBody)
+            }
+        }
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            aiRepo.seedBuiltInCatalogIfNeeded()
+            aiRepo.addApiKey("groq", "Groq Key", "gsk_allam_test_123456", autoVerify = false).getOrThrow()
+            aiRepo.discoverModelsForProvider("groq").getOrThrow()
+
+            // Default must prefer coding model llama-3.3-70b-versatile over alphabetical allam-2-7b
+            val discoveredModels = db.aiModelDao().getModelsForProvider("groq")
+            assertTrue(discoveredModels.first { it.modelId == "llama-3.3-70b-versatile" }.isDefault)
+            assertFalse(discoveredModels.first { it.modelId == "allam-2-7b" }.isDefault)
+
+            // Even if user explicitly set allam-2-7b as default and it returns prose on Team 1,
+            // Stage 8 retries & fails over to llama-3.3-70b-versatile seamlessly.
+            aiRepo.setDefaultModel(discoveredModels.first { it.modelId == "allam-2-7b" })
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(name = "CalcRetry", description = "engineering", requirements = "unit converter", priority = ProjectPriority.HIGH)
+            )
+            val wsManager = FactoryWorkspaceManager(File(tempRoot, "allam_ws"))
+            val runStore = FactoryRunStore(File(tempRoot, "allam_runs"))
+            val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.PORTABLE_WEB_APP)
+
+            assertEquals("Run failed: ${run.lastErrorSummary}", FactoryRunStatus.COMPLETED, run.status)
+            assertTrue("Expected retry failover onto llama-3.3-70b-versatile", llamaCalls > 0)
+            assertTrue(allamCalls >= 1)
+            exportedFilesToClean += File(run.zipDeliverablePath)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun nonWebAndroidNativeKotlinTargetProducesKotlinComposePackageWithZeroWebFiles() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val prompt = extractUserPrompt(jsonBody)
+                return when {
+                    prompt.contains("Android Jetpack Compose UI") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: app/src/main/java/com/generated/app/MainActivity.kt===
+                            package com.generated.app
+                            import android.os.Bundle
+                            import androidx.activity.ComponentActivity
+                            import androidx.activity.compose.setContent
+                            class MainActivity : ComponentActivity() {
+                                override fun onCreate(savedInstanceState: Bundle?) {
+                                    super.onCreate(savedInstanceState)
+                                    setContent { ConverterScreen() }
+                                }
+                            }
+                            fun ConverterScreen() {}
+                            ===END_FILE===
+                            ===FILE: app/build.gradle.kts===
+                            plugins { id("com.android.application") }
+                            android { namespace = "com.generated.app" }
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    prompt.contains("AppStorage.kt") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: app/src/main/java/com/generated/app/AppStorage.kt===
+                            package com.generated.app
+                            import java.io.File
+                            object AppStorage {
+                                fun loadHistory(file: File): List<String> = try { file.readLines() } catch (_: Exception) { emptyList() }
+                                fun saveHistory(file: File, lines: List<String>) { try { file.writeText(lines.joinToString("\n")) } catch (_: Exception) {} }
+                            }
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    prompt.contains("AppLogic.kt") && prompt.contains("AndroidManifest.xml") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: app/src/main/java/com/generated/app/AppLogic.kt===
+                            package com.generated.app
+                            object AppLogic {
+                                fun convertMetersToFeet(raw: String): Result<Double> {
+                                    val v = raw.trim().toDoubleOrNull() ?: return Result.failure(IllegalArgumentException("Invalid numeric input"))
+                                    return Result.success(v * 3.28084)
+                                }
+                                fun formatUnitOutput(ft: Double): String = "%.2f ft".format(ft)
+                            }
+                            ===END_FILE===
+                            ===FILE: app/src/main/AndroidManifest.xml===
+                            <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+                                <application android:label="CalcNative">
+                                    <activity android:name=".MainActivity" />
+                                </application>
+                            </manifest>
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    prompt.contains("AppLogicTest.kt") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: app/src/test/java/com/generated/app/AppLogicTest.kt===
+                            package com.generated.app
+                            import org.junit.Assert.assertTrue
+                            import org.junit.Test
+                            class AppLogicTest {
+                                @Test fun testConvert() { assertTrue(AppLogic.convertMetersToFeet("2").isSuccess) }
+                            }
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    else -> Result.success(aiTextResponse("Kotlin Compose architecture for offline engineering unit converter."))
+                }
+            }
+        }
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(name = "KotlinCalc", description = "Native engineering app", requirements = "Convert meters to feet")
+            )
+            val wsManager = FactoryWorkspaceManager(File(tempRoot, "kt_ws"))
+            val runStore = FactoryRunStore(File(tempRoot, "kt_runs"))
+            val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
+
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
+            assertEquals("Android Kotlin failed: ${run.lastErrorSummary}", FactoryRunStatus.COMPLETED, run.status)
+            assertTrue("Build failed: ${run.buildReport?.diagnostics}", run.buildReport!!.passed)
+            assertTrue("Test failed: ${run.testReport?.cases?.filter { !it.passed }}", run.testReport!!.passed)
+            assertEquals(8, run.testReport!!.passedTests)
+            assertTrue(run.securityReport!!.passed)
+
+            val zipFile = File(run.zipDeliverablePath)
+            exportedFilesToClean += zipFile
+            val entries = wsManager.validatePhysicalZipFile(zipFile, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN.requiredDeliveryZipEntries).getOrThrow()
+            assertTrue(entries.contains("app/src/main/java/com/generated/app/MainActivity.kt"))
+            assertTrue(entries.contains("app/src/main/java/com/generated/app/AppLogic.kt"))
+            assertTrue(entries.contains("app/src/main/AndroidManifest.xml"))
+            assertFalse("Must NOT contain web index.html", entries.contains("index.html"))
+            assertFalse("Must NOT contain web app.js", entries.contains("app.js"))
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun nonWebPythonCliTargetProducesPurePythonPackageWithZeroWebFiles() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val prompt = extractUserPrompt(jsonBody)
+                return when {
+                    prompt.contains("Python CLI / Desktop UI") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: main.py===
+                            from storage import load_data, save_data
+                            from app_logic import calculate_bmi
+
+                            def main():
+                                raw = input("Weight (kg): ").strip()
+                                result = calculate_bmi(raw)
+                                save_data([result])
+                                print(result)
+
+                            if __name__ == '__main__':
+                                main()
+                            ===END_FILE===
+                            ===FILE: requirements.txt===
+                            # Pure Python stdlib
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    prompt.contains("storage.py") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: storage.py===
+                            import json
+                            from pathlib import Path
+
+                            def load_data(path="data.json"):
+                                try:
+                                    return json.loads(Path(path).read_text())
+                                except Exception:
+                                    return []
+
+                            def save_data(items, path="data.json"):
+                                try:
+                                    Path(path).write_text(json.dumps(items))
+                                except Exception:
+                                    pass
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    prompt.contains("app_logic.py") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: app_logic.py===
+                            def calculate_bmi(raw_weight):
+                                clean = str(raw_weight).strip()
+                                if not clean:
+                                    raise ValueError("Empty weight")
+                                kg = float(clean)
+                                return round(kg / (1.75 * 1.75), 2)
+
+                            def format_formula(val):
+                                return f"BMI={val}"
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    prompt.contains("tests/test_app.py") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: tests/test_app.py===
+                            import unittest
+                            from app_logic import calculate_bmi
+
+                            class AppTests(unittest.TestCase):
+                                def test_bmi(self):
+                                    self.assertEqual(calculate_bmi("70"), 22.86)
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    else -> Result.success(aiTextResponse("Pure Python CLI architecture for offline BMI calculator."))
+                }
+            }
+        }
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(name = "PyBmi", description = "Python utility", requirements = "Calculate BMI cleanly")
+            )
+            val wsManager = FactoryWorkspaceManager(File(tempRoot, "py_ws"))
+            val runStore = FactoryRunStore(File(tempRoot, "py_runs"))
+            val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
+
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.PYTHON_CLI_DESKTOP)
+            assertEquals(FactoryRunStatus.COMPLETED, run.status)
+            assertTrue(run.buildReport!!.passed)
+            assertTrue(run.testReport!!.passed)
+            assertEquals(8, run.testReport!!.passedTests)
+            assertTrue(run.securityReport!!.passed)
+
+            val zipFile = File(run.zipDeliverablePath)
+            exportedFilesToClean += zipFile
+            val entries = wsManager.validatePhysicalZipFile(zipFile, TargetRuntimePlatform.PYTHON_CLI_DESKTOP.requiredDeliveryZipEntries).getOrThrow()
+            assertTrue(entries.contains("main.py"))
+            assertTrue(entries.contains("storage.py"))
+            assertTrue(entries.contains("app_logic.py"))
+            assertTrue(entries.contains("tests/test_app.py"))
+            assertFalse("Must NOT contain web index.html", entries.contains("index.html"))
+        } finally {
+            db.close()
+        }
+    }
 }

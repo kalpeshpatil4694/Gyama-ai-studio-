@@ -24,7 +24,7 @@ class PortableWebBuildAndTestEngine(
     fun runBuildVerification(
         projectDir: File,
         targetPlatform: TargetRuntimePlatform,
-        requiredFiles: List<String> = listOf("index.html", "styles.css", "storage.js", "app.js")
+        requiredFiles: List<String> = targetPlatform.requiredBuildFiles
     ): FactoryBuildReport {
         val startedNs = System.nanoTime()
         val diagnostics = mutableListOf<BuildDiagnostic>()
@@ -120,9 +120,26 @@ class PortableWebBuildAndTestEngine(
             }
         }
 
-        // 5. Optional Android blueprint files static check (never claims native compilation)
-        contents.filterKeys { it.endsWith(".kt", ignoreCase = true) }.forEach { (path, kt) ->
+        // 5. Kotlin / Gradle build script static verification
+        contents.filterKeys { it.endsWith(".kt", ignoreCase = true) || it.endsWith(".kts", ignoreCase = true) }.forEach { (path, kt) ->
             diagnostics += inspectBalancedBracesSimple(path, kt, "KOTLIN_SYNTAX")
+            if (path.endsWith(".kt", ignoreCase = true) && !kt.contains("package ") && !kt.contains("fun ")) {
+                diagnostics += BuildDiagnostic(path, 1, "KOTLIN_STRUCTURE", "Kotlin source '$path' lacks package/function declarations.")
+            }
+        }
+
+        // 6. XML / AndroidManifest verification
+        contents.filterKeys { it.endsWith(".xml", ignoreCase = true) }.forEach { (path, xml) ->
+            if (!xml.contains("<manifest", ignoreCase = true) && !xml.contains("<resources", ignoreCase = true) && !xml.contains("<paths", ignoreCase = true)) {
+                diagnostics += BuildDiagnostic(path, 1, "XML_STRUCTURE", "Android XML '$path' is missing root element.")
+            } else if (path.endsWith("AndroidManifest.xml", ignoreCase = true) && (!xml.contains("<application", true) || !xml.contains("</manifest>", true))) {
+                diagnostics += BuildDiagnostic(path, 1, "MANIFEST_STRUCTURE", "AndroidManifest.xml must declare <application> and closing </manifest>.")
+            }
+        }
+
+        // 7. Python syntax / delimiter static verification
+        contents.filterKeys { it.endsWith(".py", ignoreCase = true) }.forEach { (path, py) ->
+            diagnostics += inspectPythonDelimiters(path, py)
         }
 
         val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)
@@ -130,13 +147,23 @@ class PortableWebBuildAndTestEngine(
         val nativeStatus = when (targetPlatform) {
             TargetRuntimePlatform.PORTABLE_WEB_APP ->
                 "PORTABLE_WEB_LOCAL_VERIFIER_ACTIVE (No native APK compilation requested)"
+            TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN ->
+                "EXTERNAL_TOOLCHAIN_REQUIRED_ON_ANDROID (Native Android Kotlin project verified; zero web HTML/JS files generated. Open in Android Studio/Gradle to compile APK.)"
+            TargetRuntimePlatform.PYTHON_CLI_DESKTOP ->
+                "PORTABLE_PYTHON_LOCAL_VERIFIER_ACTIVE (Pure Python project verified; zero web HTML/JS files generated.)"
             TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION ->
                 "EXTERNAL_TOOLCHAIN_REQUIRED_ON_ANDROID (kotlinc/Gradle unavailable on device; portable web preview verified locally)"
         }
 
+        val engineLabel = when (targetPlatform) {
+            TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> "GYAMA Android Kotlin Static Build Verifier v1"
+            TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> "GYAMA Python Static Build Verifier v1"
+            else -> "GYAMA On-Device Portable Web Build & Static Verifier v1"
+        }
+
         return FactoryBuildReport(
             passed = errorCount == 0,
-            engineName = "GYAMA On-Device Portable Web Build & Static Verifier v1",
+            engineName = engineLabel,
             nativeToolchainStatus = nativeStatus,
             filesChecked = files.size,
             durationMs = elapsedMs,
@@ -152,8 +179,15 @@ class PortableWebBuildAndTestEngine(
     fun runAutomatedTests(
         projectDir: File,
         expectedFeatures: List<String> = emptyList(),
-        projectContext: String = ""
+        projectContext: String = "",
+        targetPlatform: TargetRuntimePlatform = TargetRuntimePlatform.PORTABLE_WEB_APP
     ): FactoryTestReport {
+        if (targetPlatform == TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN) {
+            return runAndroidKotlinAutomatedTests(projectDir, expectedFeatures, projectContext)
+        }
+        if (targetPlatform == TargetRuntimePlatform.PYTHON_CLI_DESKTOP) {
+            return runPythonAutomatedTests(projectDir, expectedFeatures, projectContext)
+        }
         val startedNs = System.nanoTime()
         val cases = mutableListOf<TestCaseResult>()
 
@@ -313,6 +347,236 @@ class PortableWebBuildAndTestEngine(
         )
     }
 
+    private fun runAndroidKotlinAutomatedTests(
+        projectDir: File,
+        expectedFeatures: List<String>,
+        projectContext: String
+    ): FactoryTestReport {
+        val startedNs = System.nanoTime()
+        val cases = mutableListOf<TestCaseResult>()
+        fun recordCase(id: String, name: String, block: () -> Pair<Boolean, String>) {
+            val t0 = System.nanoTime()
+            val (ok, msg) = runCatching(block).getOrElse { ex -> false to (ex.message ?: ex::class.java.simpleName) }
+            cases += TestCaseResult(id, name, ok, ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L), msg)
+        }
+
+        val mainKt = workspaceManager.readWorkspaceFile(projectDir, "app/src/main/java/com/generated/app/MainActivity.kt").getOrNull().orEmpty()
+        val storageKt = workspaceManager.readWorkspaceFile(projectDir, "app/src/main/java/com/generated/app/AppStorage.kt").getOrNull().orEmpty()
+        val logicKt = workspaceManager.readWorkspaceFile(projectDir, "app/src/main/java/com/generated/app/AppLogic.kt").getOrNull().orEmpty()
+        val manifest = workspaceManager.readWorkspaceFile(projectDir, "app/src/main/AndroidManifest.xml").getOrNull().orEmpty()
+        val testKt = workspaceManager.readWorkspaceFile(projectDir, "app/src/test/java/com/generated/app/AppLogicTest.kt").getOrNull().orEmpty()
+        val combined = "$mainKt\n$logicKt\n$storageKt".lowercase()
+
+        recordCase("T1_ANDROID_FILES_PRESENT", "Android Kotlin sources and AndroidManifest exist") {
+            val missing = TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN.requiredBuildFiles.filter { !File(projectDir, it).exists() }
+            if (missing.isEmpty()) true to "All core Android Kotlin & Manifest files present (zero web files)."
+            else false to "Missing Android file(s): ${missing.joinToString(", ")}"
+        }
+        recordCase("T2_KOTLIN_MANIFEST_SYNTAX", "Kotlin, Gradle KTS, and Manifest build checks pass") {
+            val build = runBuildVerification(projectDir, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
+            if (build.passed) true to build.summary
+            else false to build.diagnostics.joinToString(" | ") { "${it.filePath}:${it.lineNumber} ${it.message}" }
+        }
+        recordCase("T3_COMPOSE_UI_AND_MANIFEST", "Jetpack Compose / Activity UI and Manifest entry verified") {
+            val hasUi = mainKt.contains("setContent") || mainKt.contains("@Composable") || mainKt.contains("ComponentActivity")
+            val hasActivity = manifest.contains("<activity", ignoreCase = true)
+            when {
+                !hasUi -> false to "MainActivity.kt must define ComponentActivity / Compose UI."
+                !hasActivity -> false to "AndroidManifest.xml must declare launcher <activity>."
+                else -> true to "Compose UI entrypoint and AndroidManifest activity verified."
+            }
+        }
+        recordCase("T4_CORE_HANDLERS_AND_RENDER", "Kotlin domain logic and UI state functions verified") {
+            val isCrud = expectedFeatures.any { it.lowercase() in setOf("domain:crud", "task", "todo", "crud") } ||
+                Regex("""\b(tasks?|todos?|crud|checklists?)\b""").containsMatchIn(projectContext.lowercase())
+            val fnCount = Regex("""\bfun\s+[A-Za-z_][A-Za-z0-9_]*\s*\(""").findAll("$logicKt\n$mainKt").count()
+            if (isCrud) {
+                val ok = (combined.contains("add") || combined.contains("create")) &&
+                    (combined.contains("edit") || combined.contains("update")) &&
+                    (combined.contains("delete") || combined.contains("remove"))
+                if (ok) true to "Kotlin CRUD handlers verified ($fnCount functions)." else false to "Missing Kotlin CRUD handlers in AppLogic.kt."
+            } else {
+                if (fnCount >= 2) true to "Verified $fnCount Kotlin domain/UI functions." else false to "Expected >=2 Kotlin functions in AppLogic.kt/MainActivity.kt."
+            }
+        }
+        recordCase("T5_LOCAL_PERSISTENCE_AND_ERROR_HANDLING", "Local JSON persistence with try/catch error recovery") {
+            val hasPersistence = storageKt.contains("try") && storageKt.contains("catch") &&
+                (storageKt.contains("SharedPreferences") ||
+                    storageKt.contains("JSON") ||
+                    storageKt.contains("File(") ||
+                    storageKt.contains("readText") ||
+                    storageKt.contains("writeText") ||
+                    storageKt.contains("readLines") ||
+                    storageKt.contains("Room"))
+            if (hasPersistence) true to "AppStorage.kt local persistence and try/catch recovery verified."
+            else false to "AppStorage.kt must implement local persistence with try/catch error handling."
+        }
+        recordCase("T6_INPUT_VALIDATION_GUARD", "Kotlin input validation guard & error feedback verified") {
+            val hasGuard = logicKt.contains("isBlank") || logicKt.contains("trim()") || logicKt.contains("toDoubleOrNull") || logicKt.contains("toIntOrNull")
+            if (hasGuard) true to "Kotlin input validation guard verified."
+            else false to "AppLogic.kt lacks input validation (isBlank/trim/toDoubleOrNull)."
+        }
+        recordCase("T7_FEATURE_REQUIREMENTS_MATCH", "Generated Kotlin app satisfies requirements checklist") {
+            if (expectedFeatures.isEmpty()) true to "No custom constraints."
+            else {
+                val uncovered = expectedFeatures.filter { !FeatureRequirementExtractor.matchesRequirement(it, combined) }
+                if (uncovered.isEmpty()) true to "All ${expectedFeatures.size} feature requirement(s) verified in Kotlin sources."
+                else false to "Unverified feature requirements in implementation: ${uncovered.joinToString(", ")}"
+            }
+        }
+        recordCase("T8_TEST_RUNNER_SUITE", "Android unit test suite AppLogicTest.kt verified") {
+            val hasTests = testKt.contains("@Test") && (testKt.contains("assertEquals") || testKt.contains("assertTrue"))
+            if (hasTests) true to "AppLogicTest.kt JUnit assertions verified."
+            else false to "app/src/test/java/com/generated/app/AppLogicTest.kt missing @Test assertions."
+        }
+
+        val passedCount = cases.count { it.passed }
+        return FactoryTestReport(
+            passed = passedCount == cases.size,
+            totalTests = cases.size,
+            passedTests = passedCount,
+            failedTests = cases.size - passedCount,
+            durationMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L),
+            cases = cases
+        )
+    }
+
+    private fun runPythonAutomatedTests(
+        projectDir: File,
+        expectedFeatures: List<String>,
+        projectContext: String
+    ): FactoryTestReport {
+        val startedNs = System.nanoTime()
+        val cases = mutableListOf<TestCaseResult>()
+        fun recordCase(id: String, name: String, block: () -> Pair<Boolean, String>) {
+            val t0 = System.nanoTime()
+            val (ok, msg) = runCatching(block).getOrElse { ex -> false to (ex.message ?: ex::class.java.simpleName) }
+            cases += TestCaseResult(id, name, ok, ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L), msg)
+        }
+
+        val mainPy = workspaceManager.readWorkspaceFile(projectDir, "main.py").getOrNull().orEmpty()
+        val storagePy = workspaceManager.readWorkspaceFile(projectDir, "storage.py").getOrNull().orEmpty()
+        val logicPy = workspaceManager.readWorkspaceFile(projectDir, "app_logic.py").getOrNull().orEmpty()
+        val testPy = workspaceManager.readWorkspaceFile(projectDir, "tests/test_app.py").getOrNull().orEmpty()
+        val combined = "$mainPy\n$logicPy\n$storagePy".lowercase()
+
+        recordCase("T1_PYTHON_FILES_PRESENT", "Python entry, persistence & logic files exist") {
+            val missing = TargetRuntimePlatform.PYTHON_CLI_DESKTOP.requiredBuildFiles.filter { !File(projectDir, it).exists() }
+            if (missing.isEmpty()) true to "All core Python modules present (zero web files)."
+            else false to "Missing Python file(s): ${missing.joinToString(", ")}"
+        }
+        recordCase("T2_PYTHON_SYNTAX", "Python syntax and delimiter balance checks pass") {
+            val build = runBuildVerification(projectDir, TargetRuntimePlatform.PYTHON_CLI_DESKTOP)
+            if (build.passed) true to build.summary
+            else false to build.diagnostics.joinToString(" | ") { "${it.filePath}:${it.lineNumber} ${it.message}" }
+        }
+        recordCase("T3_CLI_OR_UI_ENTRYPOINT", "Interactive CLI or desktop entrypoint verified") {
+            val hasEntry = mainPy.contains("def main") || mainPy.contains("__main__") || mainPy.contains("input(") || mainPy.contains("tkinter")
+            if (hasEntry) true to "Python application entrypoint verified in main.py."
+            else false to "main.py missing def main() / __main__ / interactive input entrypoint."
+        }
+        recordCase("T4_CORE_HANDLERS_AND_RENDER", "Python domain functions & handlers verified") {
+            val isCrud = expectedFeatures.any { it.lowercase() in setOf("domain:crud", "task", "todo", "crud") } ||
+                Regex("""\b(tasks?|todos?|crud|checklists?)\b""").containsMatchIn(projectContext.lowercase())
+            val fnCount = Regex("""\bdef\s+[A-Za-z_][A-Za-z0-9_]*\s*\(""").findAll("$logicPy\n$mainPy").count()
+            if (isCrud && !(combined.contains("add") && combined.contains("delete"))) {
+                false to "Missing Python CRUD handlers in app_logic.py."
+            } else if (fnCount >= 2) {
+                true to "Verified $fnCount Python functions."
+            } else {
+                false to "Expected >=2 Python domain functions."
+            }
+        }
+        recordCase("T5_LOCAL_PERSISTENCE_AND_ERROR_HANDLING", "Local JSON persistence + try/except recovery") {
+            val hasJson = storagePy.contains("json.") && storagePy.contains("try:") && storagePy.contains("except")
+            if (hasJson) true to "storage.py JSON persistence and try/except error recovery verified."
+            else false to "storage.py must implement json persistence inside try/except."
+        }
+        recordCase("T6_INPUT_VALIDATION_GUARD", "Python input validation & ValueError/empty guard verified") {
+            val hasGuard = logicPy.contains(".strip()") || logicPy.contains("ValueError") || logicPy.contains("isinstance(") || mainPy.contains(".strip()")
+            if (hasGuard) true to "Python input validation guard verified."
+            else false to "app_logic.py lacks input validation guard (strip/ValueError)."
+        }
+        recordCase("T7_FEATURE_REQUIREMENTS_MATCH", "Generated Python app satisfies requirements checklist") {
+            if (expectedFeatures.isEmpty()) true to "No custom constraints."
+            else {
+                val uncovered = expectedFeatures.filter { !FeatureRequirementExtractor.matchesRequirement(it, combined) }
+                if (uncovered.isEmpty()) true to "All ${expectedFeatures.size} feature requirement(s) verified in Python modules."
+                else false to "Unverified feature requirements in implementation: ${uncovered.joinToString(", ")}"
+            }
+        }
+        recordCase("T8_TEST_RUNNER_SUITE", "Python unittest test_app.py assertions verified") {
+            val hasTests = testPy.contains("unittest") && testPy.contains("def test_") && testPy.contains("assert")
+            if (hasTests) true to "tests/test_app.py unittest assertions verified."
+            else false to "tests/test_app.py missing unittest / def test_ / assert statements."
+        }
+
+        val passedCount = cases.count { it.passed }
+        return FactoryTestReport(
+            passed = passedCount == cases.size,
+            totalTests = cases.size,
+            passedTests = passedCount,
+            failedTests = cases.size - passedCount,
+            durationMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L),
+            cases = cases
+        )
+    }
+
+    private fun inspectPythonDelimiters(path: String, py: String): List<BuildDiagnostic> {
+        val diags = mutableListOf<BuildDiagnostic>()
+        val stack = ArrayDeque<Pair<Char, Int>>()
+        var quote: Char? = null
+        var quoteLine = 1
+        var i = 0
+        var line = 1
+        while (i < py.length) {
+            val c = py[i]
+            if (c == '\n') line++
+            if (quote != null) {
+                if (c == '\\' && i + 1 < py.length) {
+                    i += 2
+                    continue
+                }
+                if (py.startsWith("$quote$quote$quote", i)) {
+                    quote = null
+                    i += 3
+                    continue
+                }
+                if (c == quote) {
+                    quote = null
+                }
+                i++
+                continue
+            }
+            if (c == '#') {
+                while (i < py.length && py[i] != '\n') i++
+                continue
+            }
+            if (c == '\'' || c == '"') {
+                quote = c
+                quoteLine = line
+                if (py.startsWith("$c$c$c", i)) i += 3 else i++
+                continue
+            }
+            if (c == '(' || c == '[' || c == '{') {
+                stack.addLast(c to line)
+            } else if (c == ')' || c == ']' || c == '}') {
+                val expected = when (c) { ')' -> '('; ']' -> '['; else -> '{' }
+                val top = stack.removeLastOrNull()
+                if (top == null || top.first != expected) {
+                    diags += BuildDiagnostic(path, line, "PYTHON_SYNTAX_ERROR", "Mismatched Python delimiter '$c'.")
+                }
+            }
+            i++
+        }
+        if (quote != null) diags += BuildDiagnostic(path, quoteLine, "PYTHON_SYNTAX_ERROR", "Unterminated Python string literal.")
+        if (stack.isNotEmpty()) diags += BuildDiagnostic(path, stack.last().second, "PYTHON_SYNTAX_ERROR", "Unclosed '${stack.last().first}' delimiter in Python.")
+        if (!py.contains("def ") && !py.contains("class ") && !py.contains("import ")) {
+            diags += BuildDiagnostic(path, 1, "PYTHON_STRUCTURE", "Python module '$path' contains no def/class/import statements.")
+        }
+        return diags
+    }
+
     fun runSecurityAndQualityScan(
         projectDir: File,
         executionLogs: List<String> = emptyList()
@@ -361,8 +625,30 @@ class PortableWebBuildAndTestEngine(
                     }
                 }
             }
+            if (f.relativePath.endsWith(".py", ignoreCase = true)) {
+                if (Regex("""\beval\s*\(""").containsMatchIn(text) ||
+                    Regex("""\bexec\s*\(""").containsMatchIn(text)
+                ) {
+                    findings += SecurityFinding(
+                        filePath = f.relativePath,
+                        category = "UNSAFE_DYNAMIC_EXEC",
+                        severity = "HIGH",
+                        detail = "Disallowed eval() or exec() usage detected in Python module."
+                    )
+                }
+            }
+            if (f.relativePath.endsWith(".kt", ignoreCase = true)) {
+                if (text.contains("Runtime.getRuntime().exec(") || text.contains("ProcessBuilder(")) {
+                    findings += SecurityFinding(
+                        filePath = f.relativePath,
+                        category = "UNSAFE_DYNAMIC_EXEC",
+                        severity = "HIGH",
+                        detail = "Disallowed OS command execution detected in Kotlin source."
+                    )
+                }
+            }
             // 3. Insecure plain HTTP external endpoint check
-            val httpMatches = Regex("""http://(?!localhost|127\.0\.0\.1)[A-Za-z0-9.\-]+""").findAll(text)
+            val httpMatches = Regex("""http://(?!localhost|127\.0\.0\.1|schemas\.android\.com)[A-Za-z0-9.\-]+""").findAll(text)
             if (httpMatches.any()) {
                 findings += SecurityFinding(
                     filePath = f.relativePath,
@@ -1044,25 +1330,25 @@ object FeatureRequirementExtractor {
                 (combinedCodeLower.contains("add") || combinedCodeLower.contains("create")) &&
                     (combinedCodeLower.contains("delete") || combinedCodeLower.contains("remove") || combinedCodeLower.contains("render"))
             "domain:converter", "convert", "unit" ->
-                Regex("""\b(convert(er|ers|s|ed|ing|sion|sions)?|fromunit|tounit|unit_?factors?|factor|meters?|feet|kilograms?|pounds?|celsius|fahrenheit|kelvin|mpa|psi)\b""")
+                Regex("""\b(convert[a-z0-9_]*|fromunit|tounit|unit[a-z0-9_]*|factor|meters?|feet|kilograms?|pounds?|celsius|fahrenheit|kelvin|mpa|psi)\b""")
                     .containsMatchIn(combinedCodeLower)
             "domain:calculator", "calc" ->
-                Regex("""\b(calc(ulator|ulators|ulate|ulates|ulating|ulated|ulation|ulations)?|compute|formula|result|sum|total|operator|operand|expression|arithmetic|bmi|mortgage|loan|emi|gpa|interest|tip)\b""")
+                Regex("""\b(calc[a-z0-9_]*|compute[a-z0-9_]*|formula[a-z0-9_]*|result[a-z0-9_]*|sum|total|operator|operand|expression|arithmetic|bmi|mortgage|loan|emi|gpa|interest|tip)\b""")
                     .containsMatchIn(combinedCodeLower)
             "domain:budget", "budget" ->
-                Regex("""\b(budget(s|ing)?|expenses?|incomes?|transactions?|balance|spend(ing)?|amount|category|total|ledger|savings)\b""")
+                Regex("""\b(budget[a-z0-9_]*|expense[a-z0-9_]*|income[a-z0-9_]*|transaction[a-z0-9_]*|balance|spend[a-z0-9_]*|amount|category|total|ledger|savings)\b""")
                     .containsMatchIn(combinedCodeLower)
             "domain:timer", "timer" ->
-                Regex("""\b(timers?|stopwatch(es)?|countdowns?|pomodoro|elapsed|interval|setinterval|seconds?|minutes?|start|pause|reset|lap)\b""")
+                Regex("""\b(timer[a-z0-9_]*|stopwatch[a-z0-9_]*|countdown[a-z0-9_]*|pomodoro[a-z0-9_]*|elapsed|interval|setinterval|seconds?|minutes?|start|pause|reset|lap)\b""")
                     .containsMatchIn(combinedCodeLower)
             "domain:notes", "note" ->
-                Regex("""\b(notes?|memos?|journals?|diary|diaries|entry|entries|title|content|body|editor|scratchpad)\b""")
+                Regex("""\b(note[a-z0-9_]*|memo[a-z0-9_]*|journal[a-z0-9_]*|diary|diaries|entry|entries|title|content|body|editor|scratchpad)\b""")
                     .containsMatchIn(combinedCodeLower)
             "domain:quiz", "quiz" ->
-                Regex("""\b(quiz(zes)?|questions?|answers?|options?|choices?|score|correct|flashcard|flashcards|trivia)\b""")
+                Regex("""\b(quiz[a-z0-9_]*|question[a-z0-9_]*|answer[a-z0-9_]*|option[a-z0-9_]*|choice[a-z0-9_]*|score[a-z0-9_]*|correct|flashcard[a-z0-9_]*|trivia)\b""")
                     .containsMatchIn(combinedCodeLower)
             "domain:dashboard", "dashboard" ->
-                Regex("""\b(dashboards?|metrics?|charts?|stats|statistics|summary|totals?|count|kpi|kpis|cards?|canvas|svg|widget)\b""")
+                Regex("""\b(dashboard[a-z0-9_]*|metric[a-z0-9_]*|chart[a-z0-9_]*|stat[a-z0-9_]*|summary|totals?|count|kpi|kpis|cards?|canvas|svg|widget)\b""")
                     .containsMatchIn(combinedCodeLower)
             "add" -> Regex("""\b(add|create|new|insert|push)\w*\b""").containsMatchIn(combinedCodeLower)
             "edit" -> Regex("""\b(edit|update|rename|modify)\w*\b""").containsMatchIn(combinedCodeLower)

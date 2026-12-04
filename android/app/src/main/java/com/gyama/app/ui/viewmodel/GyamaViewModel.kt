@@ -355,11 +355,14 @@ class GyamaViewModel(
                 _activeFactoryProjects.value = _activeFactoryProjects.value + projectId
                 try {
                     withContext(ioDispatcher) {
-                        factoryRepo.prepareRunForBackgroundQueue(
+                        val prepared = factoryRepo.prepareRunForBackgroundQueue(
                             projectId = projectId,
                             targetPlatform = targetPlatform,
                             resumeIfPausedOrInterrupted = resume
                         )
+                        if (prepared.status == FactoryRunStatus.RUNNING) {
+                            return@withContext
+                        }
                         scheduler.enqueueFactoryRun(
                             projectId = projectId,
                             targetPlatform = targetPlatform,

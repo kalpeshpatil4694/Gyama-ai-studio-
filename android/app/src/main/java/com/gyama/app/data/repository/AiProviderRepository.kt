@@ -12,6 +12,7 @@ import com.gyama.app.core.ai.AuthType
 import com.gyama.app.core.ai.BuiltInProviderCatalog
 import com.gyama.app.core.ai.ConnectionCheckStage
 import com.gyama.app.core.ai.CostClassification
+import com.gyama.app.core.ai.DiscoveredModel
 import com.gyama.app.core.ai.EntitlementPlanType
 import com.gyama.app.core.ai.EntitlementVerificationStatus
 import com.gyama.app.core.ai.FreeCostPolicyValidator
@@ -1607,17 +1608,18 @@ class AiProviderRepository(
             onSuccess = { list ->
                 val existing = modelDao.getModelsForProvider(providerId)
                 val hasDefault = existing.any { it.isDefault && it.isEnabled }
+                val preferredNewDefaultId = if (!hasDefault) {
+                    list.filter { it.isChatCapable && (it.isFreeVerified || it.isFreeTierEligible == true) }
+                        .maxByOrNull { discoveredDefaultScore(it) }
+                        ?.modelId
+                } else null
                 var addedCount = 0
-                var chatIndex = 0
                 val returnedIds = list.map { it.modelId }.toSet()
 
                 list.forEach { item ->
                     val found = modelDao.findByProviderAndModelId(providerId, item.modelId)
                     if (found == null) {
-                        val makeDefault = !hasDefault &&
-                            item.isChatCapable &&
-                            (item.isFreeVerified || item.isFreeTierEligible == true) &&
-                            chatIndex == 0
+                        val makeDefault = !hasDefault && item.modelId == preferredNewDefaultId
                         modelDao.insertModelIfAbsent(
                             AiModelEntity(
                                 providerId = providerId,
@@ -1696,7 +1698,6 @@ class AiProviderRepository(
                             )
                         )
                     }
-                    if (item.isChatCapable) chatIndex++
                 }
 
                 // Remove current key's ownership from models absent in /models; retire if no other active key owns them
@@ -2239,6 +2240,27 @@ class AiProviderRepository(
 
     suspend fun clearAllKnowledge() {
         knowledgeDao.clearAll()
+    }
+
+    private fun discoveredDefaultScore(model: DiscoveredModel): Int {
+        val idLower = model.modelId.lowercase()
+        var score = 0
+        if (model.isFreeVerified || model.isFreeTierEligible == true) score += 20
+        val isWeakRegionalOrSmall = idLower.contains("allam") ||
+            (idLower.contains("7b") && !idLower.contains("coder")) ||
+            idLower.contains("3b") ||
+            idLower.contains("1b")
+        val isStrongPrimary = idLower.contains("llama-3.3-70b") ||
+            idLower.contains("gpt-oss-120b") ||
+            idLower.contains("llama-4") ||
+            idLower.contains("qwen") ||
+            idLower.contains("deepseek") ||
+            idLower.contains("gemini-2.5") ||
+            idLower.contains("70b")
+        if (isStrongPrimary) score += 30
+        else if (isWeakRegionalOrSmall) score -= 25
+        else score += 10
+        return score
     }
 
     companion object {
