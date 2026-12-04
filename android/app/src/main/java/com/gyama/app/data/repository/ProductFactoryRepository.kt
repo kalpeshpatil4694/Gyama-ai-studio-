@@ -902,6 +902,10 @@ class ProductFactoryRepository(
 
                     FactoryStage.FINAL_ARTIFACT_GENERATION -> {
                         markStage(stage, StageStatus.RUNNING, FactoryAgentRole.PRODUCT_AGENT, inputSummary = "Generating README, Architecture, User Guide & Verification Report")
+                        val preInventory = workspaceManager.listWorkspaceFiles(workspaceDir)
+                        if (preInventory.isNotEmpty() && run.artifacts.isEmpty()) {
+                            updateRun { it.copy(artifacts = preInventory) }
+                        }
                         val docPaths = generateProjectDocumentation(project, workspaceDir, run)
                         val inventory = workspaceManager.listWorkspaceFiles(workspaceDir)
                         updateRun { it.copy(artifacts = inventory) }
@@ -918,44 +922,89 @@ class ProductFactoryRepository(
                     FactoryStage.ZIP_AND_DOCUMENTATION_DELIVERY -> {
                         markStage(stage, StageStatus.RUNNING, FactoryAgentRole.EXECUTIVE_AI, inputSummary = "Creating verified secret-free ZIP archive")
                         val zipBytes = workspaceManager.createVerifiedZipBytes(workspaceDir).getOrElse { ex ->
-                            val msg = ex.message ?: "ZIP creation blocked by security verification."
+                            val ts = System.currentTimeMillis()
+                            val msg = ApiKeyManager.redactSecrets(ex.message ?: "ZIP creation blocked by security verification.")
                             markStage(stage, StageStatus.FAILED, FactoryAgentRole.EXECUTIVE_AI, errorDetail = msg)
-                            updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = msg) }
+                            updateRun {
+                                it.copy(
+                                    status = FactoryRunStatus.FAILED,
+                                    completedAtMillis = ts,
+                                    lastErrorSummary = msg
+                                )
+                            }
+                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, ts)
                             return run
                         }
                         val safeSlug = project.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { "project_${project.id}" }
-                        val exportRes = exporter.exportZipBytes("${safeSlug}_${project.id}_product.zip", zipBytes)
+                        val exportRes = runCatching {
+                            exporter.exportZipBytes(
+                                desiredFileName = "${safeSlug}_${project.id}_product.zip",
+                                zipBytes = zipBytes,
+                                requiredEntries = REQUIRED_DELIVERY_ZIP_ENTRIES
+                            )
+                        }.getOrElse { ex ->
+                            val ts = System.currentTimeMillis()
+                            val msg = ApiKeyManager.redactSecrets(ex.message ?: "ZIP export failed.")
+                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.EXECUTIVE_AI, errorDetail = msg)
+                            updateRun {
+                                it.copy(
+                                    status = FactoryRunStatus.FAILED,
+                                    completedAtMillis = ts,
+                                    lastErrorSummary = msg
+                                )
+                            }
+                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, ts)
+                            return run
+                        }
+
+                        val physicalZipFile = File(exportRes.absolutePath)
+                        workspaceManager.validatePhysicalZipFile(physicalZipFile, REQUIRED_DELIVERY_ZIP_ENTRIES).getOrElse { ex ->
+                            val ts = System.currentTimeMillis()
+                            val msg = ApiKeyManager.redactSecrets(ex.message ?: "Physical ZIP verification failed.")
+                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.EXECUTIVE_AI, errorDetail = msg)
+                            updateRun {
+                                it.copy(
+                                    status = FactoryRunStatus.FAILED,
+                                    completedAtMillis = ts,
+                                    lastErrorSummary = msg
+                                )
+                            }
+                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, ts)
+                            return run
+                        }
+
+                        val verifiedSizeBytes = physicalZipFile.length()
                         val deliverableId = deliverableDao.insert(
                             DeliverableFileEntity(
                                 projectId = project.id,
                                 fileName = exportRes.fileName,
-                                filePath = exportRes.absolutePath,
+                                filePath = physicalZipFile.absolutePath,
                                 format = "ZIP",
-                                sizeBytes = exportRes.sizeBytes
+                                sizeBytes = verifiedSizeBytes
                             )
                         )
                         advanceRoomTasks(project.id, listOf("[EXECUTIVE]"), TaskStatus.DONE)
                         val completedAt = System.currentTimeMillis()
                         projectDao.updateProjectStatusOnly(project.id, ProjectStatus.COMPLETED, completedAt)
 
+                        markStage(
+                            stage,
+                            StageStatus.COMPLETED,
+                            FactoryAgentRole.EXECUTIVE_AI,
+                            outputSummary = "Delivered ${exportRes.fileName} ($verifiedSizeBytes B, deliverable #$deliverableId).",
+                            artifactPaths = listOf(exportRes.fileName)
+                        )
                         updateRun {
                             it.copy(
                                 status = FactoryRunStatus.COMPLETED,
                                 completedAtMillis = completedAt,
                                 totalDurationMs = (completedAt - it.startedAtMillis).coerceAtLeast(1L),
                                 zipFileName = exportRes.fileName,
-                                zipDeliverablePath = exportRes.absolutePath,
-                                zipSizeBytes = exportRes.sizeBytes,
+                                zipDeliverablePath = physicalZipFile.absolutePath,
+                                zipSizeBytes = verifiedSizeBytes,
                                 zipSavedToDownloads = exportRes.savedToDownloads
                             )
                         }
-                        markStage(
-                            stage,
-                            StageStatus.COMPLETED,
-                            FactoryAgentRole.EXECUTIVE_AI,
-                            outputSummary = "Delivered ${exportRes.fileName} (${exportRes.sizeBytes} B, deliverable #$deliverableId).",
-                            artifactPaths = listOf(exportRes.fileName)
-                        )
                         notificationDao.insert(
                             NotificationEntity(
                                 titleEn = "Product Delivered (ZIP Ready)",
@@ -1097,5 +1146,13 @@ class ProductFactoryRepository(
 
     companion object {
         const val MAX_FIX_ATTEMPTS = 3
+        val REQUIRED_DELIVERY_ZIP_ENTRIES = setOf(
+            "index.html",
+            "app.js",
+            "storage.js",
+            "docs/README.md",
+            "docs/USER_GUIDE.md",
+            "docs/BUILD_TEST_REPORT.md"
+        )
     }
 }

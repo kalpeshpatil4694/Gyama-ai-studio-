@@ -10,6 +10,7 @@ import com.gyama.app.core.domain.ProjectPriority
 import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
 import com.gyama.app.core.export.BackupExporter
+import com.gyama.app.core.export.ExportedFileResult
 import com.gyama.app.core.factory.FactoryJsonCodec
 import com.gyama.app.core.factory.FactoryProjectRun
 import com.gyama.app.core.factory.FactoryRunStatus
@@ -40,10 +41,13 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.util.concurrent.Executor
+import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -590,5 +594,281 @@ class AutonomousProductFactoryTest {
         assertTrue(secReport.blockedSecretsCount >= 1)
         assertTrue(secReport.pathTraversalBlocked)
         assertTrue(wsManager.createVerifiedZipBytes(projectWs).isFailure)
+    }
+
+    @Test
+    fun zipExportCreatesMissingDestinationDirPhysicalFileAndZeroTempLeftovers() {
+        val exportsDir = File(context.filesDir, "exports")
+        exportsDir.deleteRecursively()
+        assertFalse(exportsDir.exists())
+
+        val wsManager = FactoryWorkspaceManager(File(tempRoot, "zip_ws"))
+        val ws = wsManager.workspaceDirForProject(101L, "ZipDirApp")
+        wsManager.writeWorkspaceFile(ws, "index.html", "<html><body>Hi</body></html>").getOrThrow()
+        wsManager.writeWorkspaceFile(ws, "app.js", "console.log('ok');").getOrThrow()
+        wsManager.writeWorkspaceFile(ws, "storage.js", "function load(){return [];}").getOrThrow()
+        wsManager.writeWorkspaceFile(ws, "docs/README.md", "# Readme").getOrThrow()
+        wsManager.writeWorkspaceFile(ws, "docs/USER_GUIDE.md", "# Guide").getOrThrow()
+        wsManager.writeWorkspaceFile(ws, "docs/BUILD_TEST_REPORT.md", "# Report").getOrThrow()
+
+        val zipBytes = wsManager.createVerifiedZipBytes(ws).getOrThrow()
+        val exporter = BackupExporter(context)
+        var exportedFile: File? = null
+        try {
+            val result = exporter.exportZipBytes(
+                desiredFileName = "zip_dir_test_101_product.zip",
+                zipBytes = zipBytes,
+                requiredEntries = ProductFactoryRepository.REQUIRED_DELIVERY_ZIP_ENTRIES
+            )
+            exportedFile = File(result.absolutePath)
+            assertFalse(result.absolutePath.startsWith("content://"))
+            assertTrue(exportsDir.exists() && exportsDir.isDirectory)
+            assertTrue(exportedFile.exists() && exportedFile.isFile)
+            assertTrue(result.sizeBytes > 0L)
+            assertEquals(exportedFile.length(), result.sizeBytes)
+            assertTrue(exportsDir.listFiles()?.none { it.name.endsWith(".tmp") } ?: true)
+            assertTrue(
+                FactoryWorkspaceManager.validateZipFile(
+                    exportedFile,
+                    ProductFactoryRepository.REQUIRED_DELIVERY_ZIP_ENTRIES
+                ).isSuccess
+            )
+        } finally {
+            exportedFile?.delete()
+        }
+    }
+
+    @Test
+    fun zipExportAndDeliveryRejectEmptyCorruptAndIncompleteZips() = runTest {
+        val exportsDir = File(context.filesDir, "exports")
+        val exporter = BackupExporter(context)
+
+        // Direct BackupExporter guards: empty, non-ZIP, truncated, and missing required entries
+        assertTrue(runCatching { exporter.exportZipBytes("empty_case.zip", ByteArray(0)) }.isFailure)
+        assertTrue(runCatching { exporter.exportZipBytes("corrupt_case.zip", "NOT_A_ZIP_ARCHIVE".toByteArray()) }.isFailure)
+
+        val incompleteZipBytes = ByteArrayOutputStream().apply {
+            ZipOutputStream(this).use { zos ->
+                zos.putNextEntry(ZipEntry("index.html"))
+                zos.write("<html></html>".toByteArray())
+                zos.closeEntry()
+            }
+        }.toByteArray()
+        assertTrue(
+            runCatching {
+                exporter.exportZipBytes(
+                    desiredFileName = "incomplete_case.zip",
+                    zipBytes = incompleteZipBytes,
+                    requiredEntries = ProductFactoryRepository.REQUIRED_DELIVERY_ZIP_ENTRIES
+                )
+            }.isFailure
+        )
+        assertTrue(
+            exportsDir.listFiles()?.none {
+                it.name.contains("empty_case") || it.name.contains("corrupt_case") || it.name.contains("incomplete_case")
+            } ?: true
+        )
+
+        // End-to-end ProductFactoryRepository check when exporter returns a non-existent/content URI path
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val prompt = extractUserPrompt(jsonBody)
+                return when {
+                    prompt.contains("===FILE: index.html===") ->
+                        Result.success(aiTextResponse(validGeneratedCodePayload(), tokens = 100))
+                    else ->
+                        Result.success(aiTextResponse("Add, edit, complete, delete tasks locally.", tokens = 25))
+                }
+            }
+        }
+        val fakeContentExporter = object : BackupExporter(context) {
+            override fun exportZipBytes(
+                desiredFileName: String,
+                zipBytes: ByteArray,
+                requiredEntries: Set<String>
+            ): ExportedFileResult = ExportedFileResult(
+                fileName = desiredFileName,
+                absolutePath = "content://media/external/downloads/9999",
+                format = "ZIP",
+                sizeBytes = zipBytes.size.toLong(),
+                savedToDownloads = true
+            )
+        }
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(name = "ContentUriRejectApp", description = "Test", requirements = "Add, delete tasks locally")
+            )
+            val factoryRepo = ProductFactoryRepository(
+                db,
+                aiRepo,
+                fakeContentExporter,
+                FactoryWorkspaceManager(File(tempRoot, "workspaces")),
+                FactoryRunStore(File(tempRoot, "runs"))
+            )
+            val failedRun = factoryRepo.startOrResumeRun(projectId)
+            assertEquals(FactoryRunStatus.FAILED, failedRun.status)
+            assertEquals(
+                StageStatus.FAILED,
+                failedRun.stages.first { it.stage == FactoryStage.ZIP_AND_DOCUMENTATION_DELIVERY }.status
+            )
+            assertTrue(failedRun.zipDeliverablePath.isBlank())
+            assertEquals(ProjectStatus.ON_HOLD, db.projectDao().getProjectById(projectId)!!.status)
+            assertTrue(db.deliverableDao().observeDeliverables().first().none { it.projectId == projectId && it.format == "ZIP" })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun deliveryFailsCleanlyOnExportFailureAndBlockedDestinationDirectory() = runTest {
+        // 1. Blocked destination directory (a regular file occupying filesDir/exports)
+        val exportsFile = File(context.filesDir, "exports")
+        exportsFile.deleteRecursively()
+        exportsFile.writeText("blocking-file")
+        try {
+            val blockedExporter = BackupExporter(context)
+            assertTrue(runCatching { blockedExporter.exportZipBytes("blocked.zip", byteArrayOf(1, 2, 3)) }.isFailure)
+        } finally {
+            exportsFile.deleteRecursively()
+        }
+
+        // 2. Exporter exception during Stage 17 -> FAILED run, ON_HOLD project, zero Room deliverables
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val prompt = extractUserPrompt(jsonBody)
+                return when {
+                    prompt.contains("===FILE: index.html===") ->
+                        Result.success(aiTextResponse(validGeneratedCodePayload(), tokens = 100))
+                    else ->
+                        Result.success(aiTextResponse("Add, edit, complete, delete tasks locally.", tokens = 25))
+                }
+            }
+        }
+        val throwingExporter = object : BackupExporter(context) {
+            override fun exportZipBytes(
+                desiredFileName: String,
+                zipBytes: ByteArray,
+                requiredEntries: Set<String>
+            ): ExportedFileResult {
+                throw IllegalStateException("Simulated disk write failure")
+            }
+        }
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(name = "ExportFailApp", description = "Test", requirements = "Add, delete tasks locally")
+            )
+            val factoryRepo = ProductFactoryRepository(
+                db,
+                aiRepo,
+                throwingExporter,
+                FactoryWorkspaceManager(File(tempRoot, "workspaces")),
+                FactoryRunStore(File(tempRoot, "runs"))
+            )
+            val failedRun = factoryRepo.startOrResumeRun(projectId)
+            assertEquals(FactoryRunStatus.FAILED, failedRun.status)
+            assertEquals(
+                StageStatus.FAILED,
+                failedRun.stages.first { it.stage == FactoryStage.ZIP_AND_DOCUMENTATION_DELIVERY }.status
+            )
+            assertTrue(failedRun.lastErrorSummary.contains("Simulated disk write failure"))
+            assertTrue(failedRun.zipDeliverablePath.isBlank())
+            assertEquals(0L, failedRun.zipSizeBytes)
+            assertEquals(ProjectStatus.ON_HOLD, db.projectDao().getProjectById(projectId)!!.status)
+            assertTrue(db.deliverableDao().observeDeliverables().first().none { it.projectId == projectId && it.format == "ZIP" })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun zipPathMatchesRoomDeliverableSurvivesWorkspaceCleanupAndWorksAfterResume() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> =
+                Result.success(aiTextResponse("unused", tokens = 10))
+        }
+
+        var exportedZipToDelete: File? = null
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(name = "ResumeZipApp", description = "Task app", requirements = "Add, delete tasks locally")
+            )
+            val workspaceManager = FactoryWorkspaceManager(File(tempRoot, "workspaces"))
+            val runStore = FactoryRunStore(File(tempRoot, "runs"))
+            val wsDir = workspaceManager.workspaceDirForProject(projectId, "ResumeZipApp")
+
+            workspaceManager.writeWorkspaceFile(wsDir, "index.html", "<!DOCTYPE html><html><body><h1>Resume</h1></body></html>").getOrThrow()
+            workspaceManager.writeWorkspaceFile(wsDir, "app.js", "console.log('ready');").getOrThrow()
+            workspaceManager.writeWorkspaceFile(wsDir, "storage.js", "function loadTasks(){return [];}").getOrThrow()
+            workspaceManager.writeWorkspaceFile(wsDir, "docs/README.md", "# ResumeZipApp").getOrThrow()
+            workspaceManager.writeWorkspaceFile(wsDir, "docs/USER_GUIDE.md", "# User Guide").getOrThrow()
+            workspaceManager.writeWorkspaceFile(wsDir, "docs/BUILD_TEST_REPORT.md", "# Build Report").getOrThrow()
+
+            val interruptedRun = FactoryProjectRun(
+                runId = "resume_zip_run",
+                projectId = projectId,
+                projectName = "ResumeZipApp",
+                founderCommand = "Build ResumeZipApp",
+                status = FactoryRunStatus.INTERRUPTED,
+                currentStageIndex = FactoryStage.ZIP_AND_DOCUMENTATION_DELIVERY.order - 1,
+                workspaceDirPath = wsDir.absolutePath,
+                artifacts = workspaceManager.listWorkspaceFiles(wsDir)
+            )
+            runStore.saveRun(interruptedRun)
+
+            val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), workspaceManager, runStore)
+            val resumedRun = factoryRepo.startOrResumeRun(projectId, resumeIfPausedOrInterrupted = true)
+
+            assertEquals(FactoryRunStatus.COMPLETED, resumedRun.status)
+            val zipFile = File(resumedRun.zipDeliverablePath)
+            exportedZipToDelete = zipFile
+            assertFalse(resumedRun.zipDeliverablePath.startsWith("content://"))
+            assertTrue(zipFile.exists() && zipFile.isFile)
+            assertEquals(zipFile.length(), resumedRun.zipSizeBytes)
+
+            val zipDeliverables = db.deliverableDao().observeDeliverables().first()
+                .filter { it.projectId == projectId && it.format == "ZIP" }
+            assertEquals(1, zipDeliverables.size)
+            assertEquals(resumedRun.zipDeliverablePath, zipDeliverables.first().filePath)
+            assertEquals(resumedRun.zipFileName, zipDeliverables.first().fileName)
+            assertEquals(zipFile.length(), zipDeliverables.first().sizeBytes)
+
+            // Deleting temporary workspace must keep the delivered physical ZIP intact & valid
+            workspaceManager.deleteWorkspaceForProject(projectId)
+            assertFalse(wsDir.exists())
+            assertTrue(zipFile.exists())
+            assertTrue(
+                workspaceManager.validatePhysicalZipFile(
+                    zipFile,
+                    ProductFactoryRepository.REQUIRED_DELIVERY_ZIP_ENTRIES
+                ).isSuccess
+            )
+        } finally {
+            exportedZipToDelete?.delete()
+            db.close()
+        }
     }
 }

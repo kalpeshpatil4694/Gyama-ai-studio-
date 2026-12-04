@@ -157,7 +157,54 @@ class FactoryWorkspaceManager(
         baos.toByteArray()
     }
 
+    fun validatePhysicalZipFile(
+        zipFile: File,
+        requiredEntries: Set<String> = emptySet()
+    ): Result<Set<String>> = validateZipFile(zipFile, requiredEntries)
+
     companion object {
+        fun validateZipFile(
+            zipFile: File,
+            requiredEntries: Set<String> = emptySet()
+        ): Result<Set<String>> = runCatching {
+            if (!zipFile.exists() || !zipFile.isFile) {
+                throw IllegalStateException("ZIP deliverable file does not exist at ${zipFile.absolutePath}")
+            }
+            if (zipFile.length() <= 0L) {
+                throw IllegalStateException("ZIP deliverable file is empty (0 bytes): ${zipFile.absolutePath}")
+            }
+
+            val foundEntries = linkedSetOf<String>()
+            val buffer = ByteArray(8192)
+            java.util.zip.ZipInputStream(java.io.BufferedInputStream(java.io.FileInputStream(zipFile))).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    val name = entry.name.replace('\\', '/')
+                    if (name.isBlank() || name.startsWith("/") || name.split('/').any { it == ".." }) {
+                        throw SecurityException("Unsafe ZIP entry path detected: ${entry.name}")
+                    }
+                    if (!entry.isDirectory) {
+                        while (zis.read(buffer) != -1) {
+                            // Stream entry completely to catch truncated/corrupt compressed data
+                        }
+                        foundEntries += name
+                    }
+                    zis.closeEntry()
+                    entry = zis.nextEntry
+                }
+            }
+
+            if (foundEntries.isEmpty()) {
+                throw IllegalStateException("ZIP archive is empty or corrupt (no valid entries): ${zipFile.absolutePath}")
+            }
+
+            val missing = requiredEntries.filter { it !in foundEntries }
+            if (missing.isNotEmpty()) {
+                throw IllegalStateException("ZIP archive missing required deliverable entries: ${missing.joinToString(", ")}")
+            }
+            foundEntries
+        }
+
         fun categorizeFile(path: String): String {
             val lower = path.lowercase()
             return when {

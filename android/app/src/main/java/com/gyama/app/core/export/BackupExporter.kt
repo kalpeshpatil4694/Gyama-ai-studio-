@@ -6,11 +6,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.gyama.app.core.factory.FactoryWorkspaceManager
 import com.gyama.app.data.local.entity.ProjectEntity
 import com.gyama.app.data.local.entity.TaskEntity
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -20,7 +22,8 @@ data class ExportedFileResult(
     val absolutePath: String,
     val format: String,
     val sizeBytes: Long,
-    val savedToDownloads: Boolean = false
+    val savedToDownloads: Boolean = false,
+    val publicDownloadsUri: String? = null
 )
 
 /**
@@ -85,11 +88,17 @@ object BackupJsonBuilder {
  * via MediaStore with zero storage permissions required, falling back cleanly to
  * FileProvider-backed app-private storage on API 26-28 or if MediaStore is unavailable.
  */
-class BackupExporter(private val context: Context) {
+open class BackupExporter(private val context: Context) {
 
     private fun exportsDir(): File {
         val dir = File(context.filesDir, "exports")
-        if (!dir.exists()) dir.mkdirs()
+        if (dir.exists()) {
+            if (!dir.isDirectory) {
+                throw IllegalStateException("Export destination is not a directory: ${dir.absolutePath}")
+            }
+        } else if (!dir.mkdirs()) {
+            throw IllegalStateException("Failed to create export directory: ${dir.absolutePath}")
+        }
         return dir
     }
 
@@ -146,18 +155,69 @@ class BackupExporter(private val context: Context) {
         )
     }
 
-    fun exportZipBytes(
+    open fun exportZipBytes(
         desiredFileName: String,
-        zipBytes: ByteArray
+        zipBytes: ByteArray,
+        requiredEntries: Set<String> = emptySet()
     ): ExportedFileResult {
+        if (zipBytes.isEmpty()) {
+            throw IllegalStateException("Cannot export empty ZIP payload.")
+        }
         val safeName = desiredFileName
             .replace(Regex("[^A-Za-z0-9._\\-]"), "_")
             .let { if (it.endsWith(".zip", ignoreCase = true)) it else "$it.zip" }
-        return writeBytesToDownloadsOrAppStorage(
-            desiredFileName = safeName,
-            mimeType = "application/zip",
+
+        val dir = exportsDir()
+        val safeTarget = uniqueFile(dir, safeName)
+        safeTarget.parentFile?.let { parent ->
+            if (!parent.exists() && !parent.mkdirs()) {
+                throw IllegalStateException("Failed to create ZIP parent directory: ${parent.absolutePath}")
+            }
+        }
+
+        val tmpTarget = File(dir, ".${safeTarget.name}.${System.nanoTime()}.tmp")
+        try {
+            FileOutputStream(tmpTarget).use { fos ->
+                fos.write(zipBytes)
+                fos.flush()
+                runCatching { fos.fd.sync() }
+            }
+            if (!tmpTarget.exists() || tmpTarget.length() != zipBytes.size.toLong()) {
+                throw IllegalStateException("Incomplete ZIP write to temporary file: ${tmpTarget.absolutePath}")
+            }
+            if (!tmpTarget.renameTo(safeTarget)) {
+                safeTarget.outputStream().use { out ->
+                    tmpTarget.inputStream().use { inp -> inp.copyTo(out) }
+                    out.flush()
+                }
+                tmpTarget.delete()
+            }
+        } catch (ex: Exception) {
+            runCatching { tmpTarget.delete() }
+            runCatching { safeTarget.delete() }
+            throw ex
+        }
+
+        // Verify physical ZIP exists on disk, is non-empty, uncorrupted, and contains all required entries
+        FactoryWorkspaceManager.validateZipFile(safeTarget, requiredEntries).getOrElse { ex ->
+            runCatching { safeTarget.delete() }
+            throw ex
+        }
+
+        // Also mirror cleanly to Downloads/GYAMA on Android 10+ while returning the verified physical file path
+        val downloadsResult = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            saveToMediaStoreDownloads(safeTarget.name, "application/zip", "ZIP", zipBytes)
+        } else {
+            null
+        }
+
+        return ExportedFileResult(
+            fileName = safeTarget.name,
+            absolutePath = safeTarget.absolutePath,
             format = "ZIP",
-            bytes = zipBytes
+            sizeBytes = safeTarget.length(),
+            savedToDownloads = downloadsResult != null,
+            publicDownloadsUri = downloadsResult?.absolutePath
         )
     }
 
