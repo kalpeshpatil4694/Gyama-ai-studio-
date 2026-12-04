@@ -6,6 +6,7 @@ package com.gyama.app.core.future
  * are connected. Every implementation in v1.0 honestly reports NOT_CONNECTED.
  */
 enum class ModuleConnectionState {
+    CONNECTED,
     LOCAL_ONLY,
     NOT_CONNECTED
 }
@@ -47,7 +48,7 @@ interface KnowledgeBaseEngine { val state: ModuleConnectionState }
 interface FinalProductDelivery { val state: ModuleConnectionState }
 
 /**
- * Honest Version 1.0 offline stub registry.
+ * Honest Version 1.0 offline stub registry (kept for legacy contract verification).
  * Never fabricates AI responses, agent runs, or quota metrics.
  */
 class OfflineExpansionRegistry :
@@ -141,4 +142,97 @@ class OfflineExpansionRegistry :
             requiresExternalService = true
         )
     )
+}
+
+/**
+ * Live autonomous company module registry derived strictly from real AI provider
+ * readiness and local factory engine capabilities.
+ */
+object LiveCompanyAgentCatalog {
+    fun resolveModules(hasReadyAiProvider: Boolean): List<ExpansionModuleInfo> {
+        val aiState = if (hasReadyAiProvider) ModuleConnectionState.CONNECTED else ModuleConnectionState.NOT_CONNECTED
+        return listOf(
+            ExpansionModuleInfo(
+                id = "executive_ai",
+                nameEn = "Executive AI Orchestrator",
+                nameMr = "कार्यकारी AI प्रमुख (Executive AI)",
+                roleEn = "Drives the 17-stage lifecycle, dependency delegation, and zero-cost enforcement.",
+                roleMr = "१७-टप्प्यांची प्रक्रिया, एजंट समन्वय आणि शून्य-खर्च धोरण नियंत्रित करतो.",
+                state = aiState,
+                requiresExternalService = true
+            ),
+            ExpansionModuleInfo(
+                id = "product_agent",
+                nameEn = "Product & Docs Agent",
+                nameMr = "उत्पादन व दस्तऐवज एजंट",
+                roleEn = "Parses requirements, defines file blueprints, and writes README/User Guide/Reports.",
+                roleMr = "आवश्यकता विश्लेषण, ब्ल्यूप्रिंट आणि दस्तऐवज तयार करतो.",
+                state = aiState,
+                requiresExternalService = true
+            ),
+            ExpansionModuleInfo(
+                id = "research_agent",
+                nameEn = "Research & Knowledge Agent",
+                nameMr = "संशोधन व ज्ञानभांडार एजंट",
+                roleEn = "Queries local OperationalKnowledge to reuse verified fixes and avoid failed approaches.",
+                roleMr = "जुने यशस्वी उपाय व टाळावयाच्या त्रुटी स्थानिक डेटाबेसमधून तपासतो.",
+                state = ModuleConnectionState.LOCAL_ONLY,
+                requiresExternalService = false
+            ),
+            ExpansionModuleInfo(
+                id = "planning_agent",
+                nameEn = "Planning Agent",
+                nameMr = "नियोजन एजंट",
+                roleEn = "Generates structured milestone tasks directly inside Room SQLite.",
+                roleMr = "Room डेटाबेसमध्ये प्रोजेक्ट कार्यांची यादी तयार करतो.",
+                state = ModuleConnectionState.LOCAL_ONLY,
+                requiresExternalService = false
+            ),
+            ExpansionModuleInfo(
+                id = "frontend_agent",
+                nameEn = "Frontend Engineering Agent",
+                nameMr = "फ्रंटएंड एजंट (HTML/CSS/UI)",
+                roleEn = "Builds responsive UI files and repairs frontend/DOM diagnostics.",
+                roleMr = "UI फाईल्स आणि DOM जोडणी तयार व दुरुस्त करतो.",
+                state = aiState,
+                requiresExternalService = true
+            ),
+            ExpansionModuleInfo(
+                id = "backend_agent",
+                nameEn = "Backend / Logic Agent",
+                nameMr = "बॅकएंड / लॉजिक एजंट",
+                roleEn = "Implements validation, CRUD handlers, error handling, and build verification.",
+                roleMr = "बिझनेस लॉजिक, इनपुट पडताळणी आणि बिल्ड तपासणी करतो.",
+                state = aiState,
+                requiresExternalService = true
+            ),
+            ExpansionModuleInfo(
+                id = "database_agent",
+                nameEn = "Database & Storage Agent",
+                nameMr = "डेटाबेस व स्टोरेज एजंट",
+                roleEn = "Creates local persistence layer and writes sandboxed workspace files.",
+                roleMr = "लोकल स्टोरेज लेयर आणि सुरक्षित फाईल्स जतन करतो.",
+                state = aiState,
+                requiresExternalService = true
+            ),
+            ExpansionModuleInfo(
+                id = "qa_agent",
+                nameEn = "QA Build, Test & Retest Agent",
+                nameMr = "गुणवत्ता व चाचणी एजंट (QA)",
+                roleEn = "Executes real disk-backed HTML/CSS/JS syntax, DOM, CRUD, and retest verification.",
+                roleMr = "प्रत्यक्ष फाईल्सवर बिल्ड, चाचण्या व पुनःचाचणी चालवतो.",
+                state = ModuleConnectionState.LOCAL_ONLY,
+                requiresExternalService = false
+            ),
+            ExpansionModuleInfo(
+                id = "security_agent",
+                nameEn = "Security & ZIP Delivery Agent",
+                nameMr = "सुरक्षा व ZIP वितरण एजंट",
+                roleEn = "Scans for secret leaks, XSS, unsafe eval, path traversal, and builds verified ZIP packages.",
+                roleMr = "गोपनीय की, XSS धोके तपासून सुरक्षित ZIP पॅकेज तयार करतो.",
+                state = ModuleConnectionState.LOCAL_ONLY,
+                requiresExternalService = false
+            )
+        )
+    }
 }

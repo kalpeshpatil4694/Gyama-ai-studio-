@@ -18,6 +18,7 @@ object FileShareHelper {
     fun mimeTypeForFormat(format: String): String = when (format.uppercase()) {
         "MARKDOWN", "MD" -> "text/markdown"
         "JSON" -> "application/json"
+        "ZIP" -> "application/zip"
         else -> "text/plain"
     }
 

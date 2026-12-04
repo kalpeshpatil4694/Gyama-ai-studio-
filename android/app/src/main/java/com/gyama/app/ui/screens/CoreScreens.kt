@@ -22,13 +22,17 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -66,7 +70,12 @@ import com.gyama.app.core.domain.ProjectProgressCalculator
 import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
 import com.gyama.app.core.export.FileShareHelper
+import com.gyama.app.core.factory.FactoryProjectRun
+import com.gyama.app.core.factory.FactoryRunStatus
+import com.gyama.app.core.factory.StageStatus
+import com.gyama.app.core.factory.TargetRuntimePlatform
 import com.gyama.app.core.localization.AppStrings
+import com.gyama.app.data.local.entity.DeliverableFileEntity
 import com.gyama.app.data.local.entity.ProjectEntity
 import com.gyama.app.data.repository.ProjectWithStats
 import com.gyama.app.ui.viewmodel.AiProviderUiState
@@ -134,15 +143,19 @@ fun SplashScreen(
     }
 }
 
-// 2. FOUNDER DASHBOARD
+// 2. FOUNDER DASHBOARD (LIVE FACTORY, AGENTS, AI QUOTA & DELIVERABLES)
 @Composable
 fun FounderDashboardScreen(
     state: GyamaUiState,
+    aiState: AiProviderUiState = AiProviderUiState(),
     onNewProject: () -> Unit,
     onOpenProjects: () -> Unit,
     onOpenProjectDetail: (Long) -> Unit,
     onOpenAssistant: () -> Unit,
-    onOpenFiles: () -> Unit
+    onOpenFiles: () -> Unit,
+    onOpenAgents: () -> Unit = {},
+    onOpenAiProviders: () -> Unit = {},
+    onReportFileError: (String) -> Unit = {}
 ) {
     val lang = state.settings.language
     if (state.isLoading) {
@@ -152,9 +165,14 @@ fun FounderDashboardScreen(
         return
     }
 
+    val context = LocalContext.current
     val allTasks = state.projects.flatMap { it.tasks }
     val completedTasks = allTasks.count { it.status == TaskStatus.DONE }
     val overallPercent = ProjectProgressCalculator.calculateCompletionPercent(allTasks.map { it.status })
+    val factorySummary = state.factoryDashboard
+    val zipDeliverables = remember(state.deliverables) {
+        state.deliverables.filter { it.format.equals("ZIP", ignoreCase = true) }.take(3)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -169,7 +187,7 @@ fun FounderDashboardScreen(
                     color = MaterialTheme.colorScheme.onBackground
                 )
                 Text(
-                    text = "${AppStrings.get(lang, "dashboard_sub")}  ·  ${AppStrings.get(lang, "label_local_only")}",
+                    text = "${AppStrings.get(lang, "dashboard_sub")}  ·  ${aiState.readyProviders.size} AI READY · ₹0 GUARD",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -212,6 +230,167 @@ fun FounderDashboardScreen(
             }
         }
 
+        // Live Factory & Agent Telemetry Section
+        item {
+            Text(
+                text = AppStrings.get(lang, "dashboard_factory_live_header"),
+                style = MaterialTheme.typography.titleMedium
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                MetricTile(
+                    label = AppStrings.get(lang, "metric_factory_runs"),
+                    value = "${factorySummary.activeRuns}/${factorySummary.completedRuns}",
+                    modifier = Modifier.weight(1f)
+                )
+                MetricTile(
+                    label = AppStrings.get(lang, "metric_factory_builds"),
+                    value = "${factorySummary.passedBuilds}/${factorySummary.passedBuilds + factorySummary.failedBuilds}",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                MetricTile(
+                    label = AppStrings.get(lang, "metric_factory_tests"),
+                    value = factorySummary.passedTestSuites.toString(),
+                    modifier = Modifier.weight(1f)
+                )
+                MetricTile(
+                    label = AppStrings.get(lang, "metric_factory_recoveries"),
+                    value = "${factorySummary.verifiedFixesCount}/${factorySummary.totalRecoveryAttempts}",
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                MetricTile(
+                    label = AppStrings.get(lang, "metric_factory_agents"),
+                    value = "${factorySummary.activeAgentCount} / ${factorySummary.completedAgentTasks}",
+                    modifier = Modifier.weight(1f)
+                )
+                MetricTile(
+                    label = AppStrings.get(lang, "metric_factory_zips"),
+                    value = factorySummary.zipDeliverablesCount.toString(),
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            if (factorySummary.totalExecutionTimeMs > 0L || factorySummary.pausedQuotaRuns > 0 || factorySummary.failedRuns > 0) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "${AppStrings.get(lang, "metric_factory_exec_time")}: ${factorySummary.totalExecutionTimeMs / 1000}s" +
+                        (if (factorySummary.pausedQuotaRuns > 0) " · Quota Paused: ${factorySummary.pausedQuotaRuns}" else "") +
+                        (if (factorySummary.interruptedRuns > 0) " · Interrupted: ${factorySummary.interruptedRuns}" else "") +
+                        (if (factorySummary.failedRuns > 0) " · Failed: ${factorySummary.failedRuns}" else ""),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Live AI Providers, Quota & Zero-Cost Guard Card
+        item {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = AppStrings.get(lang, "dashboard_ai_guard_header"),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onOpenAiProviders) {
+                            Text(AppStrings.get(lang, "nav_ai_providers"))
+                        }
+                    }
+                    Text(
+                        text = "${AppStrings.get(lang, "ai_ready_providers")}: ${aiState.readyProviders.size}  ·  ${AppStrings.get(lang, "ai_working_pass_label")}: ${aiState.totalWorkingModelsCount}",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        text = "${AppStrings.get(lang, "quota_requests_est")}: ${aiState.totalRequestEstimate}  ·  ${AppStrings.get(lang, "quota_tokens_rep")}: ${aiState.totalTokensReported}  ·  ${AppStrings.get(lang, "ai_verified_free_badge")}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        if (zipDeliverables.isNotEmpty()) {
+            item {
+                Text(
+                    text = AppStrings.get(lang, "dashboard_recent_zips"),
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Spacer(Modifier.height(6.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    zipDeliverables.forEach { file ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = file.fileName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "${file.sizeBytes} B · ${if (file.filePath.startsWith("content://")) AppStrings.get(lang, "saved_in_downloads") else AppStrings.get(lang, "label_local_only")}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                IconButton(onClick = {
+                                    val res = FileShareHelper.openFile(context, file, AppStrings.get(lang, "open_chooser_title"))
+                                    if (res.isFailure) {
+                                        onReportFileError(
+                                            if (res.exceptionOrNull()?.message == "file_missing_error") "file_missing_error" else "open_failed_no_app"
+                                        )
+                                    }
+                                }) {
+                                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = AppStrings.get(lang, "open_file"), tint = MaterialTheme.colorScheme.primary)
+                                }
+                                IconButton(onClick = {
+                                    val res = FileShareHelper.shareFile(context, file, AppStrings.get(lang, "share_chooser_title"))
+                                    if (res.isFailure) onReportFileError("file_missing_error")
+                                }) {
+                                    Icon(Icons.Default.Share, contentDescription = AppStrings.get(lang, "share_file"), tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         item {
             Text(
                 text = AppStrings.get(lang, "quick_actions"),
@@ -227,8 +406,8 @@ fun FounderDashboardScreen(
                     Spacer(Modifier.width(6.dp))
                     Text(AppStrings.get(lang, "nav_new_project"), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                OutlinedButton(onClick = onOpenFiles, modifier = Modifier.weight(1f)) {
-                    Text(AppStrings.get(lang, "nav_files"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                OutlinedButton(onClick = onOpenAgents, modifier = Modifier.weight(1f)) {
+                    Text(AppStrings.get(lang, "nav_agents"), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             Spacer(modifier = Modifier.height(8.dp))
@@ -241,6 +420,9 @@ fun FounderDashboardScreen(
                 }
                 OutlinedButton(onClick = onOpenAssistant, modifier = Modifier.weight(1f)) {
                     Text(AppStrings.get(lang, "nav_assistant"), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                OutlinedButton(onClick = onOpenFiles, modifier = Modifier.weight(1f)) {
+                    Text(AppStrings.get(lang, "nav_files"), maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -268,6 +450,7 @@ fun FounderDashboardScreen(
                 ProjectListCard(
                     item = item,
                     lang = lang,
+                    factoryRun = state.factoryRuns[item.project.id],
                     onClick = { onOpenProjectDetail(item.project.id) }
                 )
             }
@@ -727,6 +910,7 @@ fun ProjectDetailsScreen(
     projectId: Long,
     state: GyamaUiState,
     viewModel: GyamaViewModel,
+    aiState: AiProviderUiState = AiProviderUiState(),
     onDeleted: () -> Unit
 ) {
     val lang = state.settings.language
@@ -740,6 +924,11 @@ fun ProjectDetailsScreen(
 
     val context = LocalContext.current
     val exportState by viewModel.exportState.collectAsStateWithLifecycle()
+    val factoryRun = state.factoryRuns[projectId]
+    val isFactoryActive = projectId in state.activeFactoryProjectIds || factoryRun?.status == FactoryRunStatus.RUNNING
+    var selectedTargetPlatform by remember(projectId) {
+        mutableStateOf(factoryRun?.targetPlatform ?: TargetRuntimePlatform.PORTABLE_WEB_APP)
+    }
     LaunchedEffect(projectId) {
         viewModel.clearExportState()
     }
@@ -913,6 +1102,34 @@ fun ProjectDetailsScreen(
             }
         }
 
+        // Autonomous 17-Stage Product Factory Card
+        item {
+            AutonomousFactoryProjectCard(
+                projectId = projectId,
+                lang = lang,
+                hasReadyAi = aiState.readyProviders.isNotEmpty(),
+                isActive = isFactoryActive,
+                selectedPlatform = selectedTargetPlatform,
+                onSelectPlatform = { selectedTargetPlatform = it },
+                run = factoryRun,
+                onStart = { viewModel.startAutonomousFactory(projectId, selectedTargetPlatform, resume = false) },
+                onResume = { viewModel.resumeAutonomousFactory(projectId) },
+                onCancel = { viewModel.cancelAutonomousFactory(projectId) },
+                onOpenZip = { zipDeliverable ->
+                    val res = FileShareHelper.openFile(context, zipDeliverable, AppStrings.get(lang, "open_chooser_title"))
+                    if (res.isFailure) {
+                        viewModel.reportFileActionError(
+                            if (res.exceptionOrNull()?.message == "file_missing_error") "file_missing_error" else "open_failed_no_app"
+                        )
+                    }
+                },
+                onShareZip = { zipDeliverable ->
+                    val res = FileShareHelper.shareFile(context, zipDeliverable, AppStrings.get(lang, "share_chooser_title"))
+                    if (res.isFailure) viewModel.reportFileActionError("file_missing_error")
+                }
+            )
+        }
+
         item {
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
             Spacer(Modifier.height(6.dp))
@@ -1033,6 +1250,7 @@ internal fun MetricTile(label: String, value: String, modifier: Modifier = Modif
 internal fun ProjectListCard(
     item: ProjectWithStats,
     lang: AppLanguage,
+    factoryRun: FactoryProjectRun? = null,
     onClick: () -> Unit,
     onDeleteRequest: (() -> Unit)? = null
 ) {
@@ -1069,6 +1287,13 @@ internal fun ProjectListCard(
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            if (factoryRun != null) {
+                Text(
+                    text = "Factory: ${factoryRunStatusLabel(lang, factoryRun.status)} (${factoryRun.stages.count { it.status == StageStatus.COMPLETED || it.status == StageStatus.SKIPPED }}/${factoryRun.stages.size})",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (factoryRun.status == FactoryRunStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                )
+            }
             if (item.project.description.isNotBlank()) {
                 Text(
                     text = item.project.description,
@@ -1082,6 +1307,380 @@ internal fun ProjectListCard(
                 progress = { item.completionPercent / 100f },
                 modifier = Modifier.fillMaxWidth().height(4.dp)
             )
+        }
+    }
+}
+
+internal fun factoryRunStatusLabel(lang: AppLanguage, status: FactoryRunStatus): String = when (status) {
+    FactoryRunStatus.QUEUED -> AppStrings.get(lang, "factory_status_queued")
+    FactoryRunStatus.RUNNING -> AppStrings.get(lang, "factory_status_running")
+    FactoryRunStatus.PAUSED_QUOTA -> AppStrings.get(lang, "factory_status_paused_quota")
+    FactoryRunStatus.INTERRUPTED -> AppStrings.get(lang, "factory_status_interrupted")
+    FactoryRunStatus.COMPLETED -> AppStrings.get(lang, "factory_status_completed")
+    FactoryRunStatus.FAILED -> AppStrings.get(lang, "factory_status_failed")
+    FactoryRunStatus.CANCELLED -> AppStrings.get(lang, "factory_status_cancelled")
+}
+
+@Composable
+private fun AutonomousFactoryProjectCard(
+    projectId: Long,
+    lang: AppLanguage,
+    hasReadyAi: Boolean,
+    isActive: Boolean,
+    selectedPlatform: TargetRuntimePlatform,
+    onSelectPlatform: (TargetRuntimePlatform) -> Unit,
+    run: FactoryProjectRun?,
+    onStart: () -> Unit,
+    onResume: () -> Unit,
+    onCancel: () -> Unit,
+    onOpenZip: (DeliverableFileEntity) -> Unit,
+    onShareZip: (DeliverableFileEntity) -> Unit
+) {
+    var showAllStages by remember(projectId) { mutableStateOf(false) }
+    var showArtifacts by remember(projectId) { mutableStateOf(false) }
+    val isResumable = run != null && (run.status == FactoryRunStatus.PAUSED_QUOTA || run.status == FactoryRunStatus.INTERRUPTED)
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = AppStrings.get(lang, "factory_section_title"),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = AppStrings.get(lang, "factory_section_sub"),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            // Target runtime selector
+            Text(
+                text = AppStrings.get(lang, "factory_platform_label"),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    FilterChip(
+                        selected = selectedPlatform == TargetRuntimePlatform.PORTABLE_WEB_APP,
+                        onClick = { if (!isActive) onSelectPlatform(TargetRuntimePlatform.PORTABLE_WEB_APP) },
+                        label = { Text(AppStrings.get(lang, "factory_platform_web")) }
+                    )
+                }
+                item {
+                    FilterChip(
+                        selected = selectedPlatform == TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION,
+                        onClick = { if (!isActive) onSelectPlatform(TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION) },
+                        label = { Text(AppStrings.get(lang, "factory_platform_android_blueprint")) }
+                    )
+                }
+            }
+
+            if (!hasReadyAi && !isActive) {
+                Text(
+                    text = AppStrings.get(lang, "factory_no_ai_warning"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+
+            // Action controls
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (isActive) {
+                    Button(onClick = {}, enabled = false, modifier = Modifier.weight(1f)) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(AppStrings.get(lang, "factory_status_running"))
+                    }
+                    OutlinedButton(onClick = onCancel) {
+                        Text(AppStrings.get(lang, "factory_cancel_btn"))
+                    }
+                } else if (isResumable) {
+                    Button(
+                        onClick = onResume,
+                        enabled = hasReadyAi,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(AppStrings.get(lang, "factory_resume_btn"))
+                    }
+                    OutlinedButton(onClick = onCancel) {
+                        Text(AppStrings.get(lang, "factory_cancel_btn"))
+                    }
+                } else {
+                    Button(
+                        onClick = onStart,
+                        enabled = hasReadyAi,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (run != null) AppStrings.get(lang, "factory_rerun_btn")
+                            else AppStrings.get(lang, "factory_start_btn")
+                        )
+                    }
+                }
+            }
+
+            if (run != null) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+
+                val finishedStages = run.stages.count { it.status == StageStatus.COMPLETED || it.status == StageStatus.SKIPPED }
+                Text(
+                    text = "${factoryRunStatusLabel(lang, run.status)} · $finishedStages/${run.stages.size} · ${run.totalDurationMs / 1000}s · ${run.totalTokensUsed} tok",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (run.status == FactoryRunStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                )
+                if (run.usedAiProviderName.isNotBlank()) {
+                    Text(
+                        text = "${run.usedAiProviderName} · ${run.usedAiModelId} · Est. $${"%.4f".format(run.estimatedCostUsd)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (run.lastErrorSummary.isNotBlank() && run.status != FactoryRunStatus.COMPLETED) {
+                    Text(
+                        text = run.lastErrorSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+
+                // ZIP Artifact open/share
+                if (run.zipDeliverablePath.isNotBlank() && run.zipFileName.isNotBlank()) {
+                    val zipEntity = DeliverableFileEntity(
+                        projectId = projectId,
+                        fileName = run.zipFileName,
+                        filePath = run.zipDeliverablePath,
+                        format = "ZIP",
+                        sizeBytes = run.zipSizeBytes
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = AppStrings.get(lang, "factory_zip_ready_header"),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Text(
+                                text = "${run.zipFileName} (${run.zipSizeBytes} B)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(onClick = { onOpenZip(zipEntity) }) {
+                                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(AppStrings.get(lang, "factory_open_zip"))
+                                }
+                                OutlinedButton(onClick = { onShareZip(zipEntity) }) {
+                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(AppStrings.get(lang, "factory_share_zip"))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Build Report
+                run.buildReport?.let { build ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.background.copy(alpha = 0.4f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                Text(
+                                    text = "${AppStrings.get(lang, "factory_build_report_header")}: ${if (build.passed) "PASS" else "FAIL"}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (build.passed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                )
+                            }
+                            Text(text = build.summary, style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                text = "Toolchain: ${build.nativeToolchainStatus}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            build.diagnostics.take(3).forEach { diag ->
+                                Text(
+                                    text = "• ${diag.filePath}:${diag.lineNumber} [${diag.category}] ${diag.message}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Test Report
+                run.testReport?.let { tests ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.background.copy(alpha = 0.4f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "${AppStrings.get(lang, "factory_test_report_header")}: ${tests.passedTests}/${tests.totalTests} PASS",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (tests.passed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                            )
+                            tests.cases.forEach { tc ->
+                                Text(
+                                    text = "${if (tc.passed) "[PASS]" else "[FAIL]"} ${tc.name}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (tc.passed) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Security Report
+                run.securityReport?.let { sec ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.background.copy(alpha = 0.4f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Default.Security, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                Text(
+                                    text = "${AppStrings.get(lang, "factory_security_report_header")}: ${if (sec.passed) "PASS" else "BLOCKED"}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (sec.passed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                                )
+                            }
+                            Text(
+                                text = "Files scanned: ${sec.scannedFilesCount} · Secrets blocked: ${sec.blockedSecretsCount} · Path sandbox: ${sec.pathTraversalBlocked}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            sec.findings.take(3).forEach { f ->
+                                Text(
+                                    text = "• ${f.filePath}: ${f.category} (${f.detail})",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Recovery History
+                if (run.recoveryHistory.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "${AppStrings.get(lang, "factory_recovery_header")} (${run.recoveryHistory.size})",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        run.recoveryHistory.forEach { rec ->
+                            Text(
+                                text = "#${rec.attemptNumber} [${rec.outcome}] ${rec.errorCategory}: ${rec.appliedFixSummary}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (rec.outcome == "VERIFIED_FIX") MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+
+                // Generated Workspace Files
+                if (run.artifacts.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "${AppStrings.get(lang, "factory_artifacts_header")} (${run.artifacts.size})",
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                        TextButton(onClick = { showArtifacts = !showArtifacts }) {
+                            Text(AppStrings.get(lang, if (showArtifacts) "ai_hide_list" else "ai_show_list"))
+                        }
+                    }
+                    if (showArtifacts) {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            run.artifacts.forEach { art ->
+                                Text(
+                                    text = "• ${art.relativePath} (${art.sizeBytes} B · ${art.lineCount} lines)",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 17-Stage Execution Pipeline
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = AppStrings.get(lang, "factory_stages_header"),
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                    TextButton(onClick = { showAllStages = !showAllStages }) {
+                        Text(AppStrings.get(lang, if (showAllStages) "ai_hide_list" else "ai_show_list"))
+                    }
+                }
+                val visibleStages = if (showAllStages) {
+                    run.stages
+                } else {
+                    run.stages.filter { it.status == StageStatus.RUNNING || it.status == StageStatus.FAILED || it.status == StageStatus.PAUSED_QUOTA }
+                        .ifEmpty { run.stages.takeLast(3) }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    visibleStages.forEach { st ->
+                        val title = if (lang == AppLanguage.MARATHI) st.stage.titleMr else st.stage.titleEn
+                        val agentName = if (lang == AppLanguage.MARATHI) st.assignedAgent.titleMr else st.assignedAgent.titleEn
+                        Text(
+                            text = "${st.stage.order}. $title [${st.status.name}] · $agentName",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = when (st.status) {
+                                StageStatus.FAILED -> MaterialTheme.colorScheme.error
+                                StageStatus.COMPLETED -> MaterialTheme.colorScheme.primary
+                                StageStatus.RUNNING -> MaterialTheme.colorScheme.secondary
+                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                        val note = st.errorDetail.ifBlank { st.outputSummary }
+                        if (note.isNotBlank()) {
+                            Text(
+                                text = "   $note",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }

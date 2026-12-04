@@ -1,0 +1,583 @@
+package com.gyama.app
+
+import android.content.Context
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.gyama.app.core.ai.AiHttpClient
+import com.gyama.app.core.ai.AiHttpResponse
+import com.gyama.app.core.ai.ProviderAdapterRegistry
+import com.gyama.app.core.domain.ProjectPriority
+import com.gyama.app.core.domain.ProjectStatus
+import com.gyama.app.core.domain.TaskStatus
+import com.gyama.app.core.export.BackupExporter
+import com.gyama.app.core.factory.FactoryJsonCodec
+import com.gyama.app.core.factory.FactoryProjectRun
+import com.gyama.app.core.factory.FactoryRunStatus
+import com.gyama.app.core.factory.FactoryRunStore
+import com.gyama.app.core.factory.FactoryStage
+import com.gyama.app.core.factory.FactoryWorkspaceManager
+import com.gyama.app.core.factory.PortableWebBuildAndTestEngine
+import com.gyama.app.core.factory.StageStatus
+import com.gyama.app.core.factory.TargetRuntimePlatform
+import com.gyama.app.core.future.LiveCompanyAgentCatalog
+import com.gyama.app.core.future.ModuleConnectionState
+import com.gyama.app.core.security.ApiKeyManager
+import com.gyama.app.core.security.SecretKeyStore
+import com.gyama.app.data.local.GyamaDatabase
+import com.gyama.app.data.local.entity.ProjectEntity
+import com.gyama.app.data.repository.AiProviderRepository
+import com.gyama.app.data.repository.ProductFactoryRepository
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.File
+import java.io.FileInputStream
+import java.util.concurrent.Executor
+import java.util.zip.ZipInputStream
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class AutonomousProductFactoryTest {
+
+    private lateinit var context: Context
+    private lateinit var tempRoot: File
+
+    private class MemorySecretStore : SecretKeyStore {
+        val map = mutableMapOf<String, String>()
+        override fun isAvailable(): Boolean = true
+        override fun putSecret(keyId: String, secret: String) { map[keyId] = secret }
+        override fun getSecret(keyId: String): String? = map[keyId]
+        override fun removeSecret(keyId: String) { map.remove(keyId) }
+    }
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        tempRoot = File(context.filesDir, "factory_test_${System.nanoTime()}").apply { mkdirs() }
+    }
+
+    @After
+    fun tearDown() {
+        tempRoot.deleteRecursively()
+    }
+
+    private fun buildInMemoryDb(): GyamaDatabase {
+        val direct = Executor(Runnable::run)
+        return Room.inMemoryDatabaseBuilder(context, GyamaDatabase::class.java)
+            .allowMainThreadQueries()
+            .setQueryExecutor(direct)
+            .setTransactionExecutor(direct)
+            .build()
+    }
+
+    private suspend fun setupVerifiedFreeGroq(
+        repo: AiProviderRepository
+    ) {
+        repo.seedBuiltInCatalogIfNeeded()
+        repo.addApiKey("groq", "Test Groq Key", "gsk_factory_test_12345678", autoVerify = false).getOrThrow()
+        repo.discoverModelsForProvider("groq").getOrThrow()
+    }
+
+    private fun validGeneratedCodePayload(): String = """
+        ===FILE: index.html===
+        <!DOCTYPE html>
+        <html lang="en">
+        <head>
+          <meta charset="UTF-8" />
+          <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+          <title>TaskFlow Pro</title>
+          <link rel="stylesheet" href="styles.css" />
+        </head>
+        <body>
+          <main class="container">
+            <h1>TaskFlow Pro</h1>
+            <p id="errorBanner" class="error hidden"></p>
+            <form id="taskForm">
+              <input id="taskInput" type="text" placeholder="Enter task..." />
+              <button id="addTaskBtn" type="submit">Add Task</button>
+            </form>
+            <ul id="taskList"></ul>
+          </main>
+          <script src="storage.js"></script>
+          <script src="app.js"></script>
+        </body>
+        </html>
+        ===END_FILE===
+        ===FILE: styles.css===
+        body { font-family: sans-serif; background: #0d1117; color: #f0f6fc; margin: 0; padding: 24px; }
+        .container { max-width: 680px; margin: 0 auto; background: #161b22; padding: 20px; border-radius: 12px; }
+        .error { color: #ff7b72; font-size: 14px; }
+        .hidden { display: none; }
+        ===END_FILE===
+        ===FILE: storage.js===
+        const STORAGE_KEY = 'taskflow_items_v1';
+        function loadTasks() {
+          try {
+            const raw = localStorage.getItem(STORAGE_KEY);
+            return raw ? JSON.parse(raw) : [];
+          } catch (e) {
+            return [];
+          }
+        }
+        function saveTasks(items) {
+          localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
+        }
+        ===END_FILE===
+        ===FILE: app.js===
+        function escapeHtml(text) {
+          return String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        }
+        function showError(msg) {
+          const banner = document.getElementById('errorBanner');
+          banner.textContent = msg;
+          banner.classList.remove('hidden');
+        }
+        let tasks = loadTasks();
+        function addTaskItem(title) {
+          const clean = title.trim();
+          if (clean.length === 0) {
+            showError('Task title cannot be empty.');
+            return;
+          }
+          tasks.push({ id: Date.now(), title: clean, complete: false });
+          saveTasks(tasks);
+          renderTasks();
+        }
+        function editTaskItem(id, newTitle) {
+          const clean = newTitle.trim();
+          if (!clean) return;
+          tasks = tasks.map(t => t.id === id ? { ...t, title: clean } : t);
+          saveTasks(tasks);
+          renderTasks();
+        }
+        function toggleTaskItem(id) {
+          tasks = tasks.map(t => t.id === id ? { ...t, complete: !t.complete } : t);
+          saveTasks(tasks);
+          renderTasks();
+        }
+        function deleteTaskItem(id) {
+          tasks = tasks.filter(t => t.id !== id);
+          saveTasks(tasks);
+          renderTasks();
+        }
+        function renderTasks() {
+          const list = document.getElementById('taskList');
+          list.innerHTML = tasks.map(t => '<li>' + escapeHtml(t.title) + '</li>').join('');
+        }
+        document.getElementById('taskForm').addEventListener('submit', function(e) {
+          e.preventDefault();
+          const input = document.getElementById('taskInput');
+          addTaskItem(input.value);
+          input.value = '';
+        });
+        renderTasks();
+        ===END_FILE===
+        ===FILE: tests/tests.json===
+        {
+          "testCases": [
+            { "id": "TC1", "name": "Add valid task persists locally" },
+            { "id": "TC2", "name": "Empty task input triggers validation error" },
+            { "id": "TC3", "name": "Edit, toggle complete, and delete update storage" }
+          ]
+        }
+        ===END_FILE===
+        ===FILE: tests/run_tests.html===
+        <!DOCTYPE html>
+        <html lang="en">
+        <head><meta charset="UTF-8" /><title>TaskFlow Tests</title></head>
+        <body>
+          <h1>TaskFlow Automated Self-Tests</h1>
+          <pre id="results"></pre>
+          <script src="../storage.js"></script>
+          <script>
+            function assert(cond, msg) { if (!cond) throw new Error(msg); }
+            assert(typeof loadTasks === 'function', 'loadTasks exported');
+            document.getElementById('results').textContent = 'PASS';
+          </script>
+        </body>
+        </html>
+        ===END_FILE===
+    """.trimIndent()
+
+    private fun brokenMissingDomIdCodePayload(): String =
+        validGeneratedCodePayload().replace(
+            "document.getElementById('taskForm')",
+            "document.getElementById('missingFormId')"
+        )
+
+    private fun aiTextResponse(text: String, tokens: Int = 25): AiHttpResponse {
+        val body = JSONObject().apply {
+            put("choices", org.json.JSONArray().put(
+                JSONObject().put("message", JSONObject().put("content", text))
+            ))
+            put("usage", JSONObject()
+                .put("prompt_tokens", 10)
+                .put("completion_tokens", tokens - 10)
+                .put("total_tokens", tokens)
+            )
+        }.toString()
+        return AiHttpResponse(200, body)
+    }
+
+    @Test
+    fun full17StageAutonomousRunProducesVerifiedWorkspaceZipDocsAndCompletedRoomState() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val prompt = JSONObject(jsonBody).getJSONArray("messages").getJSONObject(0).getString("content")
+                return when {
+                    prompt.contains("===FILE: index.html===") ->
+                        Result.success(aiTextResponse(validGeneratedCodePayload(), tokens = 120))
+                    prompt.contains("Technical Architect") ->
+                        Result.success(aiTextResponse("DOM IDs: taskForm, taskInput, addTaskBtn, taskList, errorBanner.", tokens = 40))
+                    else ->
+                        Result.success(aiTextResponse("Features: add, edit, complete, delete tasks with local persistence.", tokens = 30))
+                }
+            }
+        }
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(
+                    name = "TaskFlow Pro",
+                    description = "Offline task manager web app",
+                    requirements = "Add, edit, complete, delete tasks with local storage",
+                    priority = ProjectPriority.HIGH
+                )
+            )
+
+            val workspaceManager = FactoryWorkspaceManager(File(tempRoot, "workspaces"))
+            val runStore = FactoryRunStore(File(tempRoot, "runs"))
+            val exporter = BackupExporter(context)
+            val factoryRepo = ProductFactoryRepository(db, aiRepo, exporter, workspaceManager, runStore)
+
+            val completedRun = factoryRepo.startOrResumeRun(
+                projectId = projectId,
+                targetPlatform = TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION
+            )
+
+            assertEquals(FactoryRunStatus.COMPLETED, completedRun.status)
+            assertNotNull(completedRun.buildReport)
+            assertTrue(completedRun.buildReport!!.passed)
+            assertTrue(completedRun.buildReport!!.nativeToolchainStatus.contains("EXTERNAL_TOOLCHAIN_REQUIRED_ON_ANDROID"))
+            assertNotNull(completedRun.testReport)
+            assertTrue(completedRun.testReport!!.passed)
+            assertEquals(8, completedRun.testReport!!.totalTests)
+            assertEquals(8, completedRun.testReport!!.passedTests)
+            assertNotNull(completedRun.securityReport)
+            assertTrue(completedRun.securityReport!!.passed)
+            assertEquals(0, completedRun.securityReport!!.blockedSecretsCount)
+            assertTrue(completedRun.securityReport!!.pathTraversalBlocked)
+            assertEquals(0.0, completedRun.estimatedCostUsd, 0.0001)
+
+            // Verify all 17 stages either COMPLETED or SKIPPED (no PENDING/FAILED)
+            assertEquals(17, completedRun.stages.size)
+            assertTrue(completedRun.stages.none { it.status == StageStatus.PENDING || it.status == StageStatus.FAILED })
+
+            // Verify real ZIP created & contains code + documentation
+            val zipFile = File(completedRun.zipDeliverablePath)
+            assertTrue(zipFile.exists())
+            assertTrue(completedRun.zipSizeBytes > 0L)
+            val zipEntries = mutableSetOf<String>()
+            ZipInputStream(FileInputStream(zipFile)).use { zis ->
+                var entry = zis.nextEntry
+                while (entry != null) {
+                    zipEntries += entry.name
+                    entry = zis.nextEntry
+                }
+            }
+            assertTrue(zipEntries.contains("index.html"))
+            assertTrue(zipEntries.contains("app.js"))
+            assertTrue(zipEntries.contains("storage.js"))
+            assertTrue(zipEntries.contains("docs/README.md"))
+            assertTrue(zipEntries.contains("docs/USER_GUIDE.md"))
+            assertTrue(zipEntries.contains("docs/BUILD_TEST_REPORT.md"))
+
+            // Verify Room deliverables, tasks & project status synced honestly
+            val updatedProject = db.projectDao().getProjectById(projectId)!!
+            assertEquals(ProjectStatus.COMPLETED, updatedProject.status)
+            val tasks = db.taskDao().getTasksForProjectSnapshot(projectId)
+            assertEquals(6, tasks.size)
+            assertTrue(tasks.all { it.status == TaskStatus.DONE })
+            val deliverables = db.deliverableDao().observeDeliverables().first()
+            assertTrue(deliverables.any { it.projectId == projectId && it.format == "ZIP" })
+
+            // Verify LiveCompanyAgentCatalog reflects connected AI
+            val liveModules = LiveCompanyAgentCatalog.resolveModules(hasReadyAiProvider = true)
+            assertEquals(9, liveModules.size)
+            assertEquals(ModuleConnectionState.CONNECTED, liveModules.first { it.id == "frontend_agent" }.state)
+            assertEquals(ModuleConnectionState.LOCAL_ONLY, liveModules.first { it.id == "qa_agent" }.state)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun realBuildErrorTriggersErrorDetectionTargetedFixRetestAndKnowledgePromotion() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        var repairCalled = false
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val prompt = JSONObject(jsonBody).getJSONArray("messages").getJSONObject(0).getString("content")
+                return when {
+                    prompt.contains("Autonomous Bug-Fixing Engineer") -> {
+                        repairCalled = true
+                        assertTrue(prompt.contains("DOM_ID_MISSING"))
+                        assertTrue(prompt.contains("missingFormId"))
+                        // Return repaired app.js ONLY matching index.html's #taskForm
+                        val fixedAppJs = validGeneratedCodePayload()
+                            .substringAfter("===FILE: app.js===")
+                            .substringBefore("===END_FILE===")
+                            .trim()
+                        Result.success(aiTextResponse("===FILE: app.js===\n$fixedAppJs\n===END_FILE===", tokens = 45))
+                    }
+                    prompt.contains("===FILE: index.html===") ->
+                        Result.success(aiTextResponse(brokenMissingDomIdCodePayload(), tokens = 100))
+                    else ->
+                        Result.success(aiTextResponse("Specs & architecture for task CRUD app.", tokens = 25))
+                }
+            }
+        }
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(
+                    name = "Repairable Task App",
+                    description = "Task list",
+                    requirements = "Add, edit, complete, delete tasks locally"
+                )
+            )
+
+            val workspaceManager = FactoryWorkspaceManager(File(tempRoot, "workspaces"))
+            val runStore = FactoryRunStore(File(tempRoot, "runs"))
+            val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), workspaceManager, runStore)
+
+            val run = factoryRepo.startOrResumeRun(projectId)
+
+            assertTrue(repairCalled)
+            assertEquals(FactoryRunStatus.COMPLETED, run.status)
+            assertEquals(1, run.fixAttemptsCount)
+            assertEquals(1, run.recoveryHistory.size)
+            assertEquals("VERIFIED_FIX", run.recoveryHistory.first().outcome)
+            assertEquals("DOM_ID_MISSING", run.recoveryHistory.first().errorCategory)
+            assertEquals(StageStatus.COMPLETED, run.stages.first { it.stage == FactoryStage.ERROR_DETECTION }.status)
+            assertEquals(StageStatus.COMPLETED, run.stages.first { it.stage == FactoryStage.AUTOMATIC_BUG_FIXING }.status)
+            assertEquals(StageStatus.COMPLETED, run.stages.first { it.stage == FactoryStage.RETESTING }.status)
+
+            // OperationalKnowledge should record recoverySucceeded = true ONLY because RETESTING passed
+            val knowledge = db.operationalKnowledgeDao().getKnowledgeSnapshot()
+            assertTrue(knowledge.any { it.errorCategory == "DOM_ID_MISSING" && it.recoverySucceeded == true })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun repeatedUnfixedErrorsExhaustMaxAttemptsAvoidRepeatAndNeverPromoteFailedFix() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val repairPrompts = mutableListOf<String>()
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val prompt = JSONObject(jsonBody).getJSONArray("messages").getJSONObject(0).getString("content")
+                return when {
+                    prompt.contains("Autonomous Bug-Fixing Engineer") -> {
+                        repairPrompts += prompt
+                        // Keep returning broken app.js to force failure & max retry exhaustion
+                        val stillBroken = brokenMissingDomIdCodePayload()
+                            .substringAfter("===FILE: app.js===")
+                            .substringBefore("===END_FILE===")
+                            .trim()
+                        Result.success(aiTextResponse("===FILE: app.js===\n$stillBroken\n===END_FILE===", tokens = 30))
+                    }
+                    prompt.contains("===FILE: index.html===") ->
+                        Result.success(aiTextResponse(brokenMissingDomIdCodePayload(), tokens = 80))
+                    else ->
+                        Result.success(aiTextResponse("Specs & architecture.", tokens = 20))
+                }
+            }
+        }
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(name = "Unfixed App", description = "Test", requirements = "Add, delete tasks locally")
+            )
+
+            val runStore = FactoryRunStore(File(tempRoot, "runs"))
+            val factoryRepo = ProductFactoryRepository(
+                db, aiRepo, BackupExporter(context),
+                FactoryWorkspaceManager(File(tempRoot, "workspaces")), runStore
+            )
+
+            val run = factoryRepo.startOrResumeRun(projectId)
+
+            assertEquals(FactoryRunStatus.FAILED, run.status)
+            assertEquals(ProductFactoryRepository.MAX_FIX_ATTEMPTS, run.fixAttemptsCount)
+            assertEquals(ProductFactoryRepository.MAX_FIX_ATTEMPTS, repairPrompts.size)
+            assertTrue(repairPrompts[1].contains("DO NOT REPEAT FAILED APPROACH"))
+            assertTrue(run.recoveryHistory.all { it.outcome == "FAILED" })
+            assertEquals(ProjectStatus.ON_HOLD, db.projectDao().getProjectById(projectId)!!.status)
+            val knowledge = db.operationalKnowledgeDao().getKnowledgeSnapshot()
+            assertFalse(knowledge.any { it.recoverySucceeded == true })
+            assertTrue(knowledge.any { it.recoverySucceeded == false })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun quota429PausesWithoutPaidFallbackAndResumesCleanlyFromExactStage() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        var simulate429 = false
+        var openAiCalls = 0
+        var reqUnderstandCalls = 0
+
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                if (url.contains("openai.com")) {
+                    openAiCalls++
+                    return Result.failure(AssertionError("Unauthorized paid OpenAI must NEVER be called!"))
+                }
+                val prompt = JSONObject(jsonBody).getJSONArray("messages").getJSONObject(0).getString("content")
+                if (prompt.contains("Technical Architect") && simulate429) {
+                    return Result.success(
+                        AiHttpResponse(
+                            429,
+                            """{"error":{"message":"Quota exceeded"}}""",
+                            headers = mapOf("retry-after" to "1")
+                        )
+                    )
+                }
+                if (prompt.contains("Analyze this founder request")) {
+                    reqUnderstandCalls++
+                    simulate429 = true // Succeed Stage 2, trigger 429 on Stage 4
+                }
+                return when {
+                    prompt.contains("===FILE: index.html===") ->
+                        Result.success(aiTextResponse(validGeneratedCodePayload(), tokens = 100))
+                    prompt.contains("Technical Architect") ->
+                        Result.success(aiTextResponse("DOM IDs: taskForm, taskInput, taskList, errorBanner", tokens = 30))
+                    else ->
+                        Result.success(aiTextResponse("Add, edit, complete, delete tasks locally.", tokens = 25))
+                }
+            }
+        }
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            // Add unapproved paid OpenAI key — must never be used as fallback
+            aiRepo.addApiKey("openai", "Paid Key", "sk-proj-paid_factory_1234", autoVerify = false)
+            aiRepo.discoverModelsForProvider("openai")
+
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(name = "Resumable App", description = "Task app", requirements = "Add, edit, complete, delete tasks")
+            )
+
+            val runStore = FactoryRunStore(File(tempRoot, "runs"))
+            val factoryRepo = ProductFactoryRepository(
+                db, aiRepo, BackupExporter(context),
+                FactoryWorkspaceManager(File(tempRoot, "workspaces")), runStore
+            )
+
+            val pausedRun = factoryRepo.startOrResumeRun(projectId)
+            assertEquals(FactoryRunStatus.PAUSED_QUOTA, pausedRun.status)
+            assertEquals(0, openAiCalls)
+            assertEquals(1, reqUnderstandCalls)
+            assertEquals(StageStatus.COMPLETED, pausedRun.stages.first { it.stage == FactoryStage.REQUIREMENT_UNDERSTANDING }.status)
+            assertEquals(StageStatus.PAUSED_QUOTA, pausedRun.stages.first { it.stage == FactoryStage.TECHNICAL_ARCHITECTURE }.status)
+            assertNotNull(pausedRun.resumeQuotaResetAtMillis)
+
+            // Simulate cooldown period expiring -> resume cleanly from exact paused stage
+            simulate429 = false
+            val groqUsages = db.aiQuotaUsageDao().getQuotaUsageForProvider("groq")
+            groqUsages.forEach { db.aiQuotaUsageDao().upsertUsage(it.copy(cooldownUntilMillis = 1L)) }
+
+            val resumedRun = factoryRepo.startOrResumeRun(projectId, resumeIfPausedOrInterrupted = true)
+            assertEquals(FactoryRunStatus.COMPLETED, resumedRun.status)
+            assertEquals(1, reqUnderstandCalls) // Must NOT re-run Stage 2 on resume
+            assertEquals(0, openAiCalls)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun processRestartRecoversInterruptedRunAndSecurityGateBlocksLeaksAndTraversal() = runTest {
+        val runsDir = File(tempRoot, "restart_runs").apply { mkdirs() }
+        val wsDir = File(tempRoot, "restart_ws").apply { mkdirs() }
+        val wsManager = FactoryWorkspaceManager(wsDir)
+
+        // 1. Simulate a run left RUNNING on disk before app restart
+        val inProgressRun = FactoryProjectRun(
+            runId = "run_crash_1",
+            projectId = 77L,
+            projectName = "Crashed App",
+            founderCommand = "Build offline tracker",
+            status = FactoryRunStatus.RUNNING,
+            currentStageIndex = FactoryStage.BUILD_AND_EXECUTION.order - 1
+        )
+        File(runsDir, "project_77.json").writeText(FactoryJsonCodec.encodeRun(inProgressRun))
+
+        // Re-instantiate store -> automatically transitions RUNNING -> INTERRUPTED
+        val recoveredStore = FactoryRunStore(runsDir)
+        val recovered = recoveredStore.getRunSnapshot(77L)
+        assertNotNull(recovered)
+        assertEquals(FactoryRunStatus.INTERRUPTED, recovered!!.status)
+
+        val summary = FactoryRunStore.computeDashboardSummary(recoveredStore.runsFlow.value.values)
+        assertEquals(1, summary.totalRuns)
+        assertEquals(1, summary.interruptedRuns)
+
+        // 2. Security & Path Traversal Verification
+        val projectWs = wsManager.workspaceDirForProject(77L, "Crashed App")
+        assertTrue(wsManager.resolveSafePath(projectWs, "../outside.txt").isFailure)
+        assertTrue(wsManager.resolveSafePath(projectWs, "/etc/passwd").isFailure)
+
+        val leakedWrite = wsManager.writeWorkspaceFile(projectWs, "app.js", "const key = 'AIzaSyTestLeakedSecret1234567890';")
+        assertTrue(leakedWrite.isFailure)
+
+        // Force secret directly onto disk -> Security scanner AND ZIP packager must block it
+        File(projectWs, "leaked.js").writeText("const token = 'AIzaSyPlantedSecret9999999999';")
+        val engine = PortableWebBuildAndTestEngine(wsManager)
+        val secReport = engine.runSecurityAndQualityScan(projectWs)
+        assertFalse(secReport.passed)
+        assertTrue(secReport.blockedSecretsCount >= 1)
+        assertTrue(secReport.pathTraversalBlocked)
+        assertTrue(wsManager.createVerifiedZipBytes(projectWs).isFailure)
+    }
+}

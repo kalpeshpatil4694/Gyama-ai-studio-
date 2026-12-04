@@ -21,7 +21,8 @@ class MainActivity : ComponentActivity() {
         val factory = GyamaViewModel.Factory(
             repository = app.repository,
             settingsRepository = app.settingsRepository,
-            expansionRegistry = app.expansionRegistry
+            expansionRegistry = app.expansionRegistry,
+            productFactoryRepository = app.productFactoryRepository
         )
         val aiFactory = AiProviderViewModel.Factory(
             repository = app.aiProviderRepository

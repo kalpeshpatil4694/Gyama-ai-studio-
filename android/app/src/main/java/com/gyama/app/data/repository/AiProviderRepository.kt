@@ -2032,6 +2032,149 @@ class AiProviderRepository(
         return ((prevAvg * clampedCount) + latestMs) / (clampedCount + 1)
     }
 
+    suspend fun executeAgentPrompt(
+        request: AiRequest,
+        preferredProviderId: String? = null,
+        preferredModelId: String? = null
+    ): AiRoutingOutcome {
+        val cleanPrompt = request.prompt.trim()
+        if (cleanPrompt.isEmpty()) {
+            return AiRoutingOutcome.Failure("ai_empty_prompt", "Prompt cannot be empty.")
+        }
+
+        val providers = providerDao.getAllProvidersSnapshot()
+        val allKeys = keyDao.getAllKeysSnapshot()
+        val allModels = modelDao.getAllModelsSnapshot()
+        val allEntitlements = entitlementDao.getAllEntitlementsSnapshot()
+        val allUsages = quotaUsageDao.getAllQuotaUsageSnapshot()
+        val now = System.currentTimeMillis()
+
+        val outcome = routingEngine.routeAndExecute(
+            providers = providers,
+            keys = allKeys,
+            models = allModels,
+            request = request.copy(prompt = cleanPrompt),
+            preferredProviderId = preferredProviderId,
+            preferredModelId = preferredModelId,
+            entitlements = allEntitlements,
+            usageRecords = allUsages,
+            nowMillis = now
+        )
+
+        when (outcome) {
+            is AiRoutingOutcome.Success -> {
+                val affectedProviders = mutableSetOf(outcome.usedProvider.id)
+                outcome.failedAttempts.forEach { fail ->
+                    affectedProviders += fail.providerId
+                    recordAttemptFailure(fail, request.taskType, now, escalateProviderHealth = false)
+                }
+                val latency = outcome.response.latencyMs
+                val updatedProvider = outcome.usedProvider.copy(
+                    healthStatus = ProviderHealthStatus.CONNECTED,
+                    requestCountEstimate = outcome.usedProvider.requestCountEstimate + 1,
+                    totalTokensReported = outcome.usedProvider.totalTokensReported + (outcome.response.totalTokens ?: 0),
+                    providerReportedQuota = outcome.response.providerQuotaHeader ?: outcome.usedProvider.providerReportedQuota,
+                    lastSuccessAt = now,
+                    lastError = null,
+                    paidSpentUsd = outcome.usedProvider.paidSpentUsd + outcome.estimatedCostUsd,
+                    quotaResetAt = outcome.response.parsedQuota?.resetAtMillis ?: outcome.usedProvider.quotaResetAt
+                )
+                providerDao.updateProvider(updatedProvider)
+                keyDao.updateKey(
+                    outcome.usedKey.copy(
+                        healthStatus = ProviderHealthStatus.CONNECTED,
+                        lastSuccessAt = now,
+                        lastError = null
+                    )
+                )
+                val updatedSummary = if (!outcome.response.systemInstructionSupported) {
+                    ModelRegistrationProfileCodec.withSystemInstructionSupported(
+                        outcome.usedModel.capabilityTestSummary,
+                        supported = false
+                    )
+                } else {
+                    outcome.usedModel.capabilityTestSummary
+                }
+                val keyBoundSummary = ModelRegistrationProfileCodec.withVerifiedKey(
+                    updatedSummary,
+                    outcome.usedKey.id
+                )
+                modelDao.updateModel(
+                    outcome.usedModel.copy(
+                        lastTestStatus = ProviderHealthStatus.CONNECTED,
+                        accountAccessStatus = "ACCESSIBLE",
+                        paidSpentUsd = outcome.usedModel.paidSpentUsd + outcome.estimatedCostUsd,
+                        lastVerifiedAt = now,
+                        lastCheckedAt = now,
+                        lastSuccessfulInferenceAt = now,
+                        lastErrorCategory = "",
+                        retryEligible = true,
+                        successCount = outcome.usedModel.successCount + 1,
+                        avgLatencyMs = latency?.let { computeRollingLatency(outcome.usedModel.avgLatencyMs, outcome.usedModel.successCount, it) }
+                            ?: outcome.usedModel.avgLatencyMs,
+                        lastLatencyMs = latency ?: outcome.usedModel.lastLatencyMs,
+                        capabilityTestSummary = keyBoundSummary
+                    )
+                )
+                quotaManager.recordSuccess(
+                    provider = updatedProvider,
+                    keyId = outcome.usedKey.id,
+                    modelId = outcome.usedModel.modelId,
+                    taskType = request.taskType,
+                    response = outcome.response,
+                    estimatedCostUsd = outcome.estimatedCostUsd,
+                    nowMillis = now
+                )
+                affectedProviders.forEach { reclassifyProviderModels(it) }
+            }
+            is AiRoutingOutcome.Failure -> {
+                val affectedProviders = mutableSetOf<String>()
+                outcome.failedAttempts.forEach { fail ->
+                    affectedProviders += fail.providerId
+                    recordAttemptFailure(fail, request.taskType, now, escalateProviderHealth = true)
+                    if (fail.status == ProviderHealthStatus.INVALID_KEY) {
+                        keyDao.getKeyById(fail.keyId)?.let { k ->
+                            keyDao.updateKey(k.copy(healthStatus = fail.status, lastError = fail.reason))
+                        }
+                    }
+                }
+                affectedProviders.forEach { reclassifyProviderModels(it) }
+            }
+        }
+        return outcome
+    }
+
+    suspend fun getOperationalKnowledgeSnapshot(): List<OperationalKnowledgeEntity> =
+        knowledgeDao.getKnowledgeSnapshot()
+
+    suspend fun recordFactoryKnowledge(
+        providerId: String = "gyama_factory",
+        providerName: String = "GYAMA Autonomous Factory",
+        modelId: String = "verifier",
+        taskType: AiTaskType = AiTaskType.PROJECT_PLANNING,
+        succeeded: Boolean,
+        summary: String,
+        failureReason: String? = null,
+        errorCategory: String = "",
+        recoveryAction: String = "",
+        recoverySucceeded: Boolean? = null
+    ) {
+        knowledgeDao.insert(
+            OperationalKnowledgeEntity(
+                providerId = providerId,
+                providerName = providerName,
+                modelId = modelId,
+                taskType = taskType,
+                succeeded = succeeded,
+                summary = ApiKeyManager.redactSecrets(summary),
+                failureReason = failureReason?.let { ApiKeyManager.redactSecrets(it) },
+                errorCategory = errorCategory,
+                recoveryAction = ApiKeyManager.redactSecrets(recoveryAction),
+                recoverySucceeded = recoverySucceeded
+            )
+        )
+    }
+
     suspend fun clearChatHistory() {
         chatDao.clearHistory()
     }

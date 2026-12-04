@@ -261,11 +261,15 @@ fun GyamaAppShell(
                 composable(GyamaRoutes.DASHBOARD) {
                     FounderDashboardScreen(
                         state = state,
+                        aiState = aiState,
                         onNewProject = { navigateTop(GyamaRoutes.NEW_PROJECT) },
                         onOpenProjects = { navigateTop(GyamaRoutes.PROJECTS) },
                         onOpenProjectDetail = { id -> navController.navigate(GyamaRoutes.projectDetails(id)) },
                         onOpenAssistant = { navigateTop(GyamaRoutes.ASSISTANT) },
-                        onOpenFiles = { navigateTop(GyamaRoutes.FILES) }
+                        onOpenFiles = { navigateTop(GyamaRoutes.FILES) },
+                        onOpenAgents = { navigateTop(GyamaRoutes.AGENTS) },
+                        onOpenAiProviders = { navigateTop(GyamaRoutes.AI_PROVIDERS) },
+                        onReportFileError = { errKey -> viewModel.reportFileActionError(errKey) }
                     )
                 }
                 composable(GyamaRoutes.NEW_PROJECT) {
@@ -305,6 +309,7 @@ fun GyamaAppShell(
                         projectId = projectId,
                         state = state,
                         viewModel = viewModel,
+                        aiState = aiState,
                         onDeleted = { navController.popBackStack() }
                     )
                 }
@@ -322,7 +327,14 @@ fun GyamaAppShell(
                         aiViewModel = aiViewModel
                     )
                 }
-                composable(GyamaRoutes.AGENTS) { AgentMonitorScreen(state = state) }
+                composable(GyamaRoutes.AGENTS) {
+                    AgentMonitorScreen(
+                        state = state,
+                        aiState = aiState,
+                        viewModel = viewModel,
+                        onOpenProjectDetail = { id -> navController.navigate(GyamaRoutes.projectDetails(id)) }
+                    )
+                }
                 composable(GyamaRoutes.RESOURCES) {
                     FreeResourcesScreen(
                         state = state,

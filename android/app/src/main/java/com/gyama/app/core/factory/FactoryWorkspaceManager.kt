@@ -1,0 +1,179 @@
+package com.gyama.app.core.factory
+
+import com.gyama.app.core.security.ApiKeyManager
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+/**
+ * Sandboxed project workspace manager with strict path-traversal canonicalization,
+ * secret redaction verification before write/ZIP, and deterministic file inventory.
+ */
+class FactoryWorkspaceManager(
+    private val rootDir: File
+) {
+    fun workspaceDirForProject(projectId: Long, projectName: String = "project"): File {
+        if (!rootDir.exists()) rootDir.mkdirs()
+        val slug = projectName.lowercase()
+            .replace(Regex("[^a-z0-9]+"), "_")
+            .trim('_')
+            .take(28)
+            .ifBlank { "project" }
+        val dir = File(rootDir, "${slug}_$projectId")
+        if (!dir.exists()) dir.mkdirs()
+        return dir
+    }
+
+    fun deleteWorkspaceForProject(projectId: Long) {
+        if (!rootDir.exists()) return
+        rootDir.listFiles()?.forEach { child ->
+            if (child.isDirectory && child.name.endsWith("_$projectId")) {
+                child.deleteRecursively()
+            }
+        }
+    }
+
+    /**
+     * Resolves a relative path strictly inside [projectDir], blocking "..", absolute paths,
+     * backslashes escaping root, or symlink escapes outside [projectDir].
+     */
+    fun resolveSafePath(projectDir: File, relativePath: String): Result<File> = runCatching {
+        val rawTrimmed = relativePath.replace('\\', '/').trim()
+        if (rawTrimmed.isBlank() ||
+            rawTrimmed.contains('\u0000') ||
+            rawTrimmed.startsWith("/") ||
+            rawTrimmed.startsWith("\\")
+        ) {
+            throw SecurityException("Blocked invalid workspace path: $relativePath")
+        }
+        val normalized = rawTrimmed
+        val segments = normalized.split('/')
+        if (segments.any { it.isBlank() || it == "." || it == ".." || it.contains(':') }) {
+            throw SecurityException("Blocked path traversal attempt: $relativePath")
+        }
+
+        val rootCanonical = projectDir.canonicalFile
+        val target = File(rootCanonical, normalized)
+        val targetCanonical = target.canonicalFile
+        val prefix = rootCanonical.path + File.separator
+        if (!targetCanonical.path.startsWith(prefix)) {
+            throw SecurityException("Path escaped workspace sandbox: $relativePath")
+        }
+        targetCanonical
+    }
+
+    fun writeWorkspaceFile(
+        projectDir: File,
+        relativePath: String,
+        content: String,
+        rejectSecrets: Boolean = true
+    ): Result<GeneratedWorkspaceFile> = runCatching {
+        val target = resolveSafePath(projectDir, relativePath).getOrThrow()
+        if (rejectSecrets) {
+            val redacted = ApiKeyManager.redactSecrets(content)
+            if (redacted != content) {
+                throw SecurityException("Secret leak detected and blocked in $relativePath")
+            }
+        }
+        target.parentFile?.let { if (!it.exists()) it.mkdirs() }
+        val bytes = content.toByteArray(StandardCharsets.UTF_8)
+        target.writeBytes(bytes)
+        GeneratedWorkspaceFile(
+            relativePath = relativePath.replace('\\', '/').trim().trimStart('/'),
+            category = categorizeFile(relativePath),
+            sizeBytes = bytes.size.toLong(),
+            lineCount = if (content.isEmpty()) 0 else content.lines().size,
+            sha256 = sha256Hex(bytes),
+            verified = false
+        )
+    }
+
+    fun readWorkspaceFile(projectDir: File, relativePath: String): Result<String> = runCatching {
+        val target = resolveSafePath(projectDir, relativePath).getOrThrow()
+        if (!target.exists() || !target.isFile) {
+            throw IllegalStateException("Workspace file not found: $relativePath")
+        }
+        target.readText(StandardCharsets.UTF_8)
+    }
+
+    fun listWorkspaceFiles(projectDir: File): List<GeneratedWorkspaceFile> {
+        if (!projectDir.exists() || !projectDir.isDirectory) return emptyList()
+        val rootCanonical = projectDir.canonicalFile
+        return rootCanonical.walkTopDown()
+            .filter { it.isFile }
+            .sortedBy { it.relativeTo(rootCanonical).path }
+            .map { file ->
+                val rel = file.relativeTo(rootCanonical).path.replace('\\', '/')
+                val bytes = file.readBytes()
+                val text = runCatching { bytes.toString(StandardCharsets.UTF_8) }.getOrDefault("")
+                GeneratedWorkspaceFile(
+                    relativePath = rel,
+                    category = categorizeFile(rel),
+                    sizeBytes = bytes.size.toLong(),
+                    lineCount = if (text.isEmpty()) 0 else text.lines().size,
+                    sha256 = sha256Hex(bytes),
+                    verified = true
+                )
+            }
+            .toList()
+    }
+
+    /**
+     * Packages the verified workspace tree into an in-memory ZIP byte array after scanning
+     * every entry for accidentally embedded API tokens or traversal paths.
+     */
+    fun createVerifiedZipBytes(projectDir: File): Result<ByteArray> = runCatching {
+        if (!projectDir.exists() || !projectDir.isDirectory) {
+            throw IllegalStateException("Workspace directory does not exist.")
+        }
+        val rootCanonical = projectDir.canonicalFile
+        val files = rootCanonical.walkTopDown()
+            .filter { it.isFile }
+            .sortedBy { it.relativeTo(rootCanonical).path }
+            .toList()
+        if (files.isEmpty()) {
+            throw IllegalStateException("Workspace is empty; refusing to build empty ZIP.")
+        }
+
+        val baos = ByteArrayOutputStream()
+        ZipOutputStream(baos).use { zos ->
+            for (file in files) {
+                val rel = file.relativeTo(rootCanonical).path.replace('\\', '/')
+                resolveSafePath(rootCanonical, rel).getOrThrow()
+                val text = file.readText(StandardCharsets.UTF_8)
+                val redacted = ApiKeyManager.redactSecrets(text)
+                if (redacted != text) {
+                    throw SecurityException("Refusing ZIP creation: secret token pattern detected in $rel")
+                }
+                val entry = ZipEntry(rel)
+                zos.putNextEntry(entry)
+                zos.write(text.toByteArray(StandardCharsets.UTF_8))
+                zos.closeEntry()
+            }
+        }
+        baos.toByteArray()
+    }
+
+    companion object {
+        fun categorizeFile(path: String): String {
+            val lower = path.lowercase()
+            return when {
+                lower.startsWith("tests/") -> "TEST"
+                lower.startsWith("docs/") || lower.endsWith(".md") -> "DOCS"
+                lower.endsWith(".html") || lower.endsWith(".css") -> "FRONTEND"
+                lower.endsWith("storage.js") || lower.contains("storage") -> "DATABASE"
+                lower.endsWith(".js") || lower.endsWith(".json") -> "LOGIC"
+                lower.endsWith(".kt") || lower.endsWith(".xml") -> "ANDROID_BLUEPRINT"
+                else -> "OTHER"
+            }
+        }
+
+        fun sha256Hex(bytes: ByteArray): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+    }
+}

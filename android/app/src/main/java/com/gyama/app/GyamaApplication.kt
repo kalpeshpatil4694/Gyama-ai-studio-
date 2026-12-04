@@ -7,6 +7,8 @@ import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.gyama.app.core.export.BackupExporter
+import com.gyama.app.core.factory.FactoryRunStore
+import com.gyama.app.core.factory.FactoryWorkspaceManager
 import com.gyama.app.core.future.OfflineExpansionRegistry
 import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.core.security.EncryptedSecretKeyStore
@@ -14,8 +16,10 @@ import com.gyama.app.core.security.SecurePrefs
 import com.gyama.app.data.local.GyamaDatabase
 import com.gyama.app.data.repository.AiProviderRepository
 import com.gyama.app.data.repository.GyamaRepository
+import com.gyama.app.data.repository.ProductFactoryRepository
 import com.gyama.app.data.repository.SettingsRepository
 import com.gyama.app.worker.CatalogRefreshWorker
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
@@ -35,16 +39,28 @@ class GyamaApplication : Application() {
         private set
     lateinit var aiProviderRepository: AiProviderRepository
         private set
+    lateinit var productFactoryRepository: ProductFactoryRepository
+        private set
     val expansionRegistry: OfflineExpansionRegistry = OfflineExpansionRegistry()
 
     override fun onCreate() {
         super.onCreate()
         database = GyamaDatabase.getInstance(this)
-        repository = GyamaRepository(database, BackupExporter(this))
+        val exporter = BackupExporter(this)
+        repository = GyamaRepository(database, exporter)
         settingsRepository = SettingsRepository(this)
         securePrefs = SecurePrefs(this)
         apiKeyManager = ApiKeyManager(EncryptedSecretKeyStore(securePrefs))
         aiProviderRepository = AiProviderRepository(database, apiKeyManager)
+        val workspaceManager = FactoryWorkspaceManager(File(filesDir, "factory_workspaces"))
+        val runStore = FactoryRunStore(File(filesDir, "factory_runs"))
+        productFactoryRepository = ProductFactoryRepository(
+            database = database,
+            aiProviderRepository = aiProviderRepository,
+            exporter = exporter,
+            workspaceManager = workspaceManager,
+            runStore = runStore
+        )
         scheduleControlledCatalogRefresh()
     }
 

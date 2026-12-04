@@ -8,6 +8,9 @@ import com.gyama.app.core.domain.InputValidator
 import com.gyama.app.core.domain.ProjectPriority
 import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
+import com.gyama.app.core.factory.FactoryDashboardSummary
+import com.gyama.app.core.factory.FactoryProjectRun
+import com.gyama.app.core.factory.TargetRuntimePlatform
 import com.gyama.app.core.future.ExpansionModuleInfo
 import com.gyama.app.core.future.OfflineExpansionRegistry
 import com.gyama.app.data.local.entity.DeliverableFileEntity
@@ -15,16 +18,19 @@ import com.gyama.app.data.local.entity.NotificationEntity
 import com.gyama.app.data.local.entity.ProjectEntity
 import com.gyama.app.data.local.entity.TaskEntity
 import com.gyama.app.data.repository.GyamaRepository
+import com.gyama.app.data.repository.ProductFactoryRepository
 import com.gyama.app.data.repository.ProjectWithStats
 import com.gyama.app.data.repository.SettingsRepository
 import com.gyama.app.data.repository.UserSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -54,6 +60,9 @@ data class GyamaUiState(
     val deliverables: List<DeliverableFileEntity> = emptyList(),
     val plannedAgents: List<ExpansionModuleInfo> = emptyList(),
     val localAssistantNotes: List<LocalDraftNote> = emptyList(),
+    val factoryRuns: Map<Long, FactoryProjectRun> = emptyMap(),
+    val factoryDashboard: FactoryDashboardSummary = FactoryDashboardSummary(),
+    val activeFactoryProjectIds: Set<Long> = emptySet(),
     val searchQuery: String = "",
     val statusFilter: ProjectStatus? = null,
     val feedbackMessageKey: String? = null,
@@ -63,7 +72,8 @@ data class GyamaUiState(
 class GyamaViewModel(
     private val repository: GyamaRepository,
     private val settingsRepository: SettingsRepository,
-    private val expansionRegistry: OfflineExpansionRegistry
+    private val expansionRegistry: OfflineExpansionRegistry,
+    private val productFactoryRepository: ProductFactoryRepository? = null
 ) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
@@ -71,6 +81,7 @@ class GyamaViewModel(
     private val _localNotes = MutableStateFlow<List<LocalDraftNote>>(emptyList())
     private val _feedback = MutableStateFlow<String?>(null)
     private val _error = MutableStateFlow<String?>(null)
+    private val _activeFactoryProjects = MutableStateFlow<Set<Long>>(emptySet())
     private val _exportState = MutableStateFlow<ExportFeedbackState>(ExportFeedbackState.Idle)
     val exportState: StateFlow<ExportFeedbackState> = _exportState.asStateFlow()
 
@@ -78,14 +89,31 @@ class GyamaViewModel(
         FilterAndTransient(q, f, notes, fb, err)
     }
 
+    private val factoryRunsFlow: Flow<Map<Long, FactoryProjectRun>> =
+        productFactoryRepository?.observeAllRuns() ?: flowOf(emptyMap())
+
+    private val factorySummaryFlow: Flow<FactoryDashboardSummary> =
+        productFactoryRepository?.observeDashboardSummary() ?: flowOf(FactoryDashboardSummary())
+
+    private val factoryCompositeFlow = combine(
+        factoryRunsFlow,
+        factorySummaryFlow,
+        _activeFactoryProjects
+    ) { runs, summary, activeIds ->
+        Triple(runs, summary, activeIds)
+    }
+
     val uiState: StateFlow<GyamaUiState> = combine(
-        settingsRepository.settingsFlow,
-        repository.observeProjectsWithStats(),
-        repository.observeNotifications(),
-        repository.observeDeliverables(),
-        filterFlow
-    ) { settings, projects, notifications, deliverables, transient ->
-        val filtered = projects.filter { item ->
+        combine(
+            settingsRepository.settingsFlow,
+            repository.observeProjectsWithStats(),
+            repository.observeNotifications(),
+            repository.observeDeliverables()
+        ) { s, p, n, d -> Quad(s, p, n, d) },
+        filterFlow,
+        factoryCompositeFlow
+    ) { core, transient, factoryData ->
+        val filtered = core.projects.filter { item ->
             val matchesQuery = transient.query.isBlank() ||
                 item.project.name.contains(transient.query, ignoreCase = true) ||
                 item.project.description.contains(transient.query, ignoreCase = true) ||
@@ -96,13 +124,16 @@ class GyamaViewModel(
 
         GyamaUiState(
             isLoading = false,
-            settings = settings,
-            projects = projects,
+            settings = core.settings,
+            projects = core.projects,
             filteredProjects = filtered,
-            notifications = notifications,
-            deliverables = deliverables,
+            notifications = core.notifications,
+            deliverables = core.deliverables,
             plannedAgents = expansionRegistry.listPlannedAgents(),
             localAssistantNotes = transient.notes,
+            factoryRuns = factoryData.first,
+            factoryDashboard = factoryData.second,
+            activeFactoryProjectIds = factoryData.third,
             searchQuery = transient.query,
             statusFilter = transient.statusFilter,
             feedbackMessageKey = transient.feedback,
@@ -180,6 +211,9 @@ class GyamaViewModel(
     fun deleteProject(project: ProjectEntity, onDeleted: () -> Unit = {}) {
         safeLaunch(errorKey = "operation_failed") {
             repository.deleteProject(project)
+            withContext(Dispatchers.IO) {
+                productFactoryRepository?.deleteRunAndWorkspace(project.id)
+            }
             onDeleted()
         }
     }
@@ -292,6 +326,53 @@ class GyamaViewModel(
         safeLaunch { settingsRepository.setDarkTheme(enabled) }
     }
 
+    fun startAutonomousFactory(
+        projectId: Long,
+        targetPlatform: TargetRuntimePlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+        resume: Boolean = true
+    ) {
+        val factoryRepo = productFactoryRepository ?: return
+        if (projectId in _activeFactoryProjects.value) return
+        viewModelScope.launch {
+            _activeFactoryProjects.value = _activeFactoryProjects.value + projectId
+            try {
+                withContext(Dispatchers.IO) {
+                    factoryRepo.startOrResumeRun(
+                        projectId = projectId,
+                        targetPlatform = targetPlatform,
+                        resumeIfPausedOrInterrupted = resume
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                _error.value = "operation_failed"
+            } finally {
+                _activeFactoryProjects.value = _activeFactoryProjects.value - projectId
+            }
+        }
+    }
+
+    fun resumeAutonomousFactory(projectId: Long) {
+        startAutonomousFactory(projectId = projectId, resume = true)
+    }
+
+    fun cancelAutonomousFactory(projectId: Long) {
+        val factoryRepo = productFactoryRepository ?: return
+        safeLaunch {
+            withContext(Dispatchers.IO) {
+                factoryRepo.cancelRun(projectId)
+            }
+        }
+    }
+
+    private data class Quad(
+        val settings: UserSettings,
+        val projects: List<ProjectWithStats>,
+        val notifications: List<NotificationEntity>,
+        val deliverables: List<DeliverableFileEntity>
+    )
+
     private data class FilterAndTransient(
         val query: String,
         val statusFilter: ProjectStatus?,
@@ -303,11 +384,17 @@ class GyamaViewModel(
     class Factory(
         private val repository: GyamaRepository,
         private val settingsRepository: SettingsRepository,
-        private val expansionRegistry: OfflineExpansionRegistry
+        private val expansionRegistry: OfflineExpansionRegistry,
+        private val productFactoryRepository: ProductFactoryRepository? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return GyamaViewModel(repository, settingsRepository, expansionRegistry) as T
+            return GyamaViewModel(
+                repository = repository,
+                settingsRepository = settingsRepository,
+                expansionRegistry = expansionRegistry,
+                productFactoryRepository = productFactoryRepository
+            ) as T
         }
     }
 }

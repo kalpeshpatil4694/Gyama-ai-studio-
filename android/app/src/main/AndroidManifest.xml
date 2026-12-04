@@ -17,6 +17,10 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:mimeType="application/json" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="application/zip" />
+        </intent>
     </queries>
 
     <application

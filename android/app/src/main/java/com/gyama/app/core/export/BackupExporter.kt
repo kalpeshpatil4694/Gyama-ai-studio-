@@ -146,6 +146,21 @@ class BackupExporter(private val context: Context) {
         )
     }
 
+    fun exportZipBytes(
+        desiredFileName: String,
+        zipBytes: ByteArray
+    ): ExportedFileResult {
+        val safeName = desiredFileName
+            .replace(Regex("[^A-Za-z0-9._\\-]"), "_")
+            .let { if (it.endsWith(".zip", ignoreCase = true)) it else "$it.zip" }
+        return writeBytesToDownloadsOrAppStorage(
+            desiredFileName = safeName,
+            mimeType = "application/zip",
+            format = "ZIP",
+            bytes = zipBytes
+        )
+    }
+
     fun deleteExportedFile(pathOrUri: String) {
         if (pathOrUri.startsWith("content://")) {
             runCatching {
@@ -161,9 +176,19 @@ class BackupExporter(private val context: Context) {
         mimeType: String,
         format: String,
         content: String
-    ): ExportedFileResult {
-        val bytes = content.toByteArray(Charsets.UTF_8)
+    ): ExportedFileResult = writeBytesToDownloadsOrAppStorage(
+        desiredFileName = desiredFileName,
+        mimeType = mimeType,
+        format = format,
+        bytes = content.toByteArray(Charsets.UTF_8)
+    )
 
+    private fun writeBytesToDownloadsOrAppStorage(
+        desiredFileName: String,
+        mimeType: String,
+        format: String,
+        bytes: ByteArray
+    ): ExportedFileResult {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val downloadsResult = saveToMediaStoreDownloads(desiredFileName, mimeType, format, bytes)
             if (downloadsResult != null) {
@@ -171,19 +196,31 @@ class BackupExporter(private val context: Context) {
             }
         }
 
-        val file = MarkdownSpecBuilder.writeTextFileSafely(
-            directory = exportsDir(),
-            desiredFileName = desiredFileName,
-            content = content
-        ).getOrThrow()
+        val dir = exportsDir()
+        val safeTarget = uniqueFile(dir, desiredFileName)
+        safeTarget.writeBytes(bytes)
 
         return ExportedFileResult(
-            fileName = file.name,
-            absolutePath = file.absolutePath,
+            fileName = safeTarget.name,
+            absolutePath = safeTarget.absolutePath,
             format = format,
-            sizeBytes = file.length(),
+            sizeBytes = safeTarget.length(),
             savedToDownloads = false
         )
+    }
+
+    private fun uniqueFile(dir: File, desiredFileName: String): File {
+        var candidate = File(dir, desiredFileName)
+        if (!candidate.exists()) return candidate
+        val dot = desiredFileName.lastIndexOf('.')
+        val stem = if (dot > 0) desiredFileName.substring(0, dot) else desiredFileName
+        val ext = if (dot > 0) desiredFileName.substring(dot) else ""
+        var counter = 2
+        while (candidate.exists()) {
+            candidate = File(dir, "${stem}_$counter$ext")
+            counter++
+        }
+        return candidate
     }
 
     private fun saveToMediaStoreDownloads(

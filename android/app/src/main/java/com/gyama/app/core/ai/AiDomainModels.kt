@@ -911,8 +911,13 @@ object ModelPolicyEngine {
         // Check live quota cooldowns or exhaustion (model-scoped first; provider-wide only when modelId == "")
         val modelUsage = usageRecords.filter { it.providerId == provider.id && (it.modelId == model.modelId || it.modelId.isBlank()) }
         val activeCooldown = modelUsage.maxOfOrNull { it.cooldownUntilMillis ?: 0L } ?: 0L
+        val trackedRateLimit = modelUsage.any {
+            it.cooldownUntilMillis != null ||
+                it.lastErrorCode?.contains("429") == true ||
+                it.lastErrorCode?.contains("RATE_LIMITED") == true
+        }
         val isRateLimited = activeCooldown > nowMillis ||
-            model.lastTestStatus == ProviderHealthStatus.RATE_LIMITED ||
+            (!trackedRateLimit && model.lastTestStatus == ProviderHealthStatus.RATE_LIMITED) ||
             (provider.healthStatus == ProviderHealthStatus.RATE_LIMITED && modelUsage.any { (it.cooldownUntilMillis ?: 0L) > nowMillis })
 
         val quotaRemainingSummary = buildQuotaSummaryText(provider, modelUsage)

@@ -1,0 +1,1101 @@
+package com.gyama.app.data.repository
+
+import com.gyama.app.core.ai.AiRequest
+import com.gyama.app.core.ai.AiRoutingOutcome
+import com.gyama.app.core.ai.AiTaskType
+import com.gyama.app.core.domain.ProjectStatus
+import com.gyama.app.core.domain.TaskStatus
+import com.gyama.app.core.export.BackupExporter
+import com.gyama.app.core.factory.AgentExecutionRecord
+import com.gyama.app.core.factory.AgentExecutionStatus
+import com.gyama.app.core.factory.AgentRoleRegistry
+import com.gyama.app.core.factory.FactoryAgentRole
+import com.gyama.app.core.factory.FactoryCodeRepairEngine
+import com.gyama.app.core.factory.FactoryDashboardSummary
+import com.gyama.app.core.factory.FactoryProjectRun
+import com.gyama.app.core.factory.FactoryRunStatus
+import com.gyama.app.core.factory.FactoryRunStore
+import com.gyama.app.core.factory.FactoryStage
+import com.gyama.app.core.factory.FactoryStageRecord
+import com.gyama.app.core.factory.FactoryWorkspaceManager
+import com.gyama.app.core.factory.PortableWebBuildAndTestEngine
+import com.gyama.app.core.factory.RecoveryAttemptRecord
+import com.gyama.app.core.factory.StageStatus
+import com.gyama.app.core.factory.TargetRuntimePlatform
+import com.gyama.app.core.security.ApiKeyManager
+import com.gyama.app.data.local.GyamaDatabase
+import com.gyama.app.data.local.entity.DeliverableFileEntity
+import com.gyama.app.data.local.entity.NotificationEntity
+import com.gyama.app.data.local.entity.ProjectEntity
+import com.gyama.app.data.local.entity.TaskEntity
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Orchestrates GYAMA's Autonomous 17-Stage Software Development Company & Multi-Agent Pipeline.
+ *
+ * Guarantees:
+ * - Zero Room v4 schema changes (persists atomic run state in FactoryRunStore alongside Room entities).
+ * - Uses only configured free-tier / zero-cost AI models via AiProviderRepository.executeAgentPrompt
+ *   unless explicitly authorized by user with spending caps.
+ * - Real disk workspace generation, genuine on-device build/test/security verification,
+ *   targeted bug-fixing with knowledge-base avoidance of failed approaches, and verified ZIP delivery.
+ * - Supports pause/resume on quota exhaustion, process interruption recovery, and explicit cancellation.
+ */
+class ProductFactoryRepository(
+    private val database: GyamaDatabase,
+    private val aiProviderRepository: AiProviderRepository,
+    private val exporter: BackupExporter,
+    private val workspaceManager: FactoryWorkspaceManager,
+    private val runStore: FactoryRunStore,
+    private val buildAndTestEngine: PortableWebBuildAndTestEngine = PortableWebBuildAndTestEngine(workspaceManager),
+    private val repairEngine: FactoryCodeRepairEngine = FactoryCodeRepairEngine(workspaceManager)
+) {
+    private val projectDao = database.projectDao()
+    private val taskDao = database.taskDao()
+    private val deliverableDao = database.deliverableDao()
+    private val notificationDao = database.notificationDao()
+
+    private val cancelFlags = ConcurrentHashMap<Long, Boolean>()
+
+    fun observeAllRuns(): Flow<Map<Long, FactoryProjectRun>> = runStore.runsFlow
+
+    fun observeRunForProject(projectId: Long): Flow<FactoryProjectRun?> =
+        runStore.runsFlow.map { it[projectId] }
+
+    fun observeDashboardSummary(): Flow<FactoryDashboardSummary> =
+        runStore.runsFlow.map { FactoryRunStore.computeDashboardSummary(it.values) }
+
+    fun getRunSnapshot(projectId: Long): FactoryProjectRun? = runStore.getRunSnapshot(projectId)
+
+    suspend fun cancelRun(projectId: Long) {
+        cancelFlags[projectId] = true
+        val existing = runStore.getRunSnapshot(projectId) ?: return
+        if (existing.status == FactoryRunStatus.RUNNING ||
+            existing.status == FactoryRunStatus.QUEUED ||
+            existing.status == FactoryRunStatus.PAUSED_QUOTA ||
+            existing.status == FactoryRunStatus.INTERRUPTED
+        ) {
+            val now = System.currentTimeMillis()
+            val updated = existing.copy(
+                status = FactoryRunStatus.CANCELLED,
+                updatedAtMillis = now,
+                lastErrorSummary = "Cancelled by founder."
+            )
+            runStore.saveRun(updated)
+            projectDao.updateProjectStatusOnly(projectId, ProjectStatus.ON_HOLD, now)
+        }
+    }
+
+    suspend fun deleteRunAndWorkspace(projectId: Long) {
+        cancelFlags.remove(projectId)
+        runStore.deleteRun(projectId)
+        workspaceManager.deleteWorkspaceForProject(projectId)
+    }
+
+    /**
+     * Executes or resumes the complete 17-stage autonomous lifecycle for [projectId].
+     */
+    suspend fun startOrResumeRun(
+        projectId: Long,
+        targetPlatform: TargetRuntimePlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+        resumeIfPausedOrInterrupted: Boolean = true
+    ): FactoryProjectRun {
+        cancelFlags[projectId] = false
+        val project = projectDao.getProjectById(projectId)
+            ?: throw IllegalArgumentException("Project $projectId not found.")
+
+        val existing = runStore.getRunSnapshot(projectId)
+        val canResume = resumeIfPausedOrInterrupted && existing != null && (
+            existing.status == FactoryRunStatus.PAUSED_QUOTA ||
+                existing.status == FactoryRunStatus.INTERRUPTED
+            )
+
+        val now = System.currentTimeMillis()
+        val workspaceDir = workspaceManager.workspaceDirForProject(project.id, project.name)
+        var run = if (canResume && existing != null) {
+            existing.copy(
+                status = FactoryRunStatus.RUNNING,
+                updatedAtMillis = now,
+                resumeQuotaResetAtMillis = null,
+                lastErrorSummary = ""
+            )
+        } else {
+            val founderCommand = buildString {
+                append(project.name)
+                if (project.description.isNotBlank()) append("\nDescription: ${project.description}")
+                if (project.requirements.isNotBlank()) append("\nRequirements:\n${project.requirements}")
+            }
+            FactoryProjectRun(
+                runId = UUID.randomUUID().toString().take(12),
+                projectId = project.id,
+                projectName = project.name,
+                founderCommand = founderCommand,
+                targetPlatform = targetPlatform,
+                status = FactoryRunStatus.RUNNING,
+                currentStageIndex = 0,
+                startedAtMillis = now,
+                updatedAtMillis = now,
+                workspaceDirPath = workspaceDir.absolutePath,
+                stages = FactoryProjectRun.defaultStages(),
+                agentExecutions = FactoryProjectRun.defaultAgents()
+            )
+        }
+
+        runStore.saveRun(run)
+        projectDao.updateProjectStatusOnly(project.id, ProjectStatus.IN_PROGRESS, now)
+
+        val executionLogs = mutableListOf<String>()
+        var requirementsSummary = if (canResume) {
+            run.stages.firstOrNull { it.stage == FactoryStage.REQUIREMENT_UNDERSTANDING }?.outputSummary.orEmpty()
+        } else ""
+        var featureKeywords = extractFeatureKeywords(project)
+        var architectureSummary = if (canResume) {
+            run.stages.firstOrNull { it.stage == FactoryStage.TECHNICAL_ARCHITECTURE }?.outputSummary.orEmpty()
+        } else ""
+        val resumeKnowledge = if (canResume) aiProviderRepository.getOperationalKnowledgeSnapshot() else emptyList()
+        var knownGoodPatterns = if (canResume) {
+            resumeKnowledge
+                .filter { it.succeeded && (it.recoverySucceeded == null || it.recoverySucceeded) }
+                .take(5)
+                .map { "${it.errorCategory.ifBlank { "VERIFIED" }}: ${it.summary}" }
+        } else listOf()
+        var knownFailureAvoidance = if (canResume) {
+            resumeKnowledge
+                .filter { it.recoverySucceeded == false && !it.failureReason.isNullOrBlank() }
+                .take(5)
+                .map { "${it.errorCategory}: ${it.failureReason}" }
+        } else listOf()
+        var generatedFilesInMemory = mapOf<String, String>()
+        var plannedFilePaths = listOf(
+            "index.html",
+            "styles.css",
+            "storage.js",
+            "app.js",
+            "tests/tests.json",
+            "tests/run_tests.html"
+        )
+
+        suspend fun updateRun(transform: (FactoryProjectRun) -> FactoryProjectRun) {
+            val next = transform(run).copy(
+                updatedAtMillis = System.currentTimeMillis(),
+                totalDurationMs = (System.currentTimeMillis() - run.startedAtMillis).coerceAtLeast(1L)
+            )
+            run = next
+            runStore.saveRun(next)
+        }
+
+        suspend fun markStage(
+            stage: FactoryStage,
+            status: StageStatus,
+            agent: FactoryAgentRole = stage.defaultAgent,
+            inputSummary: String = "",
+            outputSummary: String = "",
+            artifactPaths: List<String> = emptyList(),
+            errorDetail: String = "",
+            incrementRetry: Boolean = false
+        ) {
+            val ts = System.currentTimeMillis()
+            updateRun { current ->
+                val nextStages = current.stages.map { rec ->
+                    if (rec.stage == stage) {
+                        rec.copy(
+                            status = status,
+                            assignedAgent = agent,
+                            startedAtMillis = rec.startedAtMillis ?: ts,
+                            completedAtMillis = if (status == StageStatus.COMPLETED || status == StageStatus.SKIPPED || status == StageStatus.FAILED) ts else null,
+                            retryCount = if (incrementRetry) rec.retryCount + 1 else rec.retryCount,
+                            inputSummary = inputSummary.ifBlank { rec.inputSummary },
+                            outputSummary = outputSummary.ifBlank { rec.outputSummary },
+                            artifactPaths = if (artifactPaths.isNotEmpty()) artifactPaths else rec.artifactPaths,
+                            errorDetail = errorDetail
+                        )
+                    } else rec
+                }
+                val agentStatus = when (status) {
+                    StageStatus.RUNNING -> AgentExecutionStatus.RUNNING
+                    StageStatus.COMPLETED, StageStatus.SKIPPED -> AgentExecutionStatus.COMPLETED
+                    StageStatus.FAILED -> AgentExecutionStatus.FAILED
+                    StageStatus.PAUSED_QUOTA -> AgentExecutionStatus.PAUSED_QUOTA
+                    StageStatus.PENDING -> AgentExecutionStatus.IDLE
+                }
+                val nextAgents = current.agentExecutions.map { ag ->
+                    if (ag.role == agent) {
+                        val nextCompleted = if (status == StageStatus.COMPLETED) ag.completedTasks + 1 else ag.completedTasks
+                        val nextAssigned = when (status) {
+                            StageStatus.RUNNING -> maxOf(ag.assignedTasks, ag.completedTasks + 1)
+                            StageStatus.COMPLETED -> maxOf(ag.assignedTasks, nextCompleted)
+                            else -> ag.assignedTasks
+                        }
+                        ag.copy(
+                            status = agentStatus,
+                            assignedTasks = nextAssigned,
+                            completedTasks = nextCompleted,
+                            retryCount = if (incrementRetry) ag.retryCount + 1 else ag.retryCount,
+                            lastSummary = outputSummary.ifBlank { errorDetail.ifBlank { ag.lastSummary } },
+                            updatedAtMillis = ts
+                        )
+                    } else ag
+                }
+                current.copy(
+                    currentStageIndex = stage.order - 1,
+                    stages = nextStages,
+                    agentExecutions = nextAgents
+                )
+            }
+        }
+
+        suspend fun recordAgentAiMetrics(
+            role: FactoryAgentRole,
+            outcome: AiRoutingOutcome.Success
+        ) {
+            val tok = (outcome.response.totalTokens ?: 0).toLong()
+            val label = "${outcome.response.providerName} · ${outcome.response.modelId}"
+            val ts = System.currentTimeMillis()
+            updateRun { current ->
+                current.copy(
+                    usedAiProviderName = outcome.response.providerName,
+                    usedAiModelId = outcome.response.modelId,
+                    totalTokensUsed = current.totalTokensUsed + tok,
+                    estimatedCostUsd = current.estimatedCostUsd + outcome.estimatedCostUsd,
+                    agentExecutions = current.agentExecutions.map { ag ->
+                        if (ag.role == role) {
+                            ag.copy(
+                                tokensUsed = ag.tokensUsed + tok,
+                                lastProviderModel = label,
+                                updatedAtMillis = ts
+                            )
+                        } else ag
+                    }
+                )
+            }
+        }
+
+        suspend fun handleAiFailure(
+            stage: FactoryStage,
+            agent: FactoryAgentRole,
+            failure: AiRoutingOutcome.Failure
+        ): FactoryProjectRun {
+            val safeReason = ApiKeyManager.redactSecrets(failure.detailMessage)
+            val isQuotaOrRateLimit = failure.earliestResetAtMillis != null ||
+                failure.failedAttempts.any {
+                    it.httpCode == 429 ||
+                        it.status.name.contains("RATE_LIMITED") ||
+                        it.status.name.contains("QUOTA_EXHAUSTED")
+                }
+
+            val ts = System.currentTimeMillis()
+            if (isQuotaOrRateLimit) {
+                markStage(
+                    stage = stage,
+                    status = StageStatus.PAUSED_QUOTA,
+                    agent = agent,
+                    errorDetail = "Quota/rate limit reached; paused cleanly for reset. $safeReason"
+                )
+                updateRun {
+                    it.copy(
+                        status = FactoryRunStatus.PAUSED_QUOTA,
+                        resumeQuotaResetAtMillis = failure.earliestResetAtMillis ?: (ts + 60_000L),
+                        lastErrorSummary = safeReason
+                    )
+                }
+                projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, ts)
+                notificationDao.insert(
+                    NotificationEntity(
+                        titleEn = "Factory Run Paused on Quota",
+                        titleMr = "कोटा मर्यादेमुळे प्रोजेक्ट रन तात्पुरता थांबला",
+                        messageEn = "\"${project.name}\" paused at ${stage.titleEn}. Zero paid fallback triggered. Resume available after quota reset.",
+                        messageMr = "\"${project.name}\" ${stage.titleMr} टप्प्यावर सुरक्षितपणे थांबला आहे. सशुल्क वापर टाळला.",
+                        createdAt = ts
+                    )
+                )
+            } else {
+                markStage(
+                    stage = stage,
+                    status = StageStatus.FAILED,
+                    agent = agent,
+                    errorDetail = safeReason
+                )
+                updateRun {
+                    it.copy(
+                        status = FactoryRunStatus.FAILED,
+                        completedAtMillis = ts,
+                        lastErrorSummary = safeReason
+                    )
+                }
+                projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, ts)
+                aiProviderRepository.recordFactoryKnowledge(
+                    taskType = AiTaskType.PROJECT_PLANNING,
+                    succeeded = false,
+                    summary = "${stage.name} failed for ${project.name}",
+                    failureReason = safeReason,
+                    errorCategory = failure.errorKey,
+                    recoveryAction = "Escalated to Executive AI; no unverified pass allowed",
+                    recoverySucceeded = false
+                )
+                notificationDao.insert(
+                    NotificationEntity(
+                        titleEn = "Factory Run Failed",
+                        titleMr = "प्रोजेक्ट रन अयशस्वी",
+                        messageEn = "\"${project.name}\" failed at ${stage.titleEn}: $safeReason",
+                        messageMr = "\"${project.name}\" ${stage.titleMr} टप्प्यावर अयशस्वी: $safeReason",
+                        createdAt = ts
+                    )
+                )
+            }
+            return run
+        }
+
+        try {
+            val startIdx = if (canResume) run.currentStageIndex.coerceIn(0, FactoryStage.entries.lastIndex) else 0
+            var stageIdx = startIdx
+
+            while (stageIdx < FactoryStage.entries.size) {
+                if (cancelFlags[projectId] == true) {
+                    cancelRun(projectId)
+                    return run
+                }
+                val stage = FactoryStage.entries[stageIdx]
+
+                when (stage) {
+                    FactoryStage.FOUNDER_COMMAND -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.EXECUTIVE_AI, inputSummary = run.founderCommand.take(240))
+                        if (run.founderCommand.isBlank()) {
+                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.EXECUTIVE_AI, errorDetail = "Founder command cannot be empty.")
+                            updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = "Founder command is empty.") }
+                            return run
+                        }
+                        executionLogs += "FOUNDER_COMMAND validated (${run.targetPlatform.name}, ₹0 default cap)."
+                        markStage(stage, StageStatus.COMPLETED, FactoryAgentRole.EXECUTIVE_AI, outputSummary = "Founder command accepted & budget locked to zero-cost policy.")
+                        stageIdx++
+                    }
+
+                    FactoryStage.REQUIREMENT_UNDERSTANDING -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.PRODUCT_AGENT, inputSummary = run.founderCommand.take(200))
+                        val reqPrompt = """
+                            You are GYAMA Product Agent.
+                            Analyze this founder request and extract clear user goals, features, UI components, data fields, validation rules, and error handling needs:
+                            Project: ${project.name}
+                            Description: ${project.description}
+                            Requirements: ${project.requirements}
+                            Return a concise structured specification.
+                        """.trimIndent()
+                        when (val outcome = aiProviderRepository.executeAgentPrompt(AiRequest(reqPrompt, taskType = AiTaskType.REQUIREMENTS_DRAFTING, allowBillableExecution = false))) {
+                            is AiRoutingOutcome.Success -> {
+                                recordAgentAiMetrics(FactoryAgentRole.PRODUCT_AGENT, outcome)
+                                requirementsSummary = ApiKeyManager.redactSecrets(outcome.response.text)
+                                executionLogs += "REQUIREMENT_UNDERSTANDING via ${outcome.response.providerName}/${outcome.response.modelId}."
+                                markStage(stage, StageStatus.COMPLETED, FactoryAgentRole.PRODUCT_AGENT, outputSummary = requirementsSummary.take(280))
+                                stageIdx++
+                            }
+                            is AiRoutingOutcome.Failure -> return handleAiFailure(stage, FactoryAgentRole.PRODUCT_AGENT, outcome)
+                        }
+                    }
+
+                    FactoryStage.RESEARCH_AND_INFO_GATHERING -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.RESEARCH_AGENT, inputSummary = "Querying local OperationalKnowledge & zero-cost target resources")
+                        val knowledge = aiProviderRepository.getOperationalKnowledgeSnapshot()
+                        knownGoodPatterns = knowledge
+                            .filter { it.succeeded && (it.recoverySucceeded == null || it.recoverySucceeded) }
+                            .take(5)
+                            .map { "${it.errorCategory.ifBlank { "VERIFIED" }}: ${it.summary}" }
+                        knownFailureAvoidance = knowledge
+                            .filter { it.recoverySucceeded == false && !it.failureReason.isNullOrBlank() }
+                            .take(5)
+                            .map { "${it.errorCategory}: ${it.failureReason}" }
+                        val note = "Retrieved ${knownGoodPatterns.size} verified patterns & ${knownFailureAvoidance.size} failure-avoidance rules; zero-cost HTML5/JS local runtime selected."
+                        executionLogs += note
+                        markStage(stage, StageStatus.COMPLETED, FactoryAgentRole.RESEARCH_AGENT, outputSummary = note)
+                        stageIdx++
+                    }
+
+                    FactoryStage.TECHNICAL_ARCHITECTURE -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.EXECUTIVE_AI, inputSummary = requirementsSummary.take(200))
+                        val archPrompt = """
+                            You are GYAMA Technical Architect.
+                            Design a clean zero-cost modular architecture for "${project.name}" (${run.targetPlatform.name}):
+                            Files: index.html (UI), styles.css (dark/responsive styling), storage.js (localStorage + JSON try/catch recovery), app.js (state + validation + CRUD + XSS escaping), tests/tests.json, tests/run_tests.html.
+                            Explicitly list DOM element IDs so HTML and JS stay 100% consistent.
+                            Requirements context:
+                            ${requirementsSummary.take(1000)}
+                            ${if (knownFailureAvoidance.isNotEmpty()) "Avoid past pitfalls: ${knownFailureAvoidance.joinToString("; ")}" else ""}
+                        """.trimIndent()
+                        when (val outcome = aiProviderRepository.executeAgentPrompt(AiRequest(archPrompt, taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = false))) {
+                            is AiRoutingOutcome.Success -> {
+                                recordAgentAiMetrics(FactoryAgentRole.EXECUTIVE_AI, outcome)
+                                architectureSummary = ApiKeyManager.redactSecrets(outcome.response.text)
+                                markStage(stage, StageStatus.COMPLETED, FactoryAgentRole.EXECUTIVE_AI, outputSummary = architectureSummary.take(280))
+                                stageIdx++
+                            }
+                            is AiRoutingOutcome.Failure -> return handleAiFailure(stage, FactoryAgentRole.EXECUTIVE_AI, outcome)
+                        }
+                    }
+
+                    FactoryStage.PROJECT_BLUEPRINT -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.PRODUCT_AGENT, inputSummary = "Building exact file tree & verification blueprint")
+                        val blueprintJson = JSONObject().apply {
+                            put("projectId", project.id)
+                            put("projectName", project.name)
+                            put("targetPlatform", run.targetPlatform.name)
+                            put("plannedFiles", JSONArray(plannedFilePaths))
+                            put("featureKeywords", JSONArray(featureKeywords))
+                            put("verifiedPatternsApplied", knownGoodPatterns.size)
+                        }.toString(2)
+                        workspaceManager.writeWorkspaceFile(workspaceDir, "docs/BLUEPRINT.json", blueprintJson).getOrThrow()
+                        markStage(
+                            stage,
+                            StageStatus.COMPLETED,
+                            FactoryAgentRole.PRODUCT_AGENT,
+                            outputSummary = "Blueprint locked (${plannedFilePaths.size} source/test files).",
+                            artifactPaths = listOf("docs/BLUEPRINT.json")
+                        )
+                        stageIdx++
+                    }
+
+                    FactoryStage.DEVELOPMENT_PLANNING -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.PLANNING_AGENT, inputSummary = "Syncing Room development tasks")
+                        val existingTitles = taskDao.getTasksForProjectSnapshot(project.id).map { it.title }.toSet()
+                        val plannedTasks = listOf(
+                            "[FRONTEND] Build responsive UI layout (index.html, styles.css)",
+                            "[DATABASE] Implement safe localStorage persistence (storage.js)",
+                            "[BACKEND] Implement core CRUD, validation & error handling (app.js)",
+                            "[QA] Run build verifier & automated tests (tests/run_tests.html)",
+                            "[SECURITY] Audit secrets, XSS & path safety",
+                            "[EXECUTIVE] Package verified docs & deliverable ZIP"
+                        )
+                        val createdNow = mutableListOf<String>()
+                        val ts = System.currentTimeMillis()
+                        for (title in plannedTasks) {
+                            if (title !in existingTitles) {
+                                taskDao.insertTask(
+                                    TaskEntity(
+                                        projectId = project.id,
+                                        title = title,
+                                        notes = "Managed by GYAMA Planning Agent",
+                                        status = TaskStatus.TODO,
+                                        createdAt = ts,
+                                        updatedAt = ts
+                                    )
+                                )
+                                createdNow += title
+                            }
+                        }
+                        markStage(
+                            stage,
+                            StageStatus.COMPLETED,
+                            FactoryAgentRole.PLANNING_AGENT,
+                            outputSummary = "Planned ${plannedTasks.size} Room tasks (${createdNow.size} newly added)."
+                        )
+                        stageIdx++
+                    }
+
+                    FactoryStage.MULTI_AGENT_TASK_ASSIGNMENT -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.EXECUTIVE_AI, inputSummary = "Verifying 9-agent dependency contracts")
+                        val contractsCount = AgentRoleRegistry.contracts.size
+                        val ts = System.currentTimeMillis()
+                        updateRun { current ->
+                            current.copy(
+                                agentExecutions = current.agentExecutions.map { ag ->
+                                    val contract = AgentRoleRegistry.contracts[ag.role]
+                                    if (ag.role == FactoryAgentRole.FRONTEND_AGENT ||
+                                        ag.role == FactoryAgentRole.BACKEND_AGENT ||
+                                        ag.role == FactoryAgentRole.DATABASE_AGENT ||
+                                        ag.role == FactoryAgentRole.SECURITY_AGENT ||
+                                        ag.role == FactoryAgentRole.QA_AGENT
+                                    ) {
+                                        ag.copy(
+                                            status = AgentExecutionStatus.WAITING_DEPENDENCY,
+                                            assignedTasks = ag.assignedTasks.coerceAtLeast(1),
+                                            lastSummary = contract?.completionCondition ?: "",
+                                            updatedAtMillis = ts
+                                        )
+                                    } else ag
+                                }
+                            )
+                        }
+                        markStage(
+                            stage,
+                            StageStatus.COMPLETED,
+                            FactoryAgentRole.EXECUTIVE_AI,
+                            outputSummary = "Assigned & isolated tasks across $contractsCount specialist agents."
+                        )
+                        stageIdx++
+                    }
+
+                    FactoryStage.SOURCE_CODE_GENERATION -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.BACKEND_AGENT, inputSummary = "Generating complete multi-file application code")
+                        val codePrompt = """
+                            You are GYAMA's Engineering Team (Frontend, Backend, Database, QA Agents).
+                            Generate a complete, clean, working application for:
+                            Project: ${project.name}
+                            Description: ${project.description}
+                            Requirements:
+                            ${project.requirements.ifBlank { requirementsSummary }}
+                            Architecture:
+                            ${architectureSummary.take(1000)}
+
+                            Strict requirements:
+                            1. Output complete files using EXACT markers:
+                               ===FILE: index.html===
+                               ...
+                               ===END_FILE===
+                               ===FILE: styles.css===
+                               ...
+                               ===END_FILE===
+                               ===FILE: storage.js===
+                               ...
+                               ===END_FILE===
+                               ===FILE: app.js===
+                               ...
+                               ===END_FILE===
+                               ===FILE: tests/tests.json===
+                               ...
+                               ===END_FILE===
+                               ===FILE: tests/run_tests.html===
+                               ...
+                               ===END_FILE===
+                            2. Every DOM id used in app.js (getElementById / querySelector('#id')) MUST exist in index.html.
+                            3. storage.js MUST use localStorage.getItem / setItem with try/catch around JSON.parse.
+                            4. app.js MUST include empty-input validation (.trim()) with visible error message, XSS escaping helper (escapeHtml or textContent), and CRUD handlers.
+                            5. Zero API keys, zero eval(), zero http:// external URLs.
+                        """.trimIndent()
+
+                        when (val outcome = aiProviderRepository.executeAgentPrompt(AiRequest(codePrompt, taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = false, maxTokens = 4096))) {
+                            is AiRoutingOutcome.Success -> {
+                                recordAgentAiMetrics(FactoryAgentRole.BACKEND_AGENT, outcome)
+                                recordAgentAiMetrics(FactoryAgentRole.FRONTEND_AGENT, outcome)
+                                recordAgentAiMetrics(FactoryAgentRole.DATABASE_AGENT, outcome)
+                                val extracted = FactoryCodeRepairEngine.extractMarkedFiles(outcome.response.text)
+                                if (extracted.isEmpty()) {
+                                    val err = "AI did not return structured ===FILE: ...=== artifacts."
+                                    markStage(stage, StageStatus.FAILED, FactoryAgentRole.BACKEND_AGENT, errorDetail = err)
+                                    updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
+                                    projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                    return run
+                                }
+                                generatedFilesInMemory = extracted
+                                val feTs = System.currentTimeMillis()
+                                updateRun { current ->
+                                    current.copy(
+                                        agentExecutions = current.agentExecutions.map { ag ->
+                                            if (ag.role == FactoryAgentRole.FRONTEND_AGENT) {
+                                                val doneCount = ag.completedTasks + 1
+                                                ag.copy(
+                                                    status = AgentExecutionStatus.COMPLETED,
+                                                    assignedTasks = maxOf(ag.assignedTasks, doneCount),
+                                                    completedTasks = doneCount,
+                                                    lastSummary = "Generated frontend UI & CSS modules.",
+                                                    updatedAtMillis = feTs
+                                                )
+                                            } else ag
+                                        }
+                                    )
+                                }
+                                markStage(
+                                    stage,
+                                    StageStatus.COMPLETED,
+                                    FactoryAgentRole.BACKEND_AGENT,
+                                    outputSummary = "Generated ${extracted.size} source/test file(s) via ${outcome.response.providerName}/${outcome.response.modelId}.",
+                                    artifactPaths = extracted.keys.toList()
+                                )
+                                stageIdx++
+                            }
+                            is AiRoutingOutcome.Failure -> return handleAiFailure(stage, FactoryAgentRole.BACKEND_AGENT, outcome)
+                        }
+                    }
+
+                    FactoryStage.FILE_AND_FOLDER_CREATION -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.DATABASE_AGENT, inputSummary = "Writing files safely to sandboxed workspace")
+                        if (generatedFilesInMemory.isEmpty()) {
+                            // Resuming directly at FILE_AND_FOLDER_CREATION or later: read existing files on disk
+                            val existingOnDisk = workspaceManager.listWorkspaceFiles(workspaceDir)
+                            if (existingOnDisk.isEmpty()) {
+                                // Roll back to SOURCE_CODE_GENERATION on resume
+                                stageIdx = FactoryStage.SOURCE_CODE_GENERATION.order - 1
+                                continue
+                            }
+                        } else {
+                            for ((relPath, content) in generatedFilesInMemory) {
+                                workspaceManager.writeWorkspaceFile(workspaceDir, relPath, content).getOrElse { ex ->
+                                    val msg = ex.message ?: "Failed writing $relPath"
+                                    markStage(stage, StageStatus.FAILED, FactoryAgentRole.DATABASE_AGENT, errorDetail = msg)
+                                    updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = msg) }
+                                    projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                    return run
+                                }
+                            }
+                        }
+                        val inventory = workspaceManager.listWorkspaceFiles(workspaceDir)
+                        updateRun { it.copy(artifacts = inventory) }
+                        advanceRoomTasks(project.id, listOf("[FRONTEND]", "[DATABASE]", "[BACKEND]"), TaskStatus.DONE)
+                        markStage(
+                            stage,
+                            StageStatus.COMPLETED,
+                            FactoryAgentRole.DATABASE_AGENT,
+                            outputSummary = "Persisted ${inventory.size} verified file(s) inside sandbox workspace.",
+                            artifactPaths = inventory.map { it.relativePath }
+                        )
+                        stageIdx++
+                    }
+
+                    FactoryStage.BUILD_AND_EXECUTION -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.BACKEND_AGENT, inputSummary = "Running real disk-backed build verification")
+                        val buildReport = buildAndTestEngine.runBuildVerification(workspaceDir, run.targetPlatform)
+                        updateRun { it.copy(buildReport = buildReport) }
+                        executionLogs += "BUILD: ${buildReport.summary} | Toolchain: ${buildReport.nativeToolchainStatus}"
+                        if (buildReport.passed) {
+                            markStage(
+                                stage,
+                                StageStatus.COMPLETED,
+                                FactoryAgentRole.BACKEND_AGENT,
+                                outputSummary = buildReport.summary
+                            )
+                            stageIdx++
+                        } else {
+                            val firstDiag = buildReport.diagnostics.firstOrNull()?.let { "${it.filePath}:${it.lineNumber} ${it.message}" } ?: buildReport.summary
+                            markStage(
+                                stage,
+                                StageStatus.FAILED,
+                                FactoryAgentRole.BACKEND_AGENT,
+                                errorDetail = firstDiag
+                            )
+                            markStage(
+                                FactoryStage.AUTOMATED_TESTING,
+                                StageStatus.SKIPPED,
+                                FactoryAgentRole.QA_AGENT,
+                                outputSummary = "Deferred until build errors are repaired."
+                            )
+                            // Route cleanly to ERROR_DETECTION (Stage 12)
+                            stageIdx = FactoryStage.ERROR_DETECTION.order - 1
+                        }
+                    }
+
+                    FactoryStage.AUTOMATED_TESTING -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.QA_AGENT, inputSummary = "Running automated verification & functional tests")
+                        val testReport = buildAndTestEngine.runAutomatedTests(workspaceDir, featureKeywords)
+                        updateRun { it.copy(testReport = testReport) }
+                        executionLogs += "TESTS: ${testReport.passedTests}/${testReport.totalTests} passed in ${testReport.durationMs}ms."
+                        if (testReport.passed) {
+                            advanceRoomTasks(project.id, listOf("[QA]"), TaskStatus.DONE)
+                            markStage(
+                                stage,
+                                StageStatus.COMPLETED,
+                                FactoryAgentRole.QA_AGENT,
+                                outputSummary = "${testReport.passedTests}/${testReport.totalTests} automated tests passed."
+                            )
+                            // No errors -> skip Error/Fix/Retest cleanly and go to Security Verification
+                            markStage(FactoryStage.ERROR_DETECTION, StageStatus.SKIPPED, FactoryAgentRole.QA_AGENT, outputSummary = "No errors detected.")
+                            markStage(FactoryStage.AUTOMATIC_BUG_FIXING, StageStatus.SKIPPED, FactoryAgentRole.FRONTEND_AGENT, outputSummary = "No bug fixes needed.")
+                            markStage(FactoryStage.RETESTING, StageStatus.SKIPPED, FactoryAgentRole.QA_AGENT, outputSummary = "All initial tests passed cleanly.")
+                            stageIdx = FactoryStage.SECURITY_AND_QUALITY_VERIFICATION.order - 1
+                        } else {
+                            val failDetail = testReport.cases.filter { !it.passed }.joinToString(" | ") { "${it.testId}: ${it.detail}" }
+                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.QA_AGENT, errorDetail = failDetail)
+                            stageIdx = FactoryStage.ERROR_DETECTION.order - 1
+                        }
+                    }
+
+                    FactoryStage.ERROR_DETECTION -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.QA_AGENT, inputSummary = "Analyzing build/test failure root causes")
+                        val diags = run.buildReport?.diagnostics.orEmpty()
+                        val failedTests = run.testReport?.cases?.filter { !it.passed }.orEmpty()
+                        val summary = buildString {
+                            if (diags.isNotEmpty()) append("${diags.size} build diagnostic(s): ${diags.first().category} at ${diags.first().filePath}:${diags.first().lineNumber}. ")
+                            if (failedTests.isNotEmpty()) append("${failedTests.size} test failure(s): ${failedTests.first().testId}.")
+                        }.ifBlank { "Verification error detected." }
+                        executionLogs += "ERROR_DETECTION: $summary"
+                        markStage(stage, StageStatus.COMPLETED, FactoryAgentRole.QA_AGENT, outputSummary = summary)
+                        stageIdx++
+                    }
+
+                    FactoryStage.AUTOMATIC_BUG_FIXING -> {
+                        val attemptNum = run.fixAttemptsCount + 1
+                        if (attemptNum > MAX_FIX_ATTEMPTS) {
+                            val err = "Exceeded maximum automatic repair limit ($MAX_FIX_ATTEMPTS attempts). Escalating to Executive AI."
+                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.FRONTEND_AGENT, errorDetail = err)
+                            updateRun { it.copy(status = FactoryRunStatus.FAILED, completedAtMillis = System.currentTimeMillis(), lastErrorSummary = err) }
+                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                            return run
+                        }
+                        markStage(
+                            stage,
+                            StageStatus.RUNNING,
+                            FactoryAgentRole.FRONTEND_AGENT,
+                            inputSummary = "Repair attempt #$attemptNum of $MAX_FIX_ATTEMPTS",
+                            incrementRetry = true
+                        )
+                        val diags = run.buildReport?.diagnostics.orEmpty()
+                        val failedTests = run.testReport?.cases?.filter { !it.passed }.orEmpty()
+                        val repairOutcome = repairEngine.attemptTargetedFix(
+                            projectDir = workspaceDir,
+                            projectName = project.name,
+                            requirements = project.requirements.ifBlank { requirementsSummary },
+                            diagnostics = diags,
+                            failedTests = failedTests,
+                            previousRecoveryAttempts = run.recoveryHistory,
+                            knownAvoidanceNotes = knownFailureAvoidance,
+                            executeAi = { req ->
+                                aiProviderRepository.executeAgentPrompt(req)
+                            }
+                        )
+                        val rootCause = diags.firstOrNull()?.let { "${it.category}@${it.filePath}:${it.lineNumber}: ${it.message}" }
+                            ?: failedTests.firstOrNull()?.let { "${it.testId}: ${it.detail}" }
+                            ?: "Unknown error"
+                        val errCat = diags.firstOrNull()?.category ?: failedTests.firstOrNull()?.testId ?: "BUILD_TEST_ERROR"
+
+                        if (repairOutcome.quotaPausedResetMillis != null) {
+                            return handleAiFailure(
+                                stage,
+                                FactoryAgentRole.FRONTEND_AGENT,
+                                AiRoutingOutcome.Failure(
+                                    errorKey = "ai_all_providers_failed",
+                                    detailMessage = repairOutcome.abortedError ?: "Quota pause during repair",
+                                    earliestResetAtMillis = repairOutcome.quotaPausedResetMillis
+                                )
+                            )
+                        }
+
+                        val rec = RecoveryAttemptRecord(
+                            attemptNumber = attemptNum,
+                            stage = stage,
+                            errorCategory = errCat,
+                            rootCause = rootCause,
+                            appliedFixSummary = repairOutcome.appliedFixSummary,
+                            outcome = if (repairOutcome.modifiedFiles.isNotEmpty()) "PENDING_RETEST" else "FAILED",
+                            timestampMillis = System.currentTimeMillis()
+                        )
+                        val inventory = workspaceManager.listWorkspaceFiles(workspaceDir)
+                        updateRun {
+                            it.copy(
+                                fixAttemptsCount = attemptNum,
+                                totalTokensUsed = it.totalTokensUsed + repairOutcome.tokensUsed,
+                                recoveryHistory = it.recoveryHistory + rec,
+                                artifacts = inventory
+                            )
+                        }
+                        if (repairOutcome.modifiedFiles.isEmpty()) {
+                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.FRONTEND_AGENT, errorDetail = repairOutcome.appliedFixSummary)
+                            aiProviderRepository.recordFactoryKnowledge(
+                                succeeded = false,
+                                summary = "Repair attempt #$attemptNum failed to modify files for ${project.name}",
+                                failureReason = repairOutcome.abortedError ?: repairOutcome.appliedFixSummary,
+                                errorCategory = errCat,
+                                recoveryAction = repairOutcome.appliedFixSummary,
+                                recoverySucceeded = false
+                            )
+                            updateRun { it.copy(status = FactoryRunStatus.FAILED, completedAtMillis = System.currentTimeMillis(), lastErrorSummary = repairOutcome.appliedFixSummary) }
+                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                            return run
+                        }
+                        markStage(
+                            stage,
+                            StageStatus.COMPLETED,
+                            FactoryAgentRole.FRONTEND_AGENT,
+                            outputSummary = repairOutcome.appliedFixSummary,
+                            artifactPaths = repairOutcome.modifiedFiles
+                        )
+                        stageIdx++
+                    }
+
+                    FactoryStage.RETESTING -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.QA_AGENT, inputSummary = "Re-verifying build and full test suite after bug fix")
+                        val newBuild = buildAndTestEngine.runBuildVerification(workspaceDir, run.targetPlatform)
+                        val newTests = if (newBuild.passed) {
+                            buildAndTestEngine.runAutomatedTests(workspaceDir, featureKeywords)
+                        } else {
+                            null
+                        }
+                        val overallOk = newBuild.passed && (newTests?.passed == true)
+                        val lastRec = run.recoveryHistory.lastOrNull()
+                        val updatedHistory = if (lastRec != null) {
+                            run.recoveryHistory.dropLast(1) + lastRec.copy(
+                                outcome = if (overallOk) "VERIFIED_FIX" else "FAILED"
+                            )
+                        } else {
+                            run.recoveryHistory
+                        }
+                        updateRun {
+                            it.copy(
+                                buildReport = newBuild,
+                                testReport = newTests ?: it.testReport,
+                                recoveryHistory = updatedHistory
+                            )
+                        }
+
+                        if (overallOk) {
+                            // Promote previously failed Build & Test stages cleanly now that disk files pass
+                            markStage(FactoryStage.BUILD_AND_EXECUTION, StageStatus.COMPLETED, FactoryAgentRole.BACKEND_AGENT, outputSummary = "Passed after verified fix: ${newBuild.summary}")
+                            markStage(FactoryStage.AUTOMATED_TESTING, StageStatus.COMPLETED, FactoryAgentRole.QA_AGENT, outputSummary = "Passed after verified fix: ${newTests!!.passedTests}/${newTests.totalTests} tests passed.")
+                            advanceRoomTasks(project.id, listOf("[QA]"), TaskStatus.DONE)
+
+                            if (lastRec != null) {
+                                aiProviderRepository.recordFactoryKnowledge(
+                                    succeeded = true,
+                                    summary = "Verified fix for ${lastRec.errorCategory} in ${project.name}",
+                                    failureReason = lastRec.rootCause,
+                                    errorCategory = lastRec.errorCategory,
+                                    recoveryAction = lastRec.appliedFixSummary,
+                                    recoverySucceeded = true
+                                )
+                            }
+                            markStage(stage, StageStatus.COMPLETED, FactoryAgentRole.QA_AGENT, outputSummary = "Retest PASS: build & all ${newTests.totalTests} tests verified.")
+                            stageIdx = FactoryStage.SECURITY_AND_QUALITY_VERIFICATION.order - 1
+                        } else {
+                            if (lastRec != null) {
+                                aiProviderRepository.recordFactoryKnowledge(
+                                    succeeded = false,
+                                    summary = "Unverified fix attempt #${lastRec.attemptNumber} failed retest in ${project.name}",
+                                    failureReason = newBuild.diagnostics.firstOrNull()?.message
+                                        ?: newTests?.cases?.firstOrNull { !it.passed }?.detail
+                                        ?: "Retest failed",
+                                    errorCategory = lastRec.errorCategory,
+                                    recoveryAction = lastRec.appliedFixSummary,
+                                    recoverySucceeded = false
+                                )
+                            }
+                            if (run.fixAttemptsCount < MAX_FIX_ATTEMPTS) {
+                                markStage(stage, StageStatus.FAILED, FactoryAgentRole.QA_AGENT, errorDetail = "Retest failed; initiating next repair iteration.")
+                                stageIdx = FactoryStage.ERROR_DETECTION.order - 1
+                            } else {
+                                val finalErr = "Retest failed after $MAX_FIX_ATTEMPTS repair attempts."
+                                markStage(stage, StageStatus.FAILED, FactoryAgentRole.QA_AGENT, errorDetail = finalErr)
+                                updateRun { it.copy(status = FactoryRunStatus.FAILED, completedAtMillis = System.currentTimeMillis(), lastErrorSummary = finalErr) }
+                                projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                                return run
+                            }
+                        }
+                    }
+
+                    FactoryStage.SECURITY_AND_QUALITY_VERIFICATION -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.SECURITY_AGENT, inputSummary = "Scanning code, logs & workspace sandbox integrity")
+                        val secReport = buildAndTestEngine.runSecurityAndQualityScan(workspaceDir, executionLogs)
+                        updateRun { it.copy(securityReport = secReport) }
+                        if (!secReport.passed) {
+                            val secErr = secReport.findings.joinToString("; ") { "${it.filePath}: ${it.category} - ${it.detail}" }
+                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.SECURITY_AGENT, errorDetail = secErr)
+                            updateRun { it.copy(status = FactoryRunStatus.FAILED, completedAtMillis = System.currentTimeMillis(), lastErrorSummary = secErr) }
+                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
+                            aiProviderRepository.recordFactoryKnowledge(
+                                succeeded = false,
+                                summary = "Security gate blocked delivery for ${project.name}",
+                                failureReason = secErr,
+                                errorCategory = "SECURITY_GATE_BLOCKED",
+                                recoverySucceeded = false
+                            )
+                            return run
+                        }
+                        advanceRoomTasks(project.id, listOf("[SECURITY]"), TaskStatus.DONE)
+                        markStage(
+                            stage,
+                            StageStatus.COMPLETED,
+                            FactoryAgentRole.SECURITY_AGENT,
+                            outputSummary = "Scanned ${secReport.scannedFilesCount} files: 0 secret leaks, traversal guard active."
+                        )
+                        stageIdx++
+                    }
+
+                    FactoryStage.FINAL_ARTIFACT_GENERATION -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.PRODUCT_AGENT, inputSummary = "Generating README, Architecture, User Guide & Verification Report")
+                        val docPaths = generateProjectDocumentation(project, workspaceDir, run)
+                        val inventory = workspaceManager.listWorkspaceFiles(workspaceDir)
+                        updateRun { it.copy(artifacts = inventory) }
+                        markStage(
+                            stage,
+                            StageStatus.COMPLETED,
+                            FactoryAgentRole.PRODUCT_AGENT,
+                            outputSummary = "Generated ${docPaths.size} documentation files (${inventory.size} total workspace artifacts).",
+                            artifactPaths = docPaths
+                        )
+                        stageIdx++
+                    }
+
+                    FactoryStage.ZIP_AND_DOCUMENTATION_DELIVERY -> {
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.EXECUTIVE_AI, inputSummary = "Creating verified secret-free ZIP archive")
+                        val zipBytes = workspaceManager.createVerifiedZipBytes(workspaceDir).getOrElse { ex ->
+                            val msg = ex.message ?: "ZIP creation blocked by security verification."
+                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.EXECUTIVE_AI, errorDetail = msg)
+                            updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = msg) }
+                            return run
+                        }
+                        val safeSlug = project.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { "project_${project.id}" }
+                        val exportRes = exporter.exportZipBytes("${safeSlug}_${project.id}_product.zip", zipBytes)
+                        val deliverableId = deliverableDao.insert(
+                            DeliverableFileEntity(
+                                projectId = project.id,
+                                fileName = exportRes.fileName,
+                                filePath = exportRes.absolutePath,
+                                format = "ZIP",
+                                sizeBytes = exportRes.sizeBytes
+                            )
+                        )
+                        advanceRoomTasks(project.id, listOf("[EXECUTIVE]"), TaskStatus.DONE)
+                        val completedAt = System.currentTimeMillis()
+                        projectDao.updateProjectStatusOnly(project.id, ProjectStatus.COMPLETED, completedAt)
+
+                        updateRun {
+                            it.copy(
+                                status = FactoryRunStatus.COMPLETED,
+                                completedAtMillis = completedAt,
+                                totalDurationMs = (completedAt - it.startedAtMillis).coerceAtLeast(1L),
+                                zipFileName = exportRes.fileName,
+                                zipDeliverablePath = exportRes.absolutePath,
+                                zipSizeBytes = exportRes.sizeBytes,
+                                zipSavedToDownloads = exportRes.savedToDownloads
+                            )
+                        }
+                        markStage(
+                            stage,
+                            StageStatus.COMPLETED,
+                            FactoryAgentRole.EXECUTIVE_AI,
+                            outputSummary = "Delivered ${exportRes.fileName} (${exportRes.sizeBytes} B, deliverable #$deliverableId).",
+                            artifactPaths = listOf(exportRes.fileName)
+                        )
+                        notificationDao.insert(
+                            NotificationEntity(
+                                titleEn = "Product Delivered (ZIP Ready)",
+                                titleMr = "उत्पादन तयार झाले (ZIP पॅकेज उपलब्ध)",
+                                messageEn = "\"${project.name}\" passed build, tests & security checks and saved ${exportRes.fileName}.",
+                                messageMr = "\"${project.name}\" बिल्ड, चाचण्या व सुरक्षा तपासणी पूर्ण करून ${exportRes.fileName} तयार झाले आहे.",
+                                createdAt = completedAt
+                            )
+                        )
+                        stageIdx++
+                    }
+                }
+            }
+        } catch (ce: CancellationException) {
+            val ts = System.currentTimeMillis()
+            runStore.saveRun(
+                run.copy(
+                    status = FactoryRunStatus.INTERRUPTED,
+                    updatedAtMillis = ts,
+                    lastErrorSummary = "Run paused/interrupted at stage ${run.stages.getOrNull(run.currentStageIndex)?.stage?.name}."
+                )
+            )
+            throw ce
+        } catch (ex: Exception) {
+            val ts = System.currentTimeMillis()
+            val safeErr = ApiKeyManager.redactSecrets(ex.message ?: ex::class.java.simpleName)
+            runStore.saveRun(
+                run.copy(
+                    status = FactoryRunStatus.FAILED,
+                    updatedAtMillis = ts,
+                    completedAtMillis = ts,
+                    lastErrorSummary = safeErr
+                )
+            )
+            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, ts)
+        }
+        return run
+    }
+
+    private suspend fun advanceRoomTasks(projectId: Long, prefixes: List<String>, newStatus: TaskStatus) {
+        val now = System.currentTimeMillis()
+        val tasks = taskDao.getTasksForProjectSnapshot(projectId)
+        for (t in tasks) {
+            if (prefixes.any { t.title.startsWith(it) } && t.status != newStatus) {
+                taskDao.updateTask(t.copy(status = newStatus, updatedAt = now))
+            }
+        }
+    }
+
+    private fun extractFeatureKeywords(project: ProjectEntity): List<String> {
+        val raw = "${project.name} ${project.description} ${project.requirements}".lowercase()
+        val candidates = listOf("task", "add", "edit", "delete", "complete", "local")
+        return candidates.filter { raw.contains(it) }
+    }
+
+    private fun generateProjectDocumentation(
+        project: ProjectEntity,
+        workspaceDir: File,
+        run: FactoryProjectRun
+    ): List<String> {
+        val written = mutableListOf<String>()
+        val readme = buildString {
+            appendLine("# ${project.name}")
+            appendLine()
+            appendLine("Generated cleanly by GYAMA Autonomous Product Factory.")
+            appendLine("- **Target Platform:** ${run.targetPlatform.name}")
+            appendLine("- **Run ID:** `${run.runId}`")
+            appendLine("- **Build Engine:** ${run.buildReport?.engineName ?: "N/A"}")
+            appendLine("- **Native Toolchain Notice:** ${run.buildReport?.nativeToolchainStatus ?: "N/A"}")
+            appendLine()
+            appendLine("## Overview")
+            appendLine(project.description.ifBlank { "No description provided." })
+            appendLine()
+            appendLine("## Requirements")
+            appendLine(project.requirements.ifBlank { "No explicit requirements listed." })
+            appendLine()
+            appendLine("## Workspace Files")
+            run.artifacts.forEach { f ->
+                appendLine("- `${f.relativePath}` (${f.sizeBytes} bytes, ${f.lineCount} lines)")
+            }
+        }
+        workspaceManager.writeWorkspaceFile(workspaceDir, "docs/README.md", readme)
+            .onSuccess { written += it.relativePath }
+
+        val archDoc = buildString {
+            appendLine("# Architecture — ${project.name}")
+            appendLine()
+            appendLine("## Multi-Agent Pipeline Execution")
+            FactoryAgentRole.entries.forEach { role ->
+                val ag = run.agentExecutions.firstOrNull { it.role == role }
+                appendLine("- **${role.titleEn}**: ${ag?.status?.name ?: "IDLE"} (completed: ${ag?.completedTasks ?: 0})")
+            }
+        }
+        workspaceManager.writeWorkspaceFile(workspaceDir, "docs/ARCHITECTURE.md", archDoc)
+            .onSuccess { written += it.relativePath }
+
+        val guideDoc = buildString {
+            appendLine("# User Guide — ${project.name}")
+            appendLine()
+            appendLine("1. Extract the delivered `.zip` package.")
+            appendLine("2. Open `index.html` in any modern desktop or mobile browser.")
+            appendLine("3. Open `tests/run_tests.html` in a browser to view/run the bundled self-test page.")
+            appendLine("4. All app data persists locally in browser `localStorage` with JSON error recovery.")
+        }
+        workspaceManager.writeWorkspaceFile(workspaceDir, "docs/USER_GUIDE.md", guideDoc)
+            .onSuccess { written += it.relativePath }
+
+        val reportDoc = buildString {
+            appendLine("# Build, Test & Security Verification Report — ${project.name}")
+            appendLine()
+            appendLine("## Build Verification")
+            appendLine("- **Passed:** ${run.buildReport?.passed ?: false}")
+            appendLine("- **Files Checked:** ${run.buildReport?.filesChecked ?: 0}")
+            appendLine("- **Summary:** ${run.buildReport?.summary ?: "N/A"}")
+            appendLine("- **Toolchain Honesty Note:** ${run.buildReport?.nativeToolchainStatus ?: "N/A"}")
+            appendLine()
+            appendLine("## Automated Tests (${run.testReport?.passedTests ?: 0}/${run.testReport?.totalTests ?: 0})")
+            run.testReport?.cases?.forEach { c ->
+                appendLine("- [${if (c.passed) "PASS" else "FAIL"}] `${c.testId}` — ${c.name}: ${c.detail}")
+            }
+            appendLine()
+            appendLine("## Security & Quality Scan")
+            appendLine("- **Passed:** ${run.securityReport?.passed ?: false}")
+            appendLine("- **Blocked Secret Leaks:** ${run.securityReport?.blockedSecretsCount ?: 0}")
+            appendLine("- **Path Traversal Guard:** ${run.securityReport?.pathTraversalBlocked ?: false}")
+            if (run.recoveryHistory.isNotEmpty()) {
+                appendLine()
+                appendLine("## Error Recovery & Fixes")
+                run.recoveryHistory.forEach { r ->
+                    appendLine("- Attempt #${r.attemptNumber} [${r.outcome}] (${r.errorCategory}): ${r.appliedFixSummary}")
+                }
+            }
+        }
+        workspaceManager.writeWorkspaceFile(workspaceDir, "docs/BUILD_TEST_REPORT.md", reportDoc)
+            .onSuccess { written += it.relativePath }
+
+        return written
+    }
+
+    companion object {
+        const val MAX_FIX_ATTEMPTS = 3
+    }
+}

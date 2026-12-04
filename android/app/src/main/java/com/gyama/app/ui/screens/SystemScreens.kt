@@ -37,6 +37,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.gyama.app.core.domain.AppLanguage
 import com.gyama.app.core.export.FileShareHelper
+import com.gyama.app.core.factory.AgentExecutionStatus
+import com.gyama.app.core.factory.AgentRoleRegistry
+import com.gyama.app.core.factory.FactoryAgentRole
+import com.gyama.app.core.factory.FactoryRunStatus
+import com.gyama.app.core.factory.StageStatus
+import com.gyama.app.core.future.LiveCompanyAgentCatalog
 import com.gyama.app.core.future.ModuleConnectionState
 import com.gyama.app.core.localization.AppStrings
 import com.gyama.app.ui.viewmodel.AiProviderUiState
@@ -44,10 +50,31 @@ import com.gyama.app.ui.viewmodel.ExportFeedbackState
 import com.gyama.app.ui.viewmodel.GyamaUiState
 import com.gyama.app.ui.viewmodel.GyamaViewModel
 
-// 7. AGENT MONITOR SCREEN (HONEST STATUS)
+// 7. AGENT MONITOR SCREEN (LIVE 9-AGENT COMPANY STATUS & PIPELINE RUNS)
 @Composable
-fun AgentMonitorScreen(state: GyamaUiState) {
+fun AgentMonitorScreen(
+    state: GyamaUiState,
+    aiState: AiProviderUiState = AiProviderUiState(),
+    viewModel: GyamaViewModel? = null,
+    onOpenProjectDetail: (Long) -> Unit = {}
+) {
     val lang = state.settings.language
+    val hasReadyAi = aiState.readyProviders.isNotEmpty()
+    val modulesById = LiveCompanyAgentCatalog.resolveModules(hasReadyAi).associateBy { it.id }
+    val runs = state.factoryRuns.values.sortedByDescending { it.updatedAtMillis }
+
+    fun moduleIdForRole(role: FactoryAgentRole): String = when (role) {
+        FactoryAgentRole.EXECUTIVE_AI -> "executive_ai"
+        FactoryAgentRole.PRODUCT_AGENT -> "product_agent"
+        FactoryAgentRole.RESEARCH_AGENT -> "research_agent"
+        FactoryAgentRole.PLANNING_AGENT -> "planning_agent"
+        FactoryAgentRole.FRONTEND_AGENT -> "frontend_agent"
+        FactoryAgentRole.BACKEND_AGENT -> "backend_agent"
+        FactoryAgentRole.DATABASE_AGENT -> "database_agent"
+        FactoryAgentRole.QA_AGENT -> "qa_agent"
+        FactoryAgentRole.SECURITY_AGENT -> "security_agent"
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -57,42 +84,169 @@ fun AgentMonitorScreen(state: GyamaUiState) {
             Surface(
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-            ) {
-                Text(
-                    text = AppStrings.get(lang, "agents_honest_banner"),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(14.dp)
+                border = BorderStroke(
+                    1.dp,
+                    if (hasReadyAi) MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
+                    else MaterialTheme.colorScheme.outline
                 )
-            }
-        }
-
-        items(state.plannedAgents, key = { it.id }) { agent ->
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
             ) {
-                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     Text(
-                        text = if (lang == AppLanguage.MARATHI) agent.nameMr else agent.nameEn,
-                        style = MaterialTheme.typography.titleMedium
+                        text = AppStrings.get(lang, "agents_live_header"),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = if (hasReadyAi) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = if (agent.state == ModuleConnectionState.LOCAL_ONLY) {
-                            AppStrings.get(lang, "label_local_only")
-                        } else {
-                            AppStrings.get(lang, "label_not_connected")
-                        },
+                        text = AppStrings.get(lang, "agents_live_sub"),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "${AppStrings.get(lang, "ai_ready_providers")}: ${aiState.readyProviders.size} · ${AppStrings.get(lang, "agents_tasks_label")}: ${state.factoryDashboard.completedAgentTasks}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
+                }
+            }
+        }
+
+        items(FactoryAgentRole.entries, key = { it.name }) { role ->
+            val module = modulesById[moduleIdForRole(role)]
+            val contract = AgentRoleRegistry.contracts[role]
+            val roleExecutions = runs.mapNotNull { r -> r.agentExecutions.firstOrNull { it.role == role } }
+            val latestExec = roleExecutions.maxByOrNull { it.updatedAtMillis }
+            val totalDone = roleExecutions.sumOf { it.completedTasks }
+            val totalTokens = roleExecutions.sumOf { it.tokensUsed }
+            val connectionLabel = when (module?.state) {
+                ModuleConnectionState.CONNECTED -> AppStrings.get(lang, "agents_state_connected")
+                ModuleConnectionState.LOCAL_ONLY -> AppStrings.get(lang, "label_local_only")
+                else -> AppStrings.get(lang, "label_not_connected")
+            }
+            val liveExecStatus = latestExec?.status ?: AgentExecutionStatus.IDLE
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(
+                    1.dp,
+                    when (liveExecStatus) {
+                        AgentExecutionStatus.RUNNING -> MaterialTheme.colorScheme.primary
+                        AgentExecutionStatus.FAILED -> MaterialTheme.colorScheme.error.copy(alpha = 0.6f)
+                        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                    }
+                )
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     Text(
-                        text = if (lang == AppLanguage.MARATHI) agent.roleMr else agent.roleEn,
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = if (lang == AppLanguage.MARATHI) role.titleMr else role.titleEn,
+                        style = MaterialTheme.typography.titleMedium
                     )
+                    Text(
+                        text = "$connectionLabel  ·  ${liveExecStatus.name}  ·  ${AppStrings.get(lang, "agents_tasks_label")}: $totalDone" +
+                            (if (totalTokens > 0L) "  ·  ${totalTokens} tok" else ""),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (liveExecStatus == AgentExecutionStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    )
+                    if (module != null) {
+                        Text(
+                            text = if (lang == AppLanguage.MARATHI) module.roleMr else module.roleEn,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    if (!latestExec?.lastSummary.isNullOrBlank()) {
+                        Text(
+                            text = latestExec?.lastSummary.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    } else if (contract != null) {
+                        Text(
+                            text = "Contract: ${contract.outputs.joinToString(", ")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        item {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = AppStrings.get(lang, "agents_pipeline_runs_header"),
+                style = MaterialTheme.typography.titleMedium
+            )
+        }
+
+        if (runs.isEmpty()) {
+            item {
+                Text(
+                    text = AppStrings.get(lang, "agents_no_runs_yet"),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
+            items(runs, key = { it.runId }) { run ->
+                val doneStages = run.stages.count { it.status == StageStatus.COMPLETED || it.status == StageStatus.SKIPPED }
+                val isResumable = run.status == FactoryRunStatus.PAUSED_QUOTA || run.status == FactoryRunStatus.INTERRUPTED
+                val isRunning = run.status == FactoryRunStatus.RUNNING || run.projectId in state.activeFactoryProjectIds
+
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = run.projectName,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = "${factoryRunStatusLabel(lang, run.status)} · $doneStages/${run.stages.size} · ${run.totalDurationMs / 1000}s · ${run.totalTokensUsed} tok",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (run.status == FactoryRunStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                        )
+                        if (run.lastErrorSummary.isNotBlank() && run.status != FactoryRunStatus.COMPLETED) {
+                            Text(
+                                text = run.lastErrorSummary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { onOpenProjectDetail(run.projectId) }) {
+                                Text(AppStrings.get(lang, "nav_project_details"))
+                            }
+                            if (viewModel != null && isResumable) {
+                                Button(
+                                    onClick = { viewModel.resumeAutonomousFactory(run.projectId) },
+                                    enabled = hasReadyAi
+                                ) {
+                                    Text(AppStrings.get(lang, "factory_resume_btn"))
+                                }
+                            } else if (viewModel != null && isRunning) {
+                                OutlinedButton(onClick = { viewModel.cancelAutonomousFactory(run.projectId) }) {
+                                    Text(AppStrings.get(lang, "factory_cancel_btn"))
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
