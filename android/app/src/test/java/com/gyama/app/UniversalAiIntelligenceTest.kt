@@ -1375,6 +1375,7 @@ class UniversalAiIntelligenceTest {
                     modelId = "stale-preseeded-model",
                     displayName = "Stale Seeded",
                     isFreeVerified = true,
+                    freeTierEligible = true,
                     isEnabled = true,
                     isDefault = true,
                     isDiscovered = false
@@ -1386,6 +1387,7 @@ class UniversalAiIntelligenceTest {
                     modelId = "legacy-seeded-used",
                     displayName = "Legacy Seeded Used",
                     isFreeVerified = true,
+                    freeTierEligible = true,
                     isEnabled = true,
                     isDefault = false,
                     isDiscovered = false,
@@ -1400,6 +1402,7 @@ class UniversalAiIntelligenceTest {
                 modelId = "live-discovered-model",
                 displayName = "Live Discovered",
                 isFreeVerified = true,
+                freeTierEligible = true,
                 isEnabled = true,
                 isDiscovered = true,
                 capabilityTestSummary = ModelRegistrationProfileCodec.withDiscoveredKey("", key.id)
