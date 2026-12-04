@@ -123,7 +123,11 @@ class AiRoutingEngine(
                 it.providerId == provider.id &&
                     it.isEnabled &&
                     it.isChatCapable &&
-                    !it.accountAccessStatus.equals("NON_CHAT", ignoreCase = true)
+                    (it.isDiscovered || it.accountAccessStatus.equals("MANUAL", ignoreCase = true)) &&
+                    !it.accountAccessStatus.equals("NON_CHAT", ignoreCase = true) &&
+                    !it.accountAccessStatus.equals("UNAVAILABLE", ignoreCase = true) &&
+                    !it.accountAccessStatus.equals("NEEDS_REVALIDATION", ignoreCase = true) &&
+                    !it.accountAccessStatus.equals("SEEDED_REMOVED", ignoreCase = true)
             }
             for (model in providerModels) {
                 // Capability checks
@@ -133,6 +137,15 @@ class AiRoutingEngine(
                 if (model.contextWindow != null && model.contextWindow < requiredContext) continue
                 // Quota & cooldown check
                 if (!quotaManager.canFinishWithinQuota(provider, model, usageRecords, request.maxTokens, nowMillis)) continue
+
+                // Strict per-key isolation: if model has discovered key bindings, never pair with unrelated keys
+                val boundKeyIds = ModelRegistrationProfileCodec.discoveredKeyIds(model.capabilityTestSummary)
+                val eligibleKeys = if (boundKeyIds.isNotEmpty()) {
+                    providerKeys.filter { it.id in boundKeyIds }
+                } else {
+                    providerKeys
+                }
+                if (eligibleKeys.isEmpty()) continue
 
                 val eval = ModelPolicyEngine.evaluateModel(
                     provider = provider,
@@ -169,7 +182,7 @@ class AiRoutingEngine(
                     else -> 9
                 }
 
-                for (key in providerKeys) {
+                for (key in eligibleKeys) {
                     allCandidates += RoutingCandidate(
                         provider = provider,
                         key = key,
@@ -258,7 +271,18 @@ class AiRoutingEngine(
         if (candidates.isEmpty()) {
             val paidCandidates = models.filter { m ->
                 val p = providers.firstOrNull { it.id == m.providerId } ?: return@filter false
-                val hasKey = keys.any { it.providerId == p.id && it.isEnabled && apiKeyManager.hasKey(it.id) }
+                val isEligibleSource = (m.isDiscovered || m.accountAccessStatus.equals("MANUAL", ignoreCase = true)) &&
+                    !m.accountAccessStatus.equals("NEEDS_REVALIDATION", ignoreCase = true) &&
+                    !m.accountAccessStatus.equals("SEEDED_REMOVED", ignoreCase = true) &&
+                    !m.accountAccessStatus.equals("UNAVAILABLE", ignoreCase = true)
+                if (!isEligibleSource) return@filter false
+                val boundKeys = ModelRegistrationProfileCodec.discoveredKeyIds(m.capabilityTestSummary)
+                val hasKey = keys.any {
+                    it.providerId == p.id &&
+                        it.isEnabled &&
+                        apiKeyManager.hasKey(it.id) &&
+                        (boundKeys.isEmpty() || it.id in boundKeys)
+                }
                 hasKey && ModelPolicyEngine.evaluateModel(p, m, entitlements, usageRecords, true, nowMillis).requiresExplicitPaidApproval
             }
             val earliestReset = usageRecords.mapNotNull { it.resetAtMillis ?: it.cooldownUntilMillis }.filter { it > nowMillis }.minOrNull()

@@ -413,10 +413,10 @@ class MultiAiProviderSystemTest {
             AiApiKeyEntity("key_cerebras", "cerebras", "Cerebras Free", "••••5678", isEnabled = true)
         )
         val models = listOf(
-            AiModelEntity(1, "paid_example", "paid-1", "Paid 1", isFreeVerified = true, isEnabled = true, isDefault = true),
-            AiModelEntity(2, "groq", "llama-3.3-70b-versatile", "Llama 70B", isFreeVerified = true, isEnabled = true, isDefault = true),
-            AiModelEntity(3, "groq", "llama-3.1-8b-instant", "Llama 8B", isFreeVerified = true, isEnabled = true, isDefault = false),
-            AiModelEntity(4, "cerebras", "llama-3.3-70b", "Llama 70B", isFreeVerified = true, isEnabled = true, isDefault = true)
+            AiModelEntity(1, "paid_example", "paid-1", "Paid 1", isFreeVerified = true, isEnabled = true, isDefault = true, isDiscovered = true),
+            AiModelEntity(2, "groq", "llama-3.3-70b-versatile", "Llama 70B", isFreeVerified = true, isEnabled = true, isDefault = true, isDiscovered = true),
+            AiModelEntity(3, "groq", "llama-3.1-8b-instant", "Llama 8B", isFreeVerified = true, isEnabled = true, isDefault = false, isDiscovered = true),
+            AiModelEntity(4, "cerebras", "llama-3.3-70b", "Llama 70B", isFreeVerified = true, isEnabled = true, isDefault = true, isDiscovered = true)
         )
 
         val outcome = engine.routeAndExecute(

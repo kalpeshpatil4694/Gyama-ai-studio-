@@ -887,7 +887,9 @@ private fun ConnectedProviderCard(
                 }
             }
 
-            if (!p.lastError.isNullOrBlank() && effectiveHealth != ProviderHealthStatus.CONNECTED) {
+            val discoveryFailed = p.lastCatalogFailedAt != null &&
+                p.lastCatalogFailedAt >= (p.lastCatalogRefreshAt ?: 0L)
+            if (!p.lastError.isNullOrBlank() && (effectiveHealth != ProviderHealthStatus.CONNECTED || discoveryFailed)) {
                 Text(
                     text = p.lastError,
                     style = MaterialTheme.typography.bodySmall,

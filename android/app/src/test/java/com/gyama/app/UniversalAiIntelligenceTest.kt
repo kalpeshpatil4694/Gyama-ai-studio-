@@ -11,6 +11,7 @@ import com.gyama.app.core.ai.AiRoutingOutcome
 import com.gyama.app.core.ai.AiTaskType
 import com.gyama.app.core.ai.ApiFormat
 import com.gyama.app.core.ai.AuthType
+import com.gyama.app.core.ai.BuiltInProviderCatalog
 import com.gyama.app.core.ai.EntitlementPlanType
 import com.gyama.app.core.ai.EntitlementVerificationStatus
 import com.gyama.app.core.ai.ModelAvailabilityStatus
@@ -24,17 +25,27 @@ import com.gyama.app.core.ai.ProviderAdapterRegistry
 import com.gyama.app.core.ai.ProviderHealthStatus
 import com.gyama.app.core.ai.ProviderIdentifier
 import com.gyama.app.core.ai.QuotaSourceType
+import com.gyama.app.core.domain.ProjectPriority
+import com.gyama.app.core.domain.ProjectStatus
+import com.gyama.app.core.domain.TaskStatus
 import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.core.security.SecretKeyStore
 import com.gyama.app.data.local.GyamaDatabase
+import com.gyama.app.data.local.entity.AiApiKeyEntity
+import com.gyama.app.data.local.entity.AiChatMessageEntity
 import com.gyama.app.data.local.entity.AiEntitlementEntity
 import com.gyama.app.data.local.entity.AiModelEntity
+import com.gyama.app.data.local.entity.AiQuotaUsageEntity
+import com.gyama.app.data.local.entity.OperationalKnowledgeEntity
+import com.gyama.app.data.local.entity.ProjectEntity
+import com.gyama.app.data.local.entity.TaskEntity
 import com.gyama.app.data.repository.AiProviderRepository
 import com.gyama.app.data.repository.CustomProviderInput
 import com.gyama.app.ui.viewmodel.ModelIntelligenceFilter
 import com.gyama.app.ui.viewmodel.matchesIntelligenceFilter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
@@ -210,7 +221,10 @@ class UniversalAiIntelligenceTest {
 
             // 8: Paid-priced model (Gemini 2.5 Flash has $0.15/$0.60 public price) with Free Quota -> READY_FREE_QUOTA
             val gemini = db.aiProviderDao().getProviderById("google_gemini")!!
-            val geminiFlash = db.aiModelDao().findByProviderAndModelId("google_gemini", "gemini-2.5-flash")!!
+            val geminiFlash = BuiltInProviderCatalog.builtInProviders
+                .first { it.provider.id == "google_gemini" }
+                .starterModels
+                .first { it.modelId == "gemini-2.5-flash" }
             val eval8 = ModelPolicyEngine.evaluateModel(gemini, geminiFlash, hasValidKey = true)
             assertEquals(ModelAvailabilityStatus.READY_FREE_QUOTA, eval8.status)
             assertTrue(eval8.eligibleForAutoRouting)
@@ -238,7 +252,10 @@ class UniversalAiIntelligenceTest {
 
             // 11 & 12: Subscription verified vs user-declared unverified
             val openai = db.aiProviderDao().getProviderById("openai")!!
-            val gpt4oMini = db.aiModelDao().findByProviderAndModelId("openai", "gpt-4o-mini")!!
+            val gpt4oMini = BuiltInProviderCatalog.builtInProviders
+                .first { it.provider.id == "openai" }
+                .starterModels
+                .first { it.modelId == "gpt-4o-mini" }
             val eval15 = ModelPolicyEngine.evaluateModel(openai, gpt4oMini, hasValidKey = true)
             assertEquals(ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED, eval15.status)
             assertFalse(eval15.eligibleForAutoRouting)
@@ -301,13 +318,26 @@ class UniversalAiIntelligenceTest {
         var callCount = 0
         val mockHttp = object : AiHttpClient {
             override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
-                Result.success(
-                    AiHttpResponse(
-                        200,
-                        """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072},{"id":"llama-3.1-8b-instant","context_window":131072}]}""",
-                        headers = mapOf("x-ratelimit-limit-requests" to "30", "x-ratelimit-remaining-requests" to "29")
-                    )
-                )
+                when {
+                    url.contains("cerebras.ai") ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"data":[{"id":"llama-3.3-70b","context_window":131072}]}""",
+                                headers = mapOf("x-ratelimit-limit-requests" to "100", "x-ratelimit-remaining-requests" to "100")
+                            )
+                        )
+                    url.contains("openai.com") ->
+                        Result.success(AiHttpResponse(200, """{"data":[{"id":"gpt-4o-mini","context_window":128000}]}"""))
+                    else ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072},{"id":"llama-3.1-8b-instant","context_window":131072}]}""",
+                                headers = mapOf("x-ratelimit-limit-requests" to "30", "x-ratelimit-remaining-requests" to "29")
+                            )
+                        )
+                }
 
             override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
                 callCount++
@@ -341,6 +371,9 @@ class UniversalAiIntelligenceTest {
             repo.addApiKey("groq", "Groq", "gsk_test_12345678")
             repo.addApiKey("cerebras", "Cerebras", "csk_test_12345678")
             repo.addApiKey("openai", "OpenAI Paid", "sk-proj-paid_12345678")
+            repo.discoverModelsForProvider("groq").getOrThrow()
+            repo.discoverModelsForProvider("cerebras").getOrThrow()
+            repo.discoverModelsForProvider("openai").getOrThrow()
 
             // 24: Smart route hits Groq -> 429 -> skips remaining Groq models & falls back to Cerebras (never OpenAI)
             val outcome = repo.sendAiPrompt("Build roadmap", AiTaskType.PROJECT_PLANNING)
@@ -636,6 +669,7 @@ class UniversalAiIntelligenceTest {
             val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
             repo.seedBuiltInCatalogIfNeeded()
             repo.addApiKey("openai", "OpenAI Paid Key", "sk-proj-paid_cap_12345")
+            repo.discoverModelsForProvider("openai").getOrThrow()
 
             // Paid usage is OFF by default -> zero network calls to OpenAI
             val blockedByDefault = repo.sendAiPrompt("Hello paid", AiTaskType.GENERAL_CHAT)
@@ -682,7 +716,8 @@ class UniversalAiIntelligenceTest {
                     contextWindow = 4096,
                     isFreeVerified = true,
                     freeTierEligible = true,
-                    isEnabled = true
+                    isEnabled = true,
+                    isDiscovered = true
                 )
             }
             val largeModel = AiModelEntity(
@@ -693,7 +728,8 @@ class UniversalAiIntelligenceTest {
                 contextWindow = 131072,
                 isFreeVerified = true,
                 freeTierEligible = true,
-                isEnabled = true
+                isEnabled = true,
+                isDiscovered = true
             )
             val failoverOutcome = engine.routeAndExecute(
                 providers = listOf(groqProv),
@@ -1099,6 +1135,7 @@ class UniversalAiIntelligenceTest {
 
             // OpenAI billable model: inspectModelDetails MUST refuse without explicit allowBillableExecution=true
             repo.addApiKey("openai", "Paid Key", "sk-proj-guard_test_12345", autoVerify = false).getOrThrow()
+            repo.discoverModelsForProvider("openai").getOrThrow()
             val gpt4oMini = db.aiModelDao().findByProviderAndModelId("openai", "gpt-4o-mini")!!
             val blockedInspect = repo.inspectModelDetails("openai", gpt4oMini, allowBillableExecution = false)
             assertFalse(blockedInspect.healthResult.inferenceSucceeded)
@@ -1131,6 +1168,596 @@ class UniversalAiIntelligenceTest {
             assertTrue(groqBundle.modelEvaluations["llama-3.1-8b-instant"]?.quotaExposed == true)
         } finally {
             db.close()
+        }
+    }
+
+    // Zero-preseeded architecture tests 1..8
+    @Test
+    fun zeroPreseededModelsBeforeApiKeyRegistration() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+        var networkCalls = 0
+        val spyHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> {
+                networkCalls++
+                return Result.failure(AssertionError("No GET call expected without API keys"))
+            }
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                networkCalls++
+                return Result.failure(AssertionError("No POST call expected without API keys"))
+            }
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(spyHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+
+            // Provider metadata exists, while active model catalog starts completely empty
+            assertTrue(db.aiProviderDao().getAllProvidersSnapshot().size >= 5)
+            assertTrue(db.aiModelDao().getAllModelsSnapshot().isEmpty())
+
+            val bundles = repo.observeProviderBundles().first()
+            assertTrue(bundles.all { it.models.isEmpty() && it.workingModels.isEmpty() })
+
+            val outcome = repo.sendAiPrompt("Hello without keys", AiTaskType.GENERAL_CHAT)
+            assertTrue(outcome is AiRoutingOutcome.Failure)
+            assertEquals("ai_no_ready_provider", (outcome as AiRoutingOutcome.Failure).errorKey)
+            assertEquals(0, networkCalls)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun modelsAppearOnlyAfterAuthenticatedDiscovery() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"data":[{"id":"discovered-free-chat","context_window":65536}]}"""
+                    )
+                )
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> =
+                Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"choices":[{"message":{"content":"Authenticated live reply"}}],"usage":{"prompt_tokens":5,"completion_tokens":4,"total_tokens":9}}"""
+                    )
+                )
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+            assertTrue(db.aiModelDao().getAllModelsSnapshot().isEmpty())
+
+            val key = repo.addApiKey("groq", "Live Key", "gsk_auth_discover_1234", autoVerify = false).getOrThrow()
+            // Merely saving a key without discovery still leaves catalog empty
+            assertTrue(db.aiModelDao().getModelsForProvider("groq").isEmpty())
+
+            repo.discoverModelsForProvider("groq", specificKeyId = key.id).getOrThrow()
+            val discovered = db.aiModelDao().getModelsForProvider("groq")
+            assertEquals(1, discovered.size)
+            assertEquals("discovered-free-chat", discovered.first().modelId)
+            assertTrue(discovered.first().isDiscovered)
+            assertTrue(key.id in ModelRegistrationProfileCodec.discoveredKeyIds(discovered.first().capabilityTestSummary))
+
+            val outcome = repo.sendAiPrompt("Test live route", AiTaskType.GENERAL_CHAT)
+            assertTrue(outcome is AiRoutingOutcome.Success)
+            assertEquals("discovered-free-chat", (outcome as AiRoutingOutcome.Success).usedModel.modelId)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun differentApiKeysCannotShareModelAvailability() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+        val usedAuthHeaders = mutableListOf<String>()
+
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> {
+                val auth = headers["Authorization"].orEmpty()
+                val body = when {
+                    auth.contains("gsk_key_one_123456") ->
+                        """{"data":[{"id":"model-alpha","context_window":65536}]}"""
+                    else ->
+                        """{"data":[{"id":"model-beta","context_window":65536}]}"""
+                }
+                return Result.success(AiHttpResponse(200, body))
+            }
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                usedAuthHeaders += headers["Authorization"].orEmpty()
+                return Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"choices":[{"message":{"content":"Isolated key reply"}}],"usage":{"total_tokens":10}}"""
+                    )
+                )
+            }
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+
+            val key1 = repo.addApiKey("groq", "Key Alpha", "gsk_key_one_123456", autoVerify = false).getOrThrow()
+            repo.discoverModelsForProvider("groq", specificKeyId = key1.id).getOrThrow()
+            val key2 = repo.addApiKey("groq", "Key Beta", "gsk_key_two_654321", autoVerify = false).getOrThrow()
+            repo.discoverModelsForProvider("groq", specificKeyId = key2.id).getOrThrow()
+
+            val alpha = db.aiModelDao().findByProviderAndModelId("groq", "model-alpha")!!
+            val beta = db.aiModelDao().findByProviderAndModelId("groq", "model-beta")!!
+            assertEquals(setOf(key1.id), ModelRegistrationProfileCodec.discoveredKeyIds(alpha.capabilityTestSummary))
+            assertEquals(setOf(key2.id), ModelRegistrationProfileCodec.discoveredKeyIds(beta.capabilityTestSummary))
+
+            // Strict engine check: key2 MUST NOT be allowed to route to model-alpha owned by key1
+            val groqProvider = db.aiProviderDao().getProviderById("groq")!!
+            val mismatchCandidates = AiRoutingEngine(ProviderAdapterRegistry.default(mockHttp), keyManager).buildCandidates(
+                providers = listOf(groqProvider),
+                keys = listOf(key2),
+                models = listOf(alpha),
+                request = AiRequest("Cross-key check")
+            )
+            assertTrue(mismatchCandidates.isEmpty())
+
+            // Routing for model-alpha sends strictly with key1's secret
+            val alphaOutcome = repo.sendAiPrompt("Use alpha", AiTaskType.GENERAL_CHAT, preferredProviderId = "groq", preferredModelId = "model-alpha")
+            assertTrue(alphaOutcome is AiRoutingOutcome.Success)
+            assertTrue(usedAuthHeaders.last().contains("gsk_key_one_123456"))
+
+            // Disabling key1 invalidates model-alpha while preserving model-beta under key2
+            repo.toggleApiKeyEnabled(key1, false)
+            val alphaDisabled = db.aiModelDao().findByProviderAndModelId("groq", "model-alpha")!!
+            val betaStillValid = db.aiModelDao().findByProviderAndModelId("groq", "model-beta")!!
+            assertFalse(alphaDisabled.isEnabled)
+            assertEquals("NEEDS_REVALIDATION", alphaDisabled.accountAccessStatus)
+            assertEquals(null, alphaDisabled.lastSuccessfulInferenceAt)
+            assertTrue(betaStillValid.isEnabled)
+
+            // Replacing key2 with a new secret invalidates model-beta until rediscovered
+            repo.replaceApiKey(key2, "gsk_key_two_replaced_9999").getOrThrow()
+            val betaAfterReplace = db.aiModelDao().findByProviderAndModelId("groq", "model-beta")!!
+            assertFalse(betaAfterReplace.isEnabled)
+            assertEquals("NEEDS_REVALIDATION", betaAfterReplace.accountAccessStatus)
+            assertEquals(null, betaAfterReplace.lastSuccessfulInferenceAt)
+
+            val callsBefore = usedAuthHeaders.size
+            val noValidModels = repo.sendAiPrompt("Should fail without rediscovery", AiTaskType.GENERAL_CHAT)
+            assertTrue(noValidModels is AiRoutingOutcome.Failure)
+            assertEquals(callsBefore, usedAuthHeaders.size)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun undiscoveredSeededModelsInDbArePurgedAndNeverSelectedByRouting() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+        val invokedModels = mutableListOf<String>()
+
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"live-discovered-model"}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                invokedModels += JSONObject(jsonBody).optString("model")
+                return Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"choices":[{"message":{"content":"Live discovered reply"}}],"usage":{"total_tokens":8}}"""
+                    )
+                )
+            }
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+            val key = repo.addApiKey("groq", "Groq Key", "gsk_purge_test_1234", autoVerify = false).getOrThrow()
+
+            // Simulate legacy/stale DB containing both an unused preseeded row and a previously used un-discovered row
+            db.aiModelDao().insertModelIfAbsent(
+                AiModelEntity(
+                    providerId = "groq",
+                    modelId = "stale-preseeded-model",
+                    displayName = "Stale Seeded",
+                    isFreeVerified = true,
+                    isEnabled = true,
+                    isDefault = true,
+                    isDiscovered = false
+                )
+            )
+            db.aiModelDao().insertModelIfAbsent(
+                AiModelEntity(
+                    providerId = "groq",
+                    modelId = "legacy-seeded-used",
+                    displayName = "Legacy Seeded Used",
+                    isFreeVerified = true,
+                    isEnabled = true,
+                    isDefault = false,
+                    isDiscovered = false,
+                    successCount = 2
+                )
+            )
+
+            // Direct AiRoutingEngine must ignore non-discovered rows even if still in memory
+            val groqProvider = db.aiProviderDao().getProviderById("groq")!!
+            val liveEntity = AiModelEntity(
+                providerId = "groq",
+                modelId = "live-discovered-model",
+                displayName = "Live Discovered",
+                isFreeVerified = true,
+                isEnabled = true,
+                isDiscovered = true,
+                capabilityTestSummary = ModelRegistrationProfileCodec.withDiscoveredKey("", key.id)
+            )
+            val routed = AiRoutingEngine(ProviderAdapterRegistry.default(mockHttp), keyManager).routeAndExecute(
+                providers = listOf(groqProvider),
+                keys = listOf(key),
+                models = db.aiModelDao().getModelsForProvider("groq") + liveEntity,
+                request = AiRequest("Ignore seeded")
+            )
+            assertTrue(routed is AiRoutingOutcome.Success)
+            assertEquals("live-discovered-model", (routed as AiRoutingOutcome.Success).usedModel.modelId)
+            assertEquals(listOf("live-discovered-model"), invokedModels)
+
+            // Startup seedBuiltInCatalogIfNeeded purges unused seeded rows and deactivates historical non-discovered rows
+            repo.seedBuiltInCatalogIfNeeded()
+            assertEquals(null, db.aiModelDao().findByProviderAndModelId("groq", "stale-preseeded-model"))
+            val legacyAfterPurge = db.aiModelDao().findByProviderAndModelId("groq", "legacy-seeded-used")!!
+            assertFalse(legacyAfterPurge.isEnabled)
+            assertEquals("SEEDED_REMOVED", legacyAfterPurge.accountAccessStatus)
+            assertEquals(null, legacyAfterPurge.lastSuccessfulInferenceAt)
+
+            // Repository bundle UI view also hides non-discovered historical rows
+            val bundle = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            assertTrue(bundle.models.none { !it.isDiscovered })
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun failedDiscoveryPopulatesZeroFakeModelsAndRecordsExactError() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+        val failingHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(
+                    AiHttpResponse(
+                        500,
+                        """{"error":{"message":"Upstream catalog outage #503"}}"""
+                    )
+                )
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> =
+                Result.failure(AssertionError("Inference must never run when discovery fails with zero models"))
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(failingHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+            repo.addApiKey("groq", "Groq Broken", "gsk_fail_discover_1234", autoVerify = false).getOrThrow()
+
+            val discoveryRes = repo.discoverModelsForProvider("groq")
+            assertTrue(discoveryRes.isFailure)
+            assertTrue(db.aiModelDao().getModelsForProvider("groq").isEmpty())
+
+            val groqAfter = db.aiProviderDao().getProviderById("groq")!!
+            assertTrue(groqAfter.lastError.orEmpty().contains("Upstream catalog outage #503"))
+            assertNotNull(groqAfter.lastCatalogFailedAt)
+
+            val groqBundle = repo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            assertTrue(groqBundle.models.isEmpty())
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun paginatedDiscoveryCollectsAllPagesForOpenAiAndGemini() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+
+        val pagedHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                when {
+                    url.contains("api.groq.com") && !url.contains("after=") ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"data":[{"id":"groq-page-1-model","context_window":65536}],"has_more":true,"last_id":"groq-page-1-model"}"""
+                            )
+                        )
+                    url.contains("api.groq.com") && url.contains("after=groq-page-1-model") ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"data":[{"id":"groq-page-2-model","context_window":131072}],"has_more":false}"""
+                            )
+                        )
+                    url.contains("openrouter.ai") && !url.contains("cursor=or_p2") ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"data":[{"id":"meta/page1:free","pricing":{"prompt":"0","completion":"0"}}]}""",
+                                headers = mapOf("link" to "<https://openrouter.ai/api/v1/models?cursor=or_p2>; rel=\"next\"")
+                            )
+                        )
+                    url.contains("openrouter.ai") && url.contains("cursor=or_p2") ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"data":[{"id":"qwen/page2:free","pricing":{"prompt":"0","completion":"0"}}]}"""
+                            )
+                        )
+                    url.contains("generativelanguage.googleapis.com") && !url.contains("pageToken=gem_tok_2") ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"models":[{"name":"models/gemini-page-1","displayName":"Gemini P1","supportedGenerationMethods":["generateContent"]}],"nextPageToken":"gem_tok_2"}"""
+                            )
+                        )
+                    url.contains("generativelanguage.googleapis.com") && url.contains("pageToken=gem_tok_2") ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"models":[{"name":"models/gemini-page-2","displayName":"Gemini P2","supportedGenerationMethods":["generateContent"]}]}"""
+                            )
+                        )
+                    else ->
+                        Result.success(AiHttpResponse(404, """{"error":{"message":"Unexpected URL: $url"}}"""))
+                }
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, "{}"))
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(pagedHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+
+            repo.addApiKey("groq", "Groq Paged", "gsk_paged_123456", autoVerify = false).getOrThrow()
+            assertEquals(2, repo.discoverModelsForProvider("groq").getOrThrow())
+            val groqIds = db.aiModelDao().getModelsForProvider("groq").map { it.modelId }.toSet()
+            assertEquals(setOf("groq-page-1-model", "groq-page-2-model"), groqIds)
+
+            repo.addApiKey("openrouter_free", "OR Link Paged", "sk-or-paged_123456", autoVerify = false).getOrThrow()
+            assertEquals(2, repo.discoverModelsForProvider("openrouter_free").getOrThrow())
+            val orIds = db.aiModelDao().getModelsForProvider("openrouter_free").map { it.modelId }.toSet()
+            assertEquals(setOf("meta/page1:free", "qwen/page2:free"), orIds)
+
+            repo.addApiKey("google_gemini", "Gemini Paged", "AIzaPagedGemini123456", autoVerify = false).getOrThrow()
+            assertEquals(2, repo.discoverModelsForProvider("google_gemini").getOrThrow())
+            val gemIds = db.aiModelDao().getModelsForProvider("google_gemini").map { it.modelId }.toSet()
+            assertEquals(setOf("gemini-page-1", "gemini-page-2"), gemIds)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun modelSpecific403And404DoNotInvalidateValidApiKey() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"data":[
+                            {"id":"denied-403-model","context_window":65536},
+                            {"id":"retired-404-model","context_window":65536},
+                            {"id":"healthy-model","context_window":65536}
+                        ]}"""
+                    )
+                )
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val model = JSONObject(jsonBody).optString("model")
+                return when (model) {
+                    "denied-403-model" ->
+                        Result.success(
+                            AiHttpResponse(
+                                403,
+                                """{"error":{"message":"You do not have access to denied-403-model","code":"model_not_found"}}"""
+                            )
+                        )
+                    "retired-404-model" ->
+                        Result.success(
+                            AiHttpResponse(
+                                404,
+                                """{"error":{"message":"The model retired-404-model has been decommissioned."}}"""
+                            )
+                        )
+                    else ->
+                        Result.success(
+                            AiHttpResponse(
+                                200,
+                                """{"choices":[{"message":{"content":"{\"name\":\"Healthy Model\",\"best_for\":\"chat\",\"marathi\":true,\"note\":\"OK\"}"}}],"usage":{"total_tokens":12}}"""
+                            )
+                        )
+                }
+            }
+        }
+
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            repo.seedBuiltInCatalogIfNeeded()
+            val key = repo.addApiKey("groq", "Multi Error Key", "gsk_403_404_key_1234", autoVerify = true).getOrThrow()
+            repo.discoverModelsForProvider("groq", specificKeyId = key.id).getOrThrow()
+
+            val deniedModel = db.aiModelDao().findByProviderAndModelId("groq", "denied-403-model")!!
+            val retiredModel = db.aiModelDao().findByProviderAndModelId("groq", "retired-404-model")!!
+            repo.testSingleModel("groq", deniedModel)
+            repo.testSingleModel("groq", retiredModel)
+
+            val deniedAfter = db.aiModelDao().findByProviderAndModelId("groq", "denied-403-model")!!
+            val retiredAfter = db.aiModelDao().findByProviderAndModelId("groq", "retired-404-model")!!
+            assertEquals("MODEL_ACCESS_DENIED", deniedAfter.lastErrorCategory)
+            assertFalse(deniedAfter.retryEligible)
+            assertEquals("MODEL_RETIRED", retiredAfter.lastErrorCategory)
+            assertFalse(retiredAfter.retryEligible)
+
+            // Valid API key remains healthy & working sibling routes normally
+            val keyAfter = db.aiApiKeyDao().getKeyById(key.id)!!
+            assertTrue(keyAfter.healthStatus != ProviderHealthStatus.INVALID_KEY)
+            val outcome = repo.sendAiPrompt("Healthy sibling", AiTaskType.GENERAL_CHAT)
+            assertTrue(outcome is AiRoutingOutcome.Success)
+            assertEquals("healthy-model", (outcome as AiRoutingOutcome.Success).usedModel.modelId)
+            assertEquals(ProviderHealthStatus.CONNECTED, db.aiProviderDao().getProviderById("groq")!!.healthStatus)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun roomV4UpgradeSafetyPreservesExistingUsageChatKnowledgeKeysProjectsAndTasks() = runTest {
+        val dbName = "gyama_v4_safety_${System.currentTimeMillis()}.db"
+        context.deleteDatabase(dbName)
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+
+        val db1 = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            assertEquals(4, db1.openHelper.readableDatabase.version)
+            val repo1 = AiProviderRepository(db1, keyManager)
+            repo1.seedBuiltInCatalogIfNeeded()
+
+            // Pre-existing user Projects & Tasks
+            val projectId = db1.projectDao().insertProject(
+                ProjectEntity(
+                    name = "GYAMA Mobile App",
+                    description = "Keep existing data safe",
+                    requirements = "Zero data loss",
+                    status = ProjectStatus.IN_PROGRESS,
+                    priority = ProjectPriority.HIGH
+                )
+            )
+            db1.taskDao().insertTask(
+                TaskEntity(
+                    projectId = projectId,
+                    title = "Verify upgrade retention",
+                    notes = "Preserve v4 rows",
+                    status = TaskStatus.DONE
+                )
+            )
+
+            // Pre-existing Key, Usage, Chat History, Operational Knowledge, Discovered Model, and Unused Seeded Row
+            val key = repo1.addApiKey("groq", "Retained Key", "gsk_retained_secret_1234", autoVerify = false).getOrThrow()
+            db1.aiQuotaUsageDao().upsertUsage(
+                AiQuotaUsageEntity(
+                    providerId = "groq",
+                    keyId = key.id,
+                    modelId = "kept-discovered-model",
+                    periodKey = "2026-12-03",
+                    taskType = AiTaskType.GENERAL_CHAT,
+                    requestCount = 7,
+                    promptTokens = 140,
+                    completionTokens = 60,
+                    totalTokens = 200
+                )
+            )
+            db1.aiChatDao().insertMessage(
+                AiChatMessageEntity(
+                    role = "USER",
+                    content = "Retain this history",
+                    providerId = "groq",
+                    providerName = "Groq",
+                    modelId = "kept-discovered-model",
+                    taskType = AiTaskType.GENERAL_CHAT,
+                    totalTokens = 20
+                )
+            )
+            db1.operationalKnowledgeDao().insert(
+                OperationalKnowledgeEntity(
+                    providerId = "groq",
+                    providerName = "Groq",
+                    modelId = "kept-discovered-model",
+                    taskType = AiTaskType.GENERAL_CHAT,
+                    succeeded = true,
+                    summary = "Retained knowledge record",
+                    isUserVerified = true
+                )
+            )
+            db1.aiModelDao().insertModelIfAbsent(
+                AiModelEntity(
+                    providerId = "groq",
+                    modelId = "unused-preseeded-row",
+                    displayName = "Unused Seeded",
+                    isDiscovered = false,
+                    isEnabled = true
+                )
+            )
+            db1.aiModelDao().insertModelIfAbsent(
+                AiModelEntity(
+                    providerId = "groq",
+                    modelId = "kept-discovered-model",
+                    displayName = "Kept Discovered",
+                    isDiscovered = true,
+                    isFreeVerified = true,
+                    isEnabled = true,
+                    capabilityTestSummary = ModelRegistrationProfileCodec.withDiscoveredKey("", key.id)
+                )
+            )
+            db1.close()
+
+            // Reopen Room v4 DB and invoke startup cleanup
+            val db2 = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
+                .allowMainThreadQueries()
+                .build()
+            try {
+                val repo2 = AiProviderRepository(db2, keyManager)
+                repo2.seedBuiltInCatalogIfNeeded()
+
+                assertEquals(null, db2.aiModelDao().findByProviderAndModelId("groq", "unused-preseeded-row"))
+                assertNotNull(db2.aiModelDao().findByProviderAndModelId("groq", "kept-discovered-model"))
+
+                val projects = db2.projectDao().getAllProjectsSnapshot()
+                val tasks = db2.taskDao().getAllTasksSnapshot()
+                val keys = db2.aiApiKeyDao().getAllKeysSnapshot()
+                val usage = db2.aiQuotaUsageDao().getQuotaUsageForProvider("groq")
+                val chats = db2.aiChatDao().getRecentMessages(10)
+                val knowledge = db2.operationalKnowledgeDao().getKnowledgeSnapshot()
+
+                assertEquals(1, projects.size)
+                assertEquals("GYAMA Mobile App", projects.first().name)
+                assertEquals(1, tasks.size)
+                assertEquals("Verify upgrade retention", tasks.first().title)
+                assertEquals(1, keys.size)
+                assertEquals(key.id, keys.first().id)
+                assertEquals(1, usage.size)
+                assertEquals(7, usage.first().requestCount)
+                assertEquals(200L, usage.first().totalTokens)
+                assertEquals(1, chats.size)
+                assertEquals("Retain this history", chats.first().content)
+                assertEquals(1, knowledge.size)
+                assertEquals("Retained knowledge record", knowledge.first().summary)
+            } finally {
+                db2.close()
+            }
+        } finally {
+            context.deleteDatabase(dbName)
         }
     }
 }

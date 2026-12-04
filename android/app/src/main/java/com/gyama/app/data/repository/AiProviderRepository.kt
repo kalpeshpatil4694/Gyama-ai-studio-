@@ -253,7 +253,9 @@ class AiProviderRepository(
                 emptySet()
             }
             val activeKeyExists = pKeys.any { it.isEnabled && it.id in verifiedKeyIds }
-            val pModels = modelsByProvider[provider.id].orEmpty()
+            val pModels = modelsByProvider[provider.id].orEmpty().filter { m ->
+                m.isDiscovered || m.accountAccessStatus.equals("MANUAL", ignoreCase = true)
+            }
             val pEnts = entByProvider[provider.id].orEmpty()
             val pUsage = usageByProvider[provider.id].orEmpty()
 
@@ -294,16 +296,34 @@ class AiProviderRepository(
 
     suspend fun seedBuiltInCatalogIfNeeded() {
         for (spec in BuiltInProviderCatalog.builtInProviders) {
+            // Seed provider metadata only — NEVER seed preloaded/sample AI models.
             providerDao.insertIfAbsent(spec.provider)
-            for (model in spec.starterModels) {
-                modelDao.insertModelIfAbsent(model)
+        }
+        // Clean unused legacy preseeded built-in models safely without touching keys, usage, chat, or knowledge history.
+        modelDao.purgeUnusedSeededBuiltInModels()
+        val allModels = modelDao.getAllModelsSnapshot()
+        for (model in allModels) {
+            if (!model.isDiscovered && !model.accountAccessStatus.equals("MANUAL", ignoreCase = true)) {
+                val p = providerDao.getProviderById(model.providerId)
+                if (p?.isBuiltIn == true && (model.isEnabled || model.isDefault || model.lastSuccessfulInferenceAt != null)) {
+                    modelDao.updateModel(
+                        model.copy(
+                            isEnabled = false,
+                            isDefault = false,
+                            lastSuccessfulInferenceAt = null,
+                            accountAccessStatus = "SEEDED_REMOVED",
+                            lastTestStatus = ProviderHealthStatus.NOT_CONNECTED,
+                            statusReason = "Preseeded model removed; add an API key to discover live models."
+                        )
+                    )
+                }
             }
         }
         reconcileAllProviderHealthStates()
     }
 
     /**
-     * Ensures persisted provider health statuses never falsely stay CONNECTED
+     * Ensures persisted provider health statuses and stale cached model availability never stay active
      * when keys are missing, deleted, disabled, or encrypted storage lost secrets on restore.
      */
     suspend fun reconcileAllProviderHealthStates() {
@@ -319,7 +339,12 @@ class AiProviderRepository(
         storageOk: Boolean = apiKeyManager.isSecureStorageAvailable()
     ) {
         val keys = keyDao.getKeysForProvider(provider.id)
-        val hasActiveSecret = storageOk && keys.any { it.isEnabled && apiKeyManager.hasKey(it.id) }
+        val activeValidKeyIds = if (storageOk) {
+            keys.filter { it.isEnabled && apiKeyManager.hasKey(it.id) }.map { it.id }.toSet()
+        } else {
+            emptySet()
+        }
+        val hasActiveSecret = activeValidKeyIds.isNotEmpty()
         if (!hasActiveSecret && provider.healthStatus != ProviderHealthStatus.NOT_CONNECTED) {
             providerDao.updateProvider(
                 provider.copy(
@@ -327,6 +352,43 @@ class AiProviderRepository(
                     lastError = if (keys.isNotEmpty() && !storageOk) "Encrypted key storage unavailable." else null
                 )
             )
+        }
+
+        // Never treat previously discovered models as currently available when active secrets are missing or key bindings no longer match
+        val models = modelDao.getModelsForProvider(provider.id)
+        for (model in models) {
+            if (model.accountAccessStatus.equals("MANUAL", ignoreCase = true)) {
+                if (!hasActiveSecret && model.lastSuccessfulInferenceAt != null) {
+                    modelDao.updateModel(
+                        model.copy(
+                            lastSuccessfulInferenceAt = null,
+                            lastTestStatus = ProviderHealthStatus.NOT_CONNECTED,
+                            statusReason = "API key missing or disabled; revalidate key before use."
+                        )
+                    )
+                }
+                continue
+            }
+            val boundKeys = ModelRegistrationProfileCodec.discoveredKeyIds(model.capabilityTestSummary)
+            val coveredByActiveKey = hasActiveSecret && (boundKeys.isEmpty() || boundKeys.any { it in activeValidKeyIds })
+            if (!coveredByActiveKey && (model.isEnabled || model.lastSuccessfulInferenceAt != null ||
+                    model.accountAccessStatus.equals("ACCESSIBLE", ignoreCase = true) ||
+                    model.accountAccessStatus.equals("DISCOVERED", ignoreCase = true))
+            ) {
+                modelDao.updateModel(
+                    model.copy(
+                        isEnabled = false,
+                        lastSuccessfulInferenceAt = null,
+                        lastTestStatus = ProviderHealthStatus.NOT_CONNECTED,
+                        accountAccessStatus = "NEEDS_REVALIDATION",
+                        statusReason = if (!hasActiveSecret) {
+                            "Active API key missing or disabled; re-add key and rediscover models."
+                        } else {
+                            "Discovered under a different API key; rediscover with current active key."
+                        }
+                    )
+                )
+            }
         }
     }
 
@@ -418,6 +480,7 @@ class AiProviderRepository(
 
         var healthCheck = preflightHealth ?: testProviderConnection(provider.id, keyEntity.id)
         var discoveredCount = 0
+        var discoverySucceeded = false
         if ((healthCheck.credentialsAccepted || healthCheck.status == ProviderHealthStatus.CONNECTED) &&
             provider.supportsModelDiscovery
         ) {
@@ -428,7 +491,17 @@ class AiProviderRepository(
                     statusNote = "Fetching live /models catalog from ${provider.displayName}..."
                 )
             )
-            discoveredCount = discoverModelsForProvider(provider.id).getOrDefault(0)
+            val discoveryRes = discoverModelsForProvider(provider.id, specificKeyId = keyEntity.id)
+            if (discoveryRes.isSuccess) {
+                discoveredCount = discoveryRes.getOrDefault(0)
+                discoverySucceeded = true
+            } else {
+                val errMsg = discoveryRes.exceptionOrNull()?.message ?: "Model discovery failed."
+                healthCheck = healthCheck.copy(
+                    modelDiscoverySucceeded = false,
+                    message = errMsg
+                )
+            }
         } else {
             reclassifyProviderModels(provider.id)
         }
@@ -438,7 +511,9 @@ class AiProviderRepository(
         var remainingUnchecked = 0
 
         // Controlled zero-cost live inference probe batch on top verified-free chat models
-        if (healthCheck.credentialsAccepted || healthCheck.status == ProviderHealthStatus.CONNECTED) {
+        if ((healthCheck.credentialsAccepted || healthCheck.status == ProviderHealthStatus.CONNECTED) &&
+            (!provider.supportsModelDiscovery || discoverySucceeded)
+        ) {
             val latestProvider = providerDao.getProviderById(provider.id) ?: provider
             if (latestProvider.freeTierStatus == FreeTierStatus.FREE_VERIFIED ||
                 latestProvider.freeTierStatus == FreeTierStatus.FREE_LIMITED
@@ -447,6 +522,7 @@ class AiProviderRepository(
                     providerId = latestProvider.id,
                     maxCount = maxFreeProbeCount.coerceAtLeast(1),
                     includeAlreadyChecked = false,
+                    specificKeyId = keyEntity.id,
                     onProgress = onProgress
                 )
                 passedCount = batch.passedCount
@@ -515,6 +591,7 @@ class AiProviderRepository(
         providerId: String,
         maxCount: Int = DEFAULT_ONBOARDING_BATCH_PROBE_LIMIT,
         includeAlreadyChecked: Boolean = false,
+        specificKeyId: String? = null,
         onProgress: (OnboardingProgressState) -> Unit = {}
     ): BatchVerificationSummary {
         val provider = providerDao.getProviderById(providerId)
@@ -529,7 +606,13 @@ class AiProviderRepository(
         val usages = quotaUsageDao.getQuotaUsageForProvider(providerId)
         val now = System.currentTimeMillis()
         val allEligible = modelDao.getModelsForProvider(providerId)
-            .filter { it.isEnabled && it.isChatCapable }
+            .filter {
+                it.isEnabled &&
+                    it.isChatCapable &&
+                    (it.isDiscovered || it.accountAccessStatus.equals("MANUAL", ignoreCase = true)) &&
+                    (specificKeyId == null ||
+                        ModelRegistrationProfileCodec.discoveredKeyIds(it.capabilityTestSummary).let { d -> d.isEmpty() || specificKeyId in d })
+            }
             .filter { m ->
                 val eval = ModelPolicyEngine.evaluateModel(provider, m, ents, usages, hasValidKey = true, nowMillis = now)
                 !eval.isBillable &&
@@ -577,7 +660,7 @@ class AiProviderRepository(
                 )
             )
             val latestProvider = providerDao.getProviderById(providerId) ?: provider
-            val probe = runFreeInferenceProbe(latestProvider, candidate)
+            val probe = runFreeInferenceProbe(latestProvider, candidate, specificKeyId = specificKeyId)
             lastCheck = probe
             checked++
             if (probe.inferenceSucceeded) {
@@ -714,6 +797,8 @@ class AiProviderRepository(
                 supportsVision = false,
                 supportsTools = false,
                 supportsStreaming = false,
+                freeTierEligible = null,
+                accountAccessStatus = "MANUAL",
                 isFreeVerified = false,
                 isEnabled = true,
                 isDefault = true,
@@ -908,19 +993,83 @@ class AiProviderRepository(
             lastError = null
         )
         keyDao.updateKey(updated)
-        providerDao.getProviderById(key.providerId)?.let { reconcileProviderHealthState(it) }
+        invalidateModelsForKeyChange(key.providerId, key.id, removeKeyBinding = true)
+        providerDao.getProviderById(key.providerId)?.let { p ->
+            providerDao.updateProvider(p.copy(healthStatus = ProviderHealthStatus.NOT_CONNECTED, lastError = null))
+            reconcileProviderHealthState(p)
+        }
         return Result.success(updated)
     }
 
     suspend fun toggleApiKeyEnabled(key: AiApiKeyEntity, enabled: Boolean) {
         keyDao.updateKey(key.copy(isEnabled = enabled))
+        if (!enabled) {
+            invalidateModelsForKeyChange(key.providerId, key.id, removeKeyBinding = false)
+        }
         providerDao.getProviderById(key.providerId)?.let { reconcileProviderHealthState(it) }
     }
 
     suspend fun deleteApiKey(key: AiApiKeyEntity) {
         apiKeyManager.deleteKey(key.id)
         keyDao.deleteKey(key)
+        invalidateModelsForKeyChange(key.providerId, key.id, removeKeyBinding = true)
         providerDao.getProviderById(key.providerId)?.let { reconcileProviderHealthState(it) }
+    }
+
+    private suspend fun invalidateModelsForKeyChange(
+        providerId: String,
+        changedKeyId: String,
+        removeKeyBinding: Boolean
+    ) {
+        val activeKeysAfter = keyDao.getKeysForProvider(providerId)
+            .filter { it.isEnabled && apiKeyManager.hasKey(it.id) }
+            .map { it.id }
+            .toSet()
+        val models = modelDao.getModelsForProvider(providerId)
+        for (model in models) {
+            if (model.accountAccessStatus.equals("MANUAL", ignoreCase = true)) {
+                if (activeKeysAfter.isEmpty()) {
+                    modelDao.updateModel(
+                        model.copy(
+                            lastSuccessfulInferenceAt = null,
+                            lastTestStatus = ProviderHealthStatus.NOT_CONNECTED
+                        )
+                    )
+                }
+                continue
+            }
+            val prevKeys = ModelRegistrationProfileCodec.discoveredKeyIds(model.capabilityTestSummary)
+            val verifiedKey = ModelRegistrationProfileCodec.verifiedKeyId(model.capabilityTestSummary)
+            if (prevKeys.isNotEmpty() && changedKeyId !in prevKeys && verifiedKey != changedKeyId) {
+                continue
+            }
+            val (nextSummary, remainingKeys) = if (removeKeyBinding) {
+                ModelRegistrationProfileCodec.withoutKeyContext(model.capabilityTestSummary, changedKeyId)
+            } else {
+                model.capabilityTestSummary to prevKeys
+            }
+            val stillHasActiveOwner = remainingKeys.any { it != changedKeyId && it in activeKeysAfter }
+            if (!stillHasActiveOwner) {
+                modelDao.updateModel(
+                    model.copy(
+                        isEnabled = false,
+                        isDefault = false,
+                        lastSuccessfulInferenceAt = null,
+                        lastTestStatus = ProviderHealthStatus.NOT_CONNECTED,
+                        accountAccessStatus = "NEEDS_REVALIDATION",
+                        statusReason = "API key changed or disabled; re-discover and verify models.",
+                        capabilityTestSummary = nextSummary
+                    )
+                )
+            } else if (removeKeyBinding) {
+                modelDao.updateModel(
+                    model.copy(
+                        lastSuccessfulInferenceAt = if (verifiedKey == changedKeyId) null else model.lastSuccessfulInferenceAt,
+                        capabilityTestSummary = nextSummary
+                    )
+                )
+            }
+        }
     }
 
     suspend fun addManualModel(
@@ -948,6 +1097,7 @@ class AiProviderRepository(
             modelDao.updateModel(
                 existing.copy(
                     isEnabled = true,
+                    accountAccessStatus = if (existing.isDiscovered) existing.accountAccessStatus else "MANUAL",
                     isFreeVerified = isFreeVerified,
                     freeTierEligible = if (isFreeVerified) true else existing.freeTierEligible,
                     supportsVision = false,
@@ -966,6 +1116,7 @@ class AiProviderRepository(
                 displayName = displayName.trim().ifEmpty { cleanId },
                 modelFamily = AdapterCommon.inferModelFamily(cleanId),
                 freeTierEligible = if (isFreeVerified) true else null,
+                accountAccessStatus = "MANUAL",
                 supportedEndpoint = if (provider.apiFormat == ApiFormat.GEMINI_COMPATIBLE) {
                     "/models/${cleanId.removePrefix("models/")}:generateContent"
                 } else if (provider.apiFormat == ApiFormat.ANTHROPIC_COMPATIBLE) {
@@ -1149,10 +1300,16 @@ class AiProviderRepository(
 
     private suspend fun runFreeInferenceProbe(
         provider: AiProviderEntity,
-        freeModel: AiModelEntity
+        freeModel: AiModelEntity,
+        specificKeyId: String? = null
     ): HealthCheckResult {
         val keys = keyDao.getKeysForProvider(provider.id)
-        val targetKey = keys.firstOrNull { it.isEnabled && apiKeyManager.hasKey(it.id) }
+        val boundKeyIds = ModelRegistrationProfileCodec.discoveredKeyIds(freeModel.capabilityTestSummary)
+        val targetKey = (if (specificKeyId != null) {
+            keys.firstOrNull { it.id == specificKeyId && it.isEnabled && apiKeyManager.hasKey(it.id) }
+        } else null) ?: keys.firstOrNull {
+            it.isEnabled && apiKeyManager.hasKey(it.id) && (boundKeyIds.isEmpty() || it.id in boundKeyIds)
+        } ?: keys.firstOrNull { it.isEnabled && apiKeyManager.hasKey(it.id) }
             ?: return HealthCheckResult(ProviderHealthStatus.NOT_CONNECTED, "No active encrypted API key found.")
         val secret = apiKeyManager.getSecretForTransport(targetKey.id)
             ?: return HealthCheckResult(ProviderHealthStatus.INVALID_KEY, "Stored encrypted secret is missing.")
@@ -1196,10 +1353,14 @@ class AiProviderRepository(
             freeModel.avgLatencyMs
         }
         val capSummary = if (result.inferenceSucceeded) {
-            result.registrationProfile?.let { ModelRegistrationProfileCodec.encode(it) }
+            val base = result.registrationProfile?.let { ModelRegistrationProfileCodec.encode(it) }
                 ?: "Text:OK (${elapsedMs}ms)"
+            ModelRegistrationProfileCodec.withVerifiedKey(
+                ModelRegistrationProfileCodec.preserveKeyContext(base, freeModel.capabilityTestSummary),
+                targetKey.id
+            )
         } else {
-            "Text:FAIL ($errCategory)"
+            ModelRegistrationProfileCodec.preserveKeyContext("Text:FAIL ($errCategory)", freeModel.capabilityTestSummary)
         }
 
         modelDao.updateModel(
@@ -1255,7 +1416,7 @@ class AiProviderRepository(
         providerId: String,
         model: AiModelEntity,
         allowBillableExecution: Boolean = false,
-        testJsonCapability: Boolean = model.supportsJsonMode
+        testJsonCapability: Boolean = false
     ): ModelCapabilityTestResult {
         if (!apiKeyManager.isSecureStorageAvailable()) {
             return ModelCapabilityTestResult(
@@ -1266,7 +1427,10 @@ class AiProviderRepository(
             ?: return ModelCapabilityTestResult(HealthCheckResult(ProviderHealthStatus.UNKNOWN_STATUS, "Provider not found."))
 
         val keys = keyDao.getKeysForProvider(providerId)
-        val targetKey = keys.firstOrNull { it.isEnabled && apiKeyManager.hasKey(it.id) }
+        val boundKeyIds = ModelRegistrationProfileCodec.discoveredKeyIds(model.capabilityTestSummary)
+        val targetKey = keys.firstOrNull {
+            it.isEnabled && apiKeyManager.hasKey(it.id) && (boundKeyIds.isEmpty() || it.id in boundKeyIds)
+        } ?: keys.firstOrNull { it.isEnabled && apiKeyManager.hasKey(it.id) }
             ?: return ModelCapabilityTestResult(HealthCheckResult(ProviderHealthStatus.NOT_CONNECTED, "No active API key found."))
 
         val secret = apiKeyManager.getSecretForTransport(targetKey.id)
@@ -1306,13 +1470,17 @@ class AiProviderRepository(
                 errCategory == "UNSUPPORTED_FORMAT"
             )
         val capSummary = if (testRes.basicTextSucceeded) {
-            testRes.registrationProfile?.let { ModelRegistrationProfileCodec.encode(it) }
+            val base = testRes.registrationProfile?.let { ModelRegistrationProfileCodec.encode(it) }
                 ?: buildString {
                     append("Text:OK (${elapsedMs}ms)")
                     testRes.jsonModeSupported?.let { append(if (it) " · JSON:OK" else " · JSON:UNSUPPORTED") }
                 }
+            ModelRegistrationProfileCodec.withVerifiedKey(
+                ModelRegistrationProfileCodec.preserveKeyContext(base, model.capabilityTestSummary),
+                targetKey.id
+            )
         } else {
-            "Text:FAIL ($errCategory)"
+            ModelRegistrationProfileCodec.preserveKeyContext("Text:FAIL ($errCategory)", model.capabilityTestSummary)
         }
         if (testRes.healthResult.quotaHeader != null || testRes.healthResult.parsedQuota != null) {
             providerDao.updateProvider(
@@ -1371,7 +1539,10 @@ class AiProviderRepository(
         return discoverModelsForProvider(providerId)
     }
 
-    suspend fun discoverModelsForProvider(providerId: String): Result<Int> {
+    suspend fun discoverModelsForProvider(
+        providerId: String,
+        specificKeyId: String? = null
+    ): Result<Int> {
         if (!apiKeyManager.isSecureStorageAvailable()) {
             return Result.failure(IllegalStateException("err_secure_storage_unavailable"))
         }
@@ -1379,10 +1550,15 @@ class AiProviderRepository(
             ?: return Result.failure(IllegalArgumentException("Provider not found"))
 
         val keys = keyDao.getKeysForProvider(providerId)
-        val key = keys.firstOrNull { it.isEnabled && apiKeyManager.hasKey(it.id) }
+        val activeKeyIds = keys.filter { it.isEnabled && apiKeyManager.hasKey(it.id) }.map { it.id }.toSet()
+        val key = (if (specificKeyId != null) {
+            keys.firstOrNull { it.id == specificKeyId && it.isEnabled && apiKeyManager.hasKey(it.id) }
+        } else null) ?: keys.firstOrNull { it.isEnabled && apiKeyManager.hasKey(it.id) }
             ?: return Result.failure(IllegalStateException("Add and enable an API key first."))
         val secret = apiKeyManager.getSecretForTransport(key.id)
             ?: return Result.failure(IllegalStateException("Encrypted key missing. Please re-add key."))
+
+        modelDao.purgeUnusedSeededBuiltInModels()
 
         val adapter = adapterRegistry.adapterFor(provider.apiFormat)
         val discoveredResult = adapter.discoverModels(provider, secret)
@@ -1390,7 +1566,7 @@ class AiProviderRepository(
         return discoveredResult.fold(
             onSuccess = { list ->
                 val existing = modelDao.getModelsForProvider(providerId)
-                val hasDefault = existing.any { it.isDefault }
+                val hasDefault = existing.any { it.isDefault && it.isEnabled }
                 var addedCount = 0
                 var chatIndex = 0
                 val returnedIds = list.map { it.modelId }.toSet()
@@ -1430,14 +1606,24 @@ class AiProviderRepository(
                                 lastVerifiedAt = now,
                                 lastCheckedAt = now,
                                 lastSuccessfulInferenceAt = null,
-                                isChatCapable = item.isChatCapable
+                                isChatCapable = item.isChatCapable,
+                                capabilityTestSummary = ModelRegistrationProfileCodec.withDiscoveredKey("", key.id)
                             )
                         )
                         addedCount++
                     } else {
-                        val wasRetired = found.accountAccessStatus.equals("UNAVAILABLE", ignoreCase = true) ||
-                            found.lastErrorCategory == "MODEL_RETIRED"
-                        // Update existing model metadata while preserving user choices, usage counters, and live inference history
+                        val prevDkeys = ModelRegistrationProfileCodec.discoveredKeyIds(found.capabilityTestSummary)
+                        val prevVerifiedKey = ModelRegistrationProfileCodec.verifiedKeyId(found.capabilityTestSummary)
+                        val isNewKeyContext = key.id !in prevDkeys || (prevVerifiedKey != null && prevVerifiedKey != key.id)
+                        val wasRetiredOrNeedsRevalidation = found.lastErrorCategory == "MODEL_RETIRED" ||
+                            found.accountAccessStatus.equals("NEEDS_REVALIDATION", ignoreCase = true) ||
+                            found.accountAccessStatus.equals("SEEDED_REMOVED", ignoreCase = true) ||
+                            (found.accountAccessStatus.equals("UNAVAILABLE", ignoreCase = true) && isNewKeyContext)
+                        val keepVerifiedSuccess = !isNewKeyContext && found.lastSuccessfulInferenceAt != null
+                        val updatedCapSummary = ModelRegistrationProfileCodec.withDiscoveredKey(
+                            found.capabilityTestSummary,
+                            key.id
+                        )
                         modelDao.updateModel(
                             found.copy(
                                 displayName = item.displayName.ifBlank { found.displayName },
@@ -1447,7 +1633,7 @@ class AiProviderRepository(
                                 inputPricePerMillionUsd = item.inputPricePerMillionUsd ?: found.inputPricePerMillionUsd,
                                 outputPricePerMillionUsd = item.outputPricePerMillionUsd ?: found.outputPricePerMillionUsd,
                                 freeTierEligible = item.isFreeTierEligible ?: found.freeTierEligible,
-                                accountAccessStatus = if (found.lastSuccessfulInferenceAt != null && item.isChatCapable) "ACCESSIBLE" else item.accountAccessStatus,
+                                accountAccessStatus = if (keepVerifiedSuccess && item.isChatCapable) "ACCESSIBLE" else item.accountAccessStatus,
                                 supportedEndpoint = item.supportedEndpoint.ifBlank { found.supportedEndpoint },
                                 supportsJsonMode = item.supportsJsonMode && found.lastErrorCategory != "UNSUPPORTED_CAPABILITY",
                                 supportsVision = item.supportsVision || found.supportsVision,
@@ -1459,32 +1645,52 @@ class AiProviderRepository(
                                 isFreeVerified = item.isFreeVerified || found.isFreeVerified,
                                 isDiscovered = true,
                                 isChatCapable = item.isChatCapable,
-                                isEnabled = if (!item.isChatCapable) false else if (wasRetired) true else found.isEnabled,
-                                lastTestStatus = if (wasRetired) ProviderHealthStatus.NOT_CONNECTED else found.lastTestStatus,
-                                lastErrorCategory = if (wasRetired) "" else found.lastErrorCategory,
-                                retryEligible = if (wasRetired) item.isChatCapable else found.retryEligible,
+                                isEnabled = if (!item.isChatCapable) false else if (wasRetiredOrNeedsRevalidation) true else found.isEnabled,
+                                lastTestStatus = if (wasRetiredOrNeedsRevalidation || isNewKeyContext) ProviderHealthStatus.NOT_CONNECTED else found.lastTestStatus,
+                                lastErrorCategory = if (wasRetiredOrNeedsRevalidation || isNewKeyContext) "" else found.lastErrorCategory,
+                                retryEligible = if (wasRetiredOrNeedsRevalidation || isNewKeyContext) item.isChatCapable else found.retryEligible,
+                                lastSuccessfulInferenceAt = if (keepVerifiedSuccess) found.lastSuccessfulInferenceAt else null,
                                 lastVerifiedAt = now,
-                                lastCheckedAt = now
+                                lastCheckedAt = now,
+                                capabilityTestSummary = updatedCapSummary
                             )
                         )
                     }
                     if (item.isChatCapable) chatIndex++
                 }
 
-                // Mark previously discovered models removed from /models as retired/unavailable (never delete user records)
-                existing.filter { it.isDiscovered && it.modelId !in returnedIds }.forEach { retired ->
-                    modelDao.updateModel(
-                        retired.copy(
-                            isEnabled = false,
-                            accountAccessStatus = "UNAVAILABLE",
-                            lastTestStatus = ProviderHealthStatus.MODEL_UNAVAILABLE,
-                            lastErrorCategory = "MODEL_RETIRED",
-                            retryEligible = false,
-                            statusReason = "Model removed or retired from ${provider.displayName} /models catalog.",
-                            lastCheckedAt = now
+                // Remove current key's ownership from models absent in /models; retire if no other active key owns them
+                existing.filter { !it.accountAccessStatus.equals("MANUAL", ignoreCase = true) && it.modelId !in returnedIds }
+                    .forEach { retired ->
+                        val (nextSummary, remainingKeys) = ModelRegistrationProfileCodec.withoutKeyContext(
+                            retired.capabilityTestSummary,
+                            key.id
                         )
-                    )
-                }
+                        val activeOwners = remainingKeys.filter { it in activeKeyIds }
+                        if (activeOwners.isEmpty()) {
+                            modelDao.updateModel(
+                                retired.copy(
+                                    isEnabled = false,
+                                    isDefault = false,
+                                    accountAccessStatus = "UNAVAILABLE",
+                                    lastTestStatus = ProviderHealthStatus.MODEL_UNAVAILABLE,
+                                    lastErrorCategory = "MODEL_RETIRED",
+                                    retryEligible = false,
+                                    lastSuccessfulInferenceAt = null,
+                                    statusReason = "Model removed or unavailable for current API key in ${provider.displayName} /models catalog.",
+                                    lastCheckedAt = now,
+                                    capabilityTestSummary = nextSummary
+                                )
+                            )
+                        } else {
+                            modelDao.updateModel(
+                                retired.copy(
+                                    lastCheckedAt = now,
+                                    capabilityTestSummary = nextSummary
+                                )
+                            )
+                        }
+                    }
 
                 providerDao.updateProvider(
                     provider.copy(
@@ -1502,6 +1708,23 @@ class AiProviderRepository(
             onFailure = { ex ->
                 val aiEx = ex as? AiProviderException
                 val safeMsg = ApiKeyManager.redactSecrets(ex.message ?: "Model discovery failed.", secret)
+                // Do not treat stale discovered models as available after a failed discovery for this key
+                val existing = modelDao.getModelsForProvider(providerId)
+                existing.filter { !it.accountAccessStatus.equals("MANUAL", ignoreCase = true) }.forEach { stale ->
+                    val bound = ModelRegistrationProfileCodec.discoveredKeyIds(stale.capabilityTestSummary)
+                    if (bound.isEmpty() || key.id in bound) {
+                        modelDao.updateModel(
+                            stale.copy(
+                                isEnabled = false,
+                                lastSuccessfulInferenceAt = null,
+                                lastTestStatus = ProviderHealthStatus.NOT_CONNECTED,
+                                accountAccessStatus = "NEEDS_REVALIDATION",
+                                statusReason = "Discovery failed: $safeMsg",
+                                lastCheckedAt = now
+                            )
+                        )
+                    }
+                }
                 providerDao.updateProvider(
                     provider.copy(
                         healthStatus = aiEx?.healthStatus ?: ProviderHealthStatus.UNKNOWN_STATUS,
@@ -1645,6 +1868,10 @@ class AiProviderRepository(
                 } else {
                     outcome.usedModel.capabilityTestSummary
                 }
+                val keyBoundSummary = ModelRegistrationProfileCodec.withVerifiedKey(
+                    updatedSummary,
+                    outcome.usedKey.id
+                )
                 modelDao.updateModel(
                     outcome.usedModel.copy(
                         lastTestStatus = ProviderHealthStatus.CONNECTED,
@@ -1659,7 +1886,7 @@ class AiProviderRepository(
                         avgLatencyMs = latency?.let { computeRollingLatency(outcome.usedModel.avgLatencyMs, outcome.usedModel.successCount, it) }
                             ?: outcome.usedModel.avgLatencyMs,
                         lastLatencyMs = latency ?: outcome.usedModel.lastLatencyMs,
-                        capabilityTestSummary = updatedSummary
+                        capabilityTestSummary = keyBoundSummary
                     )
                 )
                 quotaManager.recordSuccess(

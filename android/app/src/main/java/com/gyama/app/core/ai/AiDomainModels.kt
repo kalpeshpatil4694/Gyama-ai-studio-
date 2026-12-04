@@ -195,19 +195,96 @@ data class ModelRegistrationProfile(
 )
 
 /**
- * Encodes/decodes [ModelRegistrationProfile] inside AiModelEntity.capabilityTestSummary
- * so existing Room v4 databases need zero schema migration.
+ * Encodes/decodes [ModelRegistrationProfile] and credential-key binding metadata
+ * inside AiModelEntity.capabilityTestSummary so existing Room v4 databases need zero schema migration.
  */
 object ModelRegistrationProfileCodec {
     private const val PREFIX = "GYAMA_PROFILE_V1"
+    private const val KEY_CTX_PREFIX = "[KEYCTX:"
+    private val KEY_CTX_REGEX = Regex("""\s*\[KEYCTX:([^\]]*)\]""")
 
     private fun sanitize(value: String, maxLen: Int): String =
         value.replace("|", "/")
             .replace("\n", " ")
             .replace("\r", " ")
             .replace("=", ":")
+            .replace("[KEYCTX:", "")
             .trim()
             .take(maxLen)
+
+    private fun sanitizeKeyId(keyId: String): String =
+        keyId.replace("|", "")
+            .replace(",", "")
+            .replace(";", "")
+            .replace("=", "")
+            .replace("[", "")
+            .replace("]", "")
+            .trim()
+
+    fun stripKeyContext(summary: String): String =
+        summary.replace(KEY_CTX_REGEX, "").trim()
+
+    fun discoveredKeyIds(summary: String): Set<String> {
+        val match = KEY_CTX_REGEX.find(summary) ?: return emptySet()
+        val body = match.groupValues.getOrNull(1).orEmpty()
+        val dPart = body.split(";")
+            .firstOrNull { it.startsWith("d=") }
+            ?.removePrefix("d=")
+            .orEmpty()
+        if (dPart.isBlank()) return emptySet()
+        return dPart.split(",").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+    }
+
+    fun verifiedKeyId(summary: String): String? {
+        val match = KEY_CTX_REGEX.find(summary) ?: return null
+        val body = match.groupValues.getOrNull(1).orEmpty()
+        return body.split(";")
+            .firstOrNull { it.startsWith("v=") }
+            ?.removePrefix("v=")
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+    }
+
+    fun attachKeyContext(
+        summary: String,
+        discoveredKeys: Set<String>,
+        verifiedKey: String?
+    ): String {
+        val cleanBase = stripKeyContext(summary)
+        val cleanD = discoveredKeys.map(::sanitizeKeyId).filter { it.isNotEmpty() }.toSortedSet()
+        val cleanV = verifiedKey?.let(::sanitizeKeyId)?.takeIf { it.isNotEmpty() }
+        if (cleanD.isEmpty() && cleanV == null) return cleanBase
+        val ctxParts = buildList {
+            if (cleanD.isNotEmpty()) add("d=${cleanD.joinToString(",")}")
+            if (cleanV != null) add("v=$cleanV")
+        }
+        val tag = "${KEY_CTX_PREFIX}${ctxParts.joinToString(";")}]"
+        return if (cleanBase.isEmpty()) tag else "$cleanBase $tag"
+    }
+
+    fun withDiscoveredKey(existingSummary: String, keyId: String): String {
+        val cleanId = sanitizeKeyId(keyId)
+        val existingKeys = discoveredKeyIds(existingSummary)
+        val updatedKeys = if (cleanId.isNotEmpty()) existingKeys + cleanId else existingKeys
+        return attachKeyContext(existingSummary, updatedKeys, verifiedKeyId(existingSummary))
+    }
+
+    fun withVerifiedKey(existingSummary: String, keyId: String): String {
+        val cleanId = sanitizeKeyId(keyId)
+        val existingKeys = discoveredKeyIds(existingSummary)
+        val updatedKeys = if (cleanId.isNotEmpty()) existingKeys + cleanId else existingKeys
+        return attachKeyContext(existingSummary, updatedKeys, cleanId.ifEmpty { null })
+    }
+
+    fun withoutKeyContext(existingSummary: String, removedKeyId: String): Pair<String, Set<String>> {
+        val cleanId = sanitizeKeyId(removedKeyId)
+        val remainingKeys = discoveredKeyIds(existingSummary) - cleanId
+        val nextVerified = verifiedKeyId(existingSummary)?.takeIf { it != cleanId }
+        return attachKeyContext(existingSummary, remainingKeys, nextVerified) to remainingKeys
+    }
+
+    fun preserveKeyContext(newBaseSummary: String, existingSummary: String): String =
+        attachKeyContext(newBaseSummary, discoveredKeyIds(existingSummary), verifiedKeyId(existingSummary))
 
     fun encode(profile: ModelRegistrationProfile): String {
         val parts = mutableListOf(
@@ -232,9 +309,13 @@ object ModelRegistrationProfileCodec {
         return parts.joinToString("|")
     }
 
+    fun encodePreservingKeyContext(profile: ModelRegistrationProfile, existingSummary: String): String =
+        preserveKeyContext(encode(profile), existingSummary)
+
     fun decode(summary: String): ModelRegistrationProfile? {
-        if (!summary.startsWith(PREFIX)) return null
-        val fields = summary.split("|").drop(1).mapNotNull { token ->
+        val stripped = stripKeyContext(summary)
+        if (!stripped.startsWith(PREFIX)) return null
+        val fields = stripped.split("|").drop(1).mapNotNull { token ->
             val idx = token.indexOf('=')
             if (idx <= 0) null else token.substring(0, idx) to token.substring(idx + 1)
         }.toMap()
@@ -253,17 +334,19 @@ object ModelRegistrationProfileCodec {
     }
 
     fun requiresInlineSystemPrompt(summary: String): Boolean {
-        if (summary.isBlank()) return false
-        if (summary.contains("[SYS:INLINE]")) return true
-        val decoded = decode(summary)
+        val stripped = stripKeyContext(summary)
+        if (stripped.isBlank()) return false
+        if (stripped.contains("[SYS:INLINE]")) return true
+        val decoded = decode(stripped)
         return decoded != null && !decoded.systemInstructionSupported
     }
 
     fun withSystemInstructionSupported(existingSummary: String, supported: Boolean): String {
-        val current = decode(existingSummary) ?: ModelRegistrationProfile(
-            note = existingSummary.take(100)
+        val stripped = stripKeyContext(existingSummary)
+        val current = decode(stripped) ?: ModelRegistrationProfile(
+            note = stripped.take(100)
         )
-        return encode(current.copy(systemInstructionSupported = supported))
+        return preserveKeyContext(encode(current.copy(systemInstructionSupported = supported)), existingSummary)
     }
 
     fun formatCompactLine(profile: ModelRegistrationProfile): String {

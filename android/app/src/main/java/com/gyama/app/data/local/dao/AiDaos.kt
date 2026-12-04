@@ -87,6 +87,13 @@ interface AiModelDao {
     @Query("UPDATE ai_models SET isDefault = 0 WHERE providerId = :providerId")
     suspend fun clearDefaultForProvider(providerId: String)
 
+    @Query(
+        "DELETE FROM ai_models WHERE isDiscovered = 0 AND accountAccessStatus != 'MANUAL' " +
+            "AND providerId IN (SELECT id FROM ai_providers WHERE isBuiltIn = 1) " +
+            "AND successCount = 0 AND failureCount = 0 AND paidSpentUsd = 0.0"
+    )
+    suspend fun purgeUnusedSeededBuiltInModels()
+
     @Delete
     suspend fun deleteModel(model: AiModelEntity)
 }
