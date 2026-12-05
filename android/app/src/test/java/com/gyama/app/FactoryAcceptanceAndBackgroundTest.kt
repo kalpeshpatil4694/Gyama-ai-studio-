@@ -790,7 +790,11 @@ class FactoryAcceptanceAndBackgroundTest {
                 resumeRequested = true,
                 requireFounderApproval = false
             )
-            assertEquals(ListenableWorker.Result.success(), res2)
+            assertEquals(
+                "Worker resume diagnostics: run=${repo2.getRunSnapshot(projectId)}; provider=${db.aiProviderDao().getProviderById("groq")}; models=${db.aiModelDao().getModelsForProvider("groq")}; usage=${db.aiQuotaUsageDao().getQuotaUsageForProvider("groq")}",
+                ListenableWorker.Result.success(),
+                res2
+            )
             val completed = repo2.getRunSnapshot(projectId)!!
             assertEquals(FactoryRunStatus.COMPLETED, completed.status)
             assertEquals(1, stage2Calls)
@@ -2811,7 +2815,11 @@ class FactoryAcceptanceAndBackgroundTest {
                 workScheduler = recordingScheduler,
                 nowMillisProvider = { System.currentTimeMillis() }
             )
-            assertEquals(ListenableWorker.Result.success(), lateRes)
+            assertEquals(
+                "Delayed resume diagnostics: run=${factoryRepo.getRunSnapshot(projectId)}; provider=${db.aiProviderDao().getProviderById("groq")}; models=${db.aiModelDao().getModelsForProvider("groq")}; usage=${db.aiQuotaUsageDao().getQuotaUsageForProvider("groq")}",
+                ListenableWorker.Result.success(),
+                lateRes
+            )
             val completed = factoryRepo.getRunSnapshot(projectId)!!
             assertEquals(FactoryRunStatus.COMPLETED, completed.status)
             assertTrue(aiPostCalls > 0)
