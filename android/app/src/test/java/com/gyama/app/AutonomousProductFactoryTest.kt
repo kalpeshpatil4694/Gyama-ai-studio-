@@ -554,7 +554,7 @@ class AutonomousProductFactoryTest {
             }
             // Expire the provider-level reset marker as well as the per-model cooldown.
             db.aiProviderDao().getProviderById("groq")?.let { provider ->
-                db.aiProviderDao().updateProvider(provider.copy(quotaResetAt = 1L))
+                db.aiProviderDao().upsertProvider(provider.copy(quotaResetAt = 1L))
             }
 
             val resumedRun = factoryRepo.startOrResumeRun(projectId, resumeIfPausedOrInterrupted = true, requireFounderApproval = false)
