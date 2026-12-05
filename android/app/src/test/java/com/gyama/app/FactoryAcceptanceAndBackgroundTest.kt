@@ -776,7 +776,11 @@ class FactoryAcceptanceAndBackgroundTest {
             // 3. Clear cooldown and resume via Worker -> completes without duplicating Stage 2 and without paid fallback
             trigger429 = false
             db.aiQuotaUsageDao().getQuotaUsageForProvider("groq").forEach {
-                db.aiQuotaUsageDao().upsertUsage(it.copy(cooldownUntilMillis = 1L))
+                db.aiQuotaUsageDao().upsertUsage(it.copy(cooldownUntilMillis = 1L, resetAtMillis = 1L))
+            }
+            // Expire the provider-level reset marker too; the test simulates a completed reset.
+            db.aiProviderDao().getProviderById("groq")?.let { provider ->
+                db.aiProviderDao().upsertProvider(provider.copy(quotaResetAt = 1L))
             }
             val repo2 = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStoreAfterDeath)
             val res2 = AutonomousFactoryWorker.executeFactoryWork(
@@ -2789,7 +2793,15 @@ class FactoryAcceptanceAndBackgroundTest {
             )
             assertEquals(290_000L, workReq.workSpec.initialDelay)
 
-            // 2. Trigger AFTER resetAt -> resumes and completes cleanly
+            // 2. Simulate the persisted reset timestamp having elapsed. The worker and
+            // repository both use the real clock, so do not pass a future fake clock only
+            // to the worker while leaving the stored reset marker in the future.
+            val elapsedResetRun = factoryRepo.getRunSnapshot(projectId)!!.copy(
+                resumeQuotaResetAtMillis = System.currentTimeMillis() - 1L
+            )
+            runStore.saveRun(elapsedResetRun)
+
+            // After the actual recorded reset time -> resumes and completes cleanly.
             val lateRes = AutonomousFactoryWorker.executeFactoryWork(
                 repository = factoryRepo,
                 projectId = projectId,
@@ -2797,7 +2809,7 @@ class FactoryAcceptanceAndBackgroundTest {
                 resumeRequested = true,
                 requireFounderApproval = false,
                 workScheduler = recordingScheduler,
-                nowMillisProvider = { resetAt + 5_000L }
+                nowMillisProvider = { System.currentTimeMillis() }
             )
             assertEquals(ListenableWorker.Result.success(), lateRes)
             val completed = factoryRepo.getRunSnapshot(projectId)!!
