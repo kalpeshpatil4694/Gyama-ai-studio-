@@ -547,6 +547,10 @@ data class QuotaSnapshot(
     val tpdLimit: QuotaMetricValue,
     val remainingRequests: QuotaMetricValue,
     val remainingTokens: QuotaMetricValue,
+    val monthlyRequestLimit: QuotaMetricValue = QuotaMetricValue("Monthly Req Limit", "NOT EXPOSED", QuotaSourceType.NOT_EXPOSED),
+    val monthlyTokenLimit: QuotaMetricValue = QuotaMetricValue("Monthly Token Limit", "NOT EXPOSED", QuotaSourceType.NOT_EXPOSED),
+    val monthlyRequestsUsed: Int = 0,
+    val monthlyTokensUsed: Long = 0L,
     val resetAtMillis: Long? = null,
     val isExhausted: Boolean = false,
     val isRateLimited: Boolean = false
@@ -916,7 +920,7 @@ object ModelPolicyEngine {
             else -> FreeTierAvailability.UNKNOWN
         }
 
-        val paidAuthState = computePaidAuthorizationState(provider, model)
+        val paidAuthState = computePaidAuthorizationState(provider, model, nowMillis)
 
         // Check active entitlements matching this provider & model
         val activeEntitlements = entitlements.filter { ent ->
@@ -934,16 +938,16 @@ object ModelPolicyEngine {
         val matchedCredits = activeEntitlements.firstOrNull {
             (it.planType == EntitlementPlanType.PREPAID_CREDITS ||
                 it.planType == EntitlementPlanType.PROMOTIONAL_CREDITS) &&
-                (it.creditsRemainingUsd == null || it.creditsRemainingUsd > 0.0)
+                ((it.creditsRemainingUsd ?: provider.accountCreditsRemainingUsd) ?: 0.0) > 0.0
         }
         val matchedFreePlan = activeEntitlements.firstOrNull {
             it.planType == EntitlementPlanType.FREE_PLAN
         }
 
-        val effectiveCreditsUsd = provider.accountCreditsRemainingUsd
-            ?: matchedCredits?.creditsRemainingUsd
-        val hasUsableCredits = (effectiveCreditsUsd != null && effectiveCreditsUsd > 0.0) ||
-            (matchedCredits != null && matchedCredits.creditsRemainingUsd == null)
+        val effectiveCreditsUsd = matchedCredits?.creditsRemainingUsd ?: provider.accountCreditsRemainingUsd
+        val hasUsableCredits = matchedCredits != null &&
+            effectiveCreditsUsd != null &&
+            effectiveCreditsUsd > 0.0
 
         // Check live quota cooldowns or exhaustion (model-scoped first; provider-wide only when modelId == "")
         val modelOnlyUsage = usageRecords.filter { it.providerId == provider.id && it.modelId == model.modelId }
@@ -965,19 +969,37 @@ object ModelPolicyEngine {
                 it.lastErrorCode?.contains("QUOTA_EXHAUSTED") == true
         }
         val trackedRateLimit = trackedModelRateLimit || trackedAccountRateLimit
+        val accountResetTracked = trackedAccountRateLimit || provider.quotaResetAt != null
+        val effectiveAccountReset = maxOf(activeAccountCooldown, provider.quotaResetAt ?: 0L)
+        val effectiveAnyReset = maxOf(activeCooldown, provider.quotaResetAt ?: 0L)
+
         val isRateLimited = activeCooldown > nowMillis ||
-            (!trackedModelRateLimit && model.lastTestStatus == ProviderHealthStatus.RATE_LIMITED) ||
+            (!trackedModelRateLimit &&
+                model.lastTestStatus == ProviderHealthStatus.RATE_LIMITED &&
+                (!accountResetTracked || effectiveAccountReset > nowMillis)) ||
             (provider.healthStatus == ProviderHealthStatus.RATE_LIMITED &&
-                (activeAccountCooldown > nowMillis || (!trackedAccountRateLimit && !trackedModelRateLimit && model.lastSuccessfulInferenceAt == null)))
+                (effectiveAccountReset > nowMillis ||
+                    (!accountResetTracked && !trackedModelRateLimit && model.lastSuccessfulInferenceAt == null)))
 
-        // Provider-wide exhaustion must come from account-wide usage records (modelId blank), never from a sibling model's per-model TPM limit.
-        val providerActiveCooldown = activeAccountCooldown
-        val isQuotaExhausted = (provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED &&
-            (!trackedAccountRateLimit || providerActiveCooldown > nowMillis)) ||
+        // Monthly request/token limit enforcement across current UTC month
+        val monthKey = QuotaManager.currentMonthlyKey(nowMillis)
+        val monthlyProviderUsage = usageRecords.filter {
+            it.providerId == provider.id && QuotaManager.isRecordInMonthlyPeriod(it.periodKey, monthKey)
+        }
+        val monthlyRequestCount = monthlyProviderUsage.sumOf { it.requestCount }
+        val monthlyTokenCount = monthlyProviderUsage.sumOf { it.totalTokens }
+        val isMonthlyLimitExhausted =
+            (provider.monthlyRequestLimit != null && monthlyRequestCount >= provider.monthlyRequestLimit) ||
+                (provider.monthlyTokenLimit != null && monthlyTokenCount >= provider.monthlyTokenLimit)
+
+        // Provider-wide exhaustion must come from account-wide usage/reset/monthly limits, never from an expired timestamp or a sibling model's per-model TPM limit.
+        val isQuotaExhausted = isMonthlyLimitExhausted ||
+            (provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED &&
+                (!accountResetTracked || effectiveAccountReset > nowMillis)) ||
             (model.lastTestStatus == ProviderHealthStatus.QUOTA_EXHAUSTED &&
-                (!trackedRateLimit || activeCooldown > nowMillis))
+                (!(trackedRateLimit || provider.quotaResetAt != null) || effectiveAnyReset > nowMillis))
 
-        val quotaRemainingSummary = buildQuotaSummaryText(provider, modelUsage)
+        val quotaRemainingSummary = buildQuotaSummaryText(provider, modelUsage, monthlyRequestCount, monthlyTokenCount)
         val hasLiveQuota = modelUsage.any {
             it.providerRemainingRequests != null ||
                 it.providerRemainingTokens != null ||
@@ -1342,9 +1364,39 @@ object ModelPolicyEngine {
         )
     }
 
+    fun effectiveProviderPaidSpent(
+        provider: AiProviderEntity,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Double {
+        val lastAt = provider.lastSuccessAt ?: return provider.paidSpentUsd
+        return if (QuotaManager.currentSpendPeriodKey(provider.paidPeriod, lastAt) !=
+            QuotaManager.currentSpendPeriodKey(provider.paidPeriod, nowMillis)
+        ) {
+            0.0
+        } else {
+            provider.paidSpentUsd
+        }
+    }
+
+    fun effectiveModelPaidSpent(
+        provider: AiProviderEntity,
+        model: AiModelEntity,
+        nowMillis: Long = System.currentTimeMillis()
+    ): Double {
+        val lastAt = model.lastSuccessfulInferenceAt ?: return model.paidSpentUsd
+        return if (QuotaManager.currentSpendPeriodKey(provider.paidPeriod, lastAt) !=
+            QuotaManager.currentSpendPeriodKey(provider.paidPeriod, nowMillis)
+        ) {
+            0.0
+        } else {
+            model.paidSpentUsd
+        }
+    }
+
     fun computePaidAuthorizationState(
         provider: AiProviderEntity,
-        model: AiModelEntity
+        model: AiModelEntity,
+        nowMillis: Long = System.currentTimeMillis()
     ): PaidUsageAuthorizationState {
         val hasProviderCap = provider.paidUsageEnabled && provider.paidMaxSpendUsd > 0.0
         val hasModelCap = model.paidUsageApproved && model.paidMaxSpendUsd > 0.0
@@ -1352,7 +1404,11 @@ object ModelPolicyEngine {
             return PaidUsageAuthorizationState.DISABLED
         }
         val cap = if (hasModelCap) model.paidMaxSpendUsd else provider.paidMaxSpendUsd
-        val spent = if (hasModelCap) model.paidSpentUsd else provider.paidSpentUsd
+        val spent = if (hasModelCap) {
+            effectiveModelPaidSpent(provider, model, nowMillis)
+        } else {
+            effectiveProviderPaidSpent(provider, nowMillis)
+        }
         if (cap <= 0.0) {
             return PaidUsageAuthorizationState.DISABLED
         }
@@ -1386,7 +1442,12 @@ object ModelPolicyEngine {
         else -> CostClassification.UNKNOWN_COST
     }
 
-    private fun buildQuotaSummaryText(provider: AiProviderEntity, usages: List<AiQuotaUsageEntity>): String {
+    private fun buildQuotaSummaryText(
+        provider: AiProviderEntity,
+        usages: List<AiQuotaUsageEntity>,
+        monthlyRequestCount: Int = 0,
+        monthlyTokenCount: Long = 0L
+    ): String {
         val latest = usages.maxByOrNull { it.updatedAt }
         val parts = mutableListOf<String>()
         if (latest?.providerRemainingRequests != null) {
@@ -1396,6 +1457,12 @@ object ModelPolicyEngine {
         if (latest?.providerRemainingTokens != null) {
             val lim = latest.providerLimitTokens?.toString() ?: "?"
             parts += "Live Tok: ${latest.providerRemainingTokens}/$lim"
+        }
+        if (parts.isEmpty() && provider.monthlyRequestLimit != null) {
+            parts += "Monthly Req: $monthlyRequestCount/${provider.monthlyRequestLimit}"
+        }
+        if (parts.isEmpty() && provider.monthlyTokenLimit != null) {
+            parts += "Monthly Tok: $monthlyTokenCount/${provider.monthlyTokenLimit}"
         }
         if (parts.isEmpty() && provider.providerReportedQuota.isNotBlank()) {
             parts += provider.providerReportedQuota

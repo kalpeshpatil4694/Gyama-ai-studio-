@@ -1766,6 +1766,8 @@ private fun QuotaDetailsDialog(
                         snap.rpdLimit,
                         snap.tpmLimit,
                         snap.tpdLimit,
+                        snap.monthlyRequestLimit,
+                        snap.monthlyTokenLimit,
                         snap.remainingRequests,
                         snap.remainingTokens
                     ).forEach { metric ->

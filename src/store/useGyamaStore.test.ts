@@ -270,4 +270,80 @@ describe('GYAMA Web Control Center core helpers', () => {
     assert.equal(ordered[0].model.modelId, 'openai/gpt-oss-120b');
     assert.equal(ordered[1].model.modelId, 'openai/gpt-oss-120b:free');
   });
+
+  it('blocks null credit balances from auto-routing and recovers expired QUOTA_EXHAUSTED cooldowns', () => {
+    const openai = {
+      ...BUILT_IN_WEB_PROVIDERS.find((p) => p.id === 'openai')!,
+      hasKey: true,
+      isEnabled: true,
+      connectionStatus: 'CONNECTED' as const,
+    };
+    const paidModel: AiProviderModel = {
+      id: 'openai::gpt-4o-mini',
+      providerId: 'openai',
+      modelId: 'gpt-4o-mini',
+      displayName: 'GPT-4o Mini',
+      modelFamily: 'GPT-4o',
+      contextWindow: 128000,
+      maxOutputTokens: 16384,
+      inputPricePerMillionUsd: 0.15,
+      outputPricePerMillionUsd: 0.6,
+      freeTierEligible: false,
+      isFreeVerified: false,
+      isEnabled: true,
+      isDefault: true,
+      isDiscovered: true,
+      isChatCapable: true,
+      supportedEndpoint: '/chat/completions',
+      supportsStreaming: false,
+      supportsJsonMode: true,
+      supportsTools: false,
+      supportsVision: false,
+      supportsAudio: false,
+      supportsEmbeddings: false,
+      supportsReasoning: false,
+      paidUsageApproved: false,
+      paidMaxSpendUsd: 0,
+      paidSpentUsd: 0,
+      lastVerifiedAt: null,
+      lastTestError: null,
+      unavailableReason: null,
+    };
+
+    const nullPrepaid: AiProviderEntitlement = {
+      id: 'ent_null_prepaid',
+      providerId: 'openai',
+      planType: 'PREPAID_CREDITS',
+      planName: 'Undeclared Prepaid',
+      verificationStatus: 'USER_DECLARED_NOT_VERIFIED',
+      includedModelsCsv: '*',
+      creditsRemainingUsd: null,
+      resetPeriod: 'NONE',
+      validUntil: null,
+    };
+    const nullPromo: AiProviderEntitlement = {
+      ...nullPrepaid,
+      id: 'ent_null_promo',
+      planType: 'PROMOTIONAL_CREDITS',
+    };
+
+    const evalNullPrepaid = evaluateModelPolicy(openai, paidModel, [nullPrepaid], 1_000_000);
+    assert.equal(evalNullPrepaid.status, 'PAID_APPROVAL_REQUIRED');
+    assert.equal(evalNullPrepaid.eligibleForRouting, false);
+    assert.equal(
+      selectSmartRouteCandidate([openai], [paidModel], [nullPrepaid, nullPromo], { allowBillable: false }, 1_000_000),
+      null
+    );
+
+    const groqExhausted = {
+      ...BUILT_IN_WEB_PROVIDERS.find((p) => p.id === 'groq')!,
+      hasKey: true,
+      connectionStatus: 'QUOTA_EXHAUSTED' as const,
+      cooldownUntilMillis: 1_050_000,
+    };
+    const freeModel = classifyDiscoveredWebModel(groqExhausted, { id: 'llama-3.3-70b-versatile', context_window: 131072 }, undefined, 0)!;
+    assert.equal(evaluateModelPolicy(groqExhausted, freeModel, [], 1_000_000).eligibleForRouting, false);
+    assert.equal(evaluateModelPolicy(groqExhausted, freeModel, [], 1_060_000).status, 'READY_FREE_QUOTA');
+    assert.equal(evaluateModelPolicy(groqExhausted, freeModel, [], 1_060_000).eligibleForRouting, true);
+  });
 });

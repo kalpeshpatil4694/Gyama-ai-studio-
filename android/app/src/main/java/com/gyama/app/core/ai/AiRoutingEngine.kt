@@ -183,13 +183,15 @@ class AiRoutingEngine(
                     val hasProviderCap = provider.paidUsageEnabled && provider.paidMaxSpendUsd > 0.0
                     val hasModelCap = model.paidUsageApproved && model.paidMaxSpendUsd > 0.0
                     if (!hasProviderCap && !hasModelCap) continue
-                    if (hasProviderCap && (provider.paidSpentUsd >= provider.paidMaxSpendUsd ||
-                            provider.paidSpentUsd + estCost > provider.paidMaxSpendUsd)
+                    val providerSpent = ModelPolicyEngine.effectiveProviderPaidSpent(provider, nowMillis)
+                    val modelSpent = ModelPolicyEngine.effectiveModelPaidSpent(provider, model, nowMillis)
+                    if (hasProviderCap && (providerSpent >= provider.paidMaxSpendUsd ||
+                            providerSpent + estCost > provider.paidMaxSpendUsd)
                     ) {
                         continue
                     }
-                    if (hasModelCap && (model.paidSpentUsd >= model.paidMaxSpendUsd ||
-                            model.paidSpentUsd + estCost > model.paidMaxSpendUsd)
+                    if (hasModelCap && (modelSpent >= model.paidMaxSpendUsd ||
+                            modelSpent + estCost > model.paidMaxSpendUsd)
                     ) {
                         continue
                     }
@@ -321,7 +323,25 @@ class AiRoutingEngine(
                 val eval = ModelPolicyEngine.evaluateModel(p, m, entitlements, usageRecords, true, nowMillis)
                 hasKey && (eval.requiresExplicitPaidApproval || (eval.isBillable && !request.allowBillableExecution))
             }
-            val earliestReset = usageRecords.mapNotNull { it.resetAtMillis ?: it.cooldownUntilMillis }.filter { it > nowMillis }.minOrNull()
+            val monthlyResetNeeded = activeProviders.any { p ->
+                val hasKey = keys.any { it.providerId == p.id && it.isEnabled && apiKeyManager.hasKey(it.id) }
+                if (!hasKey) false else {
+                    val monthly = quotaManager.monthlyUsageTotals(p.id, usageRecords, nowMillis)
+                    (p.monthlyRequestLimit != null && monthly.requestCount >= p.monthlyRequestLimit) ||
+                        (p.monthlyTokenLimit != null && monthly.totalTokens >= p.monthlyTokenLimit)
+                }
+            }
+            val earliestReset = buildList {
+                usageRecords.mapNotNull { it.resetAtMillis ?: it.cooldownUntilMillis }
+                    .filter { it > nowMillis }
+                    .forEach { add(it) }
+                activeProviders.mapNotNull { it.quotaResetAt }
+                    .filter { it > nowMillis }
+                    .forEach { add(it) }
+                if (monthlyResetNeeded) {
+                    add(quotaManager.nextUtcMonthResetMillis(nowMillis))
+                }
+            }.minOrNull()
             return AiRoutingOutcome.Failure(
                 errorKey = "ai_no_ready_provider",
                 detailMessage = if (paidCandidates.isNotEmpty()) {
@@ -376,11 +396,13 @@ class AiRoutingEngine(
                     val hasProviderCap = candidate.provider.paidUsageEnabled && candidate.provider.paidMaxSpendUsd > 0.0
                     val hasModelCap = candidate.model.paidUsageApproved && candidate.model.paidMaxSpendUsd > 0.0
                     if (!hasProviderCap && !hasModelCap) continue
-                    if (hasProviderCap && (candidate.provider.paidSpentUsd >= candidate.provider.paidMaxSpendUsd ||
-                            candidate.provider.paidSpentUsd + estCost > candidate.provider.paidMaxSpendUsd)
+                    val providerSpent = ModelPolicyEngine.effectiveProviderPaidSpent(candidate.provider, nowMillis)
+                    val modelSpent = ModelPolicyEngine.effectiveModelPaidSpent(candidate.provider, candidate.model, nowMillis)
+                    if (hasProviderCap && (providerSpent >= candidate.provider.paidMaxSpendUsd ||
+                            providerSpent + estCost > candidate.provider.paidMaxSpendUsd)
                     ) continue
-                    if (hasModelCap && (candidate.model.paidSpentUsd >= candidate.model.paidMaxSpendUsd ||
-                            candidate.model.paidSpentUsd + estCost > candidate.model.paidMaxSpendUsd)
+                    if (hasModelCap && (modelSpent >= candidate.model.paidMaxSpendUsd ||
+                            modelSpent + estCost > candidate.model.paidMaxSpendUsd)
                     ) continue
                 }
             }

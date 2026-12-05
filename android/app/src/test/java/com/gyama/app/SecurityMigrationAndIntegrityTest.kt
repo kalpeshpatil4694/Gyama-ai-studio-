@@ -38,6 +38,7 @@ import com.gyama.app.data.local.entity.FounderApprovalEntity
 import com.gyama.app.data.local.entity.FounderApprovalStatus
 import com.gyama.app.data.local.entity.ProjectEntity
 import com.gyama.app.data.local.entity.ProjectMemoryEntity
+import com.gyama.app.data.local.entity.ResourceConnectionState
 import com.gyama.app.data.local.entity.SelfAuditReportEntity
 import com.gyama.app.data.local.entity.TaskEntity
 import com.gyama.app.data.repository.AiProviderRepository
@@ -1259,5 +1260,113 @@ class SecurityMigrationAndIntegrityTest {
             "Owner-accepted billable model over spend cap must be excluded from auto-routing",
             candidatesAfterCap.isEmpty()
         )
+    }
+
+    @Test
+    fun freeResourceCatalogNeverMarksRemoteResourcesVerifiedFreeWithoutScopedRemoteProbe() = runTest {
+        val db = Room.inMemoryDatabaseBuilder(context, GyamaDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        val store = object : SecretKeyStore {
+            private val m = mutableMapOf<String, String>()
+            override fun isAvailable(): Boolean = true
+            override fun putSecret(keyId: String, secret: String) { m[keyId] = secret }
+            override fun getSecret(keyId: String): String? = m[keyId]
+            override fun removeSecret(keyId: String) { m.remove(keyId) }
+        }
+        val keyManager = ApiKeyManager(store)
+        try {
+            keyManager.saveKey(FreeResourceCatalog.GITHUB_ACTIONS_PAT_KEY_ID, "ghp_valid_format_pat_1234567890").getOrThrow()
+
+            // 1. Key presence alone during seedIfNeeded or offline refresh must NEVER produce VERIFIED_FREE
+            FreeResourceCatalog.seedIfNeeded(db.resourceRegisterDao(), keyManager)
+            val afterSeed = db.resourceRegisterDao().getAllResourcesSnapshot().associateBy { it.id }
+            assertEquals(ResourceConnectionState.CONFIG_REQUIRED.name, afterSeed["ci_github_actions"]?.status)
+            assertEquals(ResourceConnectionState.CONFIG_REQUIRED.name, afterSeed["host_github_pages"]?.status)
+            assertEquals(ResourceConnectionState.CONFIG_REQUIRED.name, afterSeed["dist_github_releases"]?.status)
+            // On-device local open-source tools stay VERIFIED_FREE legitimately
+            assertEquals(ResourceConnectionState.VERIFIED_FREE.name, afterSeed["db_android_room"]?.status)
+
+            val afterOfflineRefresh = FreeResourceCatalog.refreshCatalogStatuses(
+                dao = db.resourceRegisterDao(),
+                apiKeyManager = keyManager,
+                probeRemoteReachability = false
+            ).associateBy { it.id }
+            assertEquals(ResourceConnectionState.CONFIG_REQUIRED.name, afterOfflineRefresh["ci_github_actions"]?.status)
+            assertEquals(ResourceConnectionState.CONFIG_REQUIRED.name, afterOfflineRefresh["host_github_pages"]?.status)
+            assertEquals(ResourceConnectionState.CONFIG_REQUIRED.name, afterOfflineRefresh["dist_github_releases"]?.status)
+
+            // 2. Unauthorized or unauthenticated (limit=60) or insufficient-scope GitHub probes must remain CONFIG_REQUIRED
+            var currentProbeResponse = AiHttpResponse(401, """{"message":"Bad credentials"}""")
+            val mockHttp = object : AiHttpClient {
+                override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                    Result.success(currentProbeResponse)
+
+                override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> =
+                    Result.failure(UnsupportedOperationException("Unused"))
+            }
+
+            val after401 = FreeResourceCatalog.refreshCatalogStatuses(
+                dao = db.resourceRegisterDao(),
+                apiKeyManager = keyManager,
+                httpClient = mockHttp,
+                probeRemoteReachability = true
+            ).associateBy { it.id }
+            assertEquals(ResourceConnectionState.CONFIG_REQUIRED.name, after401["ci_github_actions"]?.status)
+
+            currentProbeResponse = AiHttpResponse(
+                200,
+                """{"rate":{"limit":60,"remaining":59}}""",
+                headers = mapOf("x-ratelimit-limit" to "60")
+            )
+            val afterUnauth60 = FreeResourceCatalog.refreshCatalogStatuses(
+                dao = db.resourceRegisterDao(),
+                apiKeyManager = keyManager,
+                httpClient = mockHttp,
+                probeRemoteReachability = true
+            ).associateBy { it.id }
+            assertEquals(ResourceConnectionState.CONFIG_REQUIRED.name, afterUnauth60["ci_github_actions"]?.status)
+
+            currentProbeResponse = AiHttpResponse(
+                200,
+                """{"rate":{"limit":5000,"remaining":4999}}""",
+                headers = mapOf("x-ratelimit-limit" to "5000", "x-oauth-scopes" to "public_repo")
+            )
+            val afterPublicRepoOnly = FreeResourceCatalog.refreshCatalogStatuses(
+                dao = db.resourceRegisterDao(),
+                apiKeyManager = keyManager,
+                httpClient = mockHttp,
+                probeRemoteReachability = true
+            ).associateBy { it.id }
+            assertEquals(ResourceConnectionState.CONFIG_REQUIRED.name, afterPublicRepoOnly["ci_github_actions"]?.status)
+            assertEquals(ResourceConnectionState.VERIFIED_FREE.name, afterPublicRepoOnly["host_github_pages"]?.status)
+            assertEquals(ResourceConnectionState.VERIFIED_FREE.name, afterPublicRepoOnly["dist_github_releases"]?.status)
+
+            // 3. Full scoped probe marks VERIFIED_FREE and deleting PAT resets to CONFIG_REQUIRED
+            currentProbeResponse = AiHttpResponse(
+                200,
+                """{"rate":{"limit":5000,"remaining":4998}}""",
+                headers = mapOf("x-ratelimit-limit" to "5000", "x-oauth-scopes" to "repo, workflow")
+            )
+            val afterFullScope = FreeResourceCatalog.refreshCatalogStatuses(
+                dao = db.resourceRegisterDao(),
+                apiKeyManager = keyManager,
+                httpClient = mockHttp,
+                probeRemoteReachability = true
+            ).associateBy { it.id }
+            assertEquals(ResourceConnectionState.VERIFIED_FREE.name, afterFullScope["ci_github_actions"]?.status)
+
+            keyManager.deleteKey(FreeResourceCatalog.GITHUB_ACTIONS_PAT_KEY_ID)
+            val afterDelete = FreeResourceCatalog.refreshCatalogStatuses(
+                dao = db.resourceRegisterDao(),
+                apiKeyManager = keyManager,
+                httpClient = mockHttp,
+                probeRemoteReachability = false
+            ).associateBy { it.id }
+            assertEquals(ResourceConnectionState.CONFIG_REQUIRED.name, afterDelete["ci_github_actions"]?.status)
+            assertEquals(ResourceConnectionState.CONFIG_REQUIRED.name, afterDelete["host_github_pages"]?.status)
+        } finally {
+            db.close()
+        }
     }
 }

@@ -431,10 +431,20 @@ class GyamaViewModel(
                         ) {
                             return@withContext
                         }
+                        val now = System.currentTimeMillis()
+                        val initialDelayMillis = if (prepared.stages.any { it.status == com.gyama.app.core.factory.StageStatus.PAUSED_QUOTA } &&
+                            prepared.resumeQuotaResetAtMillis != null &&
+                            prepared.resumeQuotaResetAtMillis > now
+                        ) {
+                            (prepared.resumeQuotaResetAtMillis - now).coerceAtLeast(0L)
+                        } else {
+                            0L
+                        }
                         scheduler.enqueueFactoryRun(
                             projectId = projectId,
                             targetPlatform = targetPlatform,
                             resume = true,
+                            initialDelayMillis = initialDelayMillis,
                             requireFounderApproval = prepared.requireFounderApproval
                         )
                     }

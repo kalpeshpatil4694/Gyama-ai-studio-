@@ -198,14 +198,9 @@ object FreeResourceCatalog {
 
     suspend fun seedIfNeeded(dao: ResourceRegisterDao, apiKeyManager: ApiKeyManager? = null) {
         val now = System.currentTimeMillis()
-        val hasGhPat = apiKeyManager?.hasKey(GITHUB_ACTIONS_PAT_KEY_ID) == true
+        // Never mark remote cloud resources VERIFIED_FREE on local key presence alone; remote verification is required.
         builtInEntries(now).forEach { base ->
-            val adjusted = if (hasGhPat && (base.id == "ci_github_actions" || base.id == "host_github_pages" || base.id == "dist_github_releases")) {
-                base.copy(status = ResourceConnectionState.VERIFIED_FREE.name, lastCheckedAt = now)
-            } else {
-                base
-            }
-            dao.insertIfAbsent(adjusted)
+            dao.insertIfAbsent(base)
         }
     }
 
@@ -218,6 +213,7 @@ object FreeResourceCatalog {
         seedIfNeeded(dao, apiKeyManager)
         val now = System.currentTimeMillis()
         val hasGhPat = apiKeyManager.hasKey(GITHUB_ACTIONS_PAT_KEY_ID)
+        var cachedGitHubProbe: Result<com.gyama.app.core.ai.AiHttpResponse>? = null
         val all = dao.getAllResourcesSnapshot()
         all.forEach { res ->
             if (res.tierPolicy == ResourceTierPolicy.PAID.name) {
@@ -235,28 +231,87 @@ object FreeResourceCatalog {
                     if (!hasGhPat) {
                         ResourceConnectionState.CONFIG_REQUIRED.name
                     } else if (probeRemoteReachability) {
-                        val pat = apiKeyManager.getSecretForTransport(GITHUB_ACTIONS_PAT_KEY_ID).orEmpty()
-                        val probe = httpClient.get(
-                            url = "https://api.github.com/rate_limit",
-                            headers = mapOf(
-                                "Authorization" to "Bearer $pat",
-                                "Accept" to "application/vnd.github+json"
-                            )
-                        )
-                        if (probe.getOrNull()?.statusCode in 200..299) {
+                        val pat = apiKeyManager.getSecretForTransport(GITHUB_ACTIONS_PAT_KEY_ID).orEmpty().trim()
+                        if (pat.length < 10) {
+                            ResourceConnectionState.CONFIG_REQUIRED.name
+                        } else {
+                            val probe = cachedGitHubProbe ?: httpClient.get(
+                                url = "https://api.github.com/rate_limit",
+                                headers = mapOf(
+                                    "Authorization" to "Bearer $pat",
+                                    "Accept" to "application/vnd.github+json"
+                                )
+                            ).also { cachedGitHubProbe = it }
+                            val resp = probe.getOrNull()
+                            if (resp != null && isVerifiedGitHubProbeResponse(res.id, resp)) {
+                                ResourceConnectionState.VERIFIED_FREE.name
+                            } else {
+                                ResourceConnectionState.CONFIG_REQUIRED.name
+                            }
+                        }
+                    } else {
+                        // Offline refresh must never fabricate VERIFIED_FREE; preserve only prior verified check.
+                        if (res.status == ResourceConnectionState.VERIFIED_FREE.name && res.lastCheckedAt != null) {
                             ResourceConnectionState.VERIFIED_FREE.name
                         } else {
                             ResourceConnectionState.CONFIG_REQUIRED.name
                         }
-                    } else {
-                        ResourceConnectionState.VERIFIED_FREE.name
                     }
                 }
                 else -> ResourceConnectionState.NOT_CONNECTED.name
             }
-            dao.upsert(res.copy(status = nextStatus, lastCheckedAt = now))
+            val checkedAt = if (!probeRemoteReachability &&
+                nextStatus == ResourceConnectionState.VERIFIED_FREE.name &&
+                res.tierPolicy != ResourceTierPolicy.OPEN_SOURCE.name
+            ) {
+                res.lastCheckedAt ?: now
+            } else {
+                now
+            }
+            dao.upsert(res.copy(status = nextStatus, lastCheckedAt = checkedAt))
         }
         return dao.getAllResourcesSnapshot()
+    }
+
+    private fun isVerifiedGitHubProbeResponse(
+        resourceId: String,
+        resp: com.gyama.app.core.ai.AiHttpResponse
+    ): Boolean {
+        if (resp.statusCode !in 200..299) return false
+        val rateLimitHeader = resp.headers.entries
+            .firstOrNull { it.key.equals("x-ratelimit-limit", ignoreCase = true) }
+            ?.value?.trim()?.toIntOrNull()
+        if (rateLimitHeader != null && rateLimitHeader <= 60) {
+            // Unauthenticated GitHub fallback cap (60/hr) must never pass as verified token
+            return false
+        }
+        val bodyTrimmed = resp.body.trim()
+        if (bodyTrimmed.startsWith("{")) {
+            val coreLimit = runCatching {
+                val root = org.json.JSONObject(bodyTrimmed)
+                root.optJSONObject("rate")?.optInt("limit", -1)
+                    ?.takeIf { it >= 0 }
+                    ?: root.optJSONObject("resources")?.optJSONObject("core")?.optInt("limit", -1)
+            }.getOrNull()
+            if (coreLimit != null && coreLimit in 0..60) {
+                return false
+            }
+        }
+        val scopeHeaderEntry = resp.headers.entries
+            .firstOrNull { it.key.equals("x-oauth-scopes", ignoreCase = true) }
+        if (scopeHeaderEntry != null) {
+            val scopes = scopeHeaderEntry.value
+                .split(",")
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            return when (resourceId) {
+                "ci_github_actions" -> "workflow" in scopes || "repo" in scopes
+                "host_github_pages", "dist_github_releases" -> "repo" in scopes || "public_repo" in scopes
+                else -> "repo" in scopes
+            }
+        }
+        return true
     }
 
     fun resolveDeploymentTargets(

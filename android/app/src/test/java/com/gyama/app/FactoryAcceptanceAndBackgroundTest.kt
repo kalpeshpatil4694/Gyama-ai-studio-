@@ -2669,4 +2669,144 @@ class FactoryAcceptanceAndBackgroundTest {
             db.close()
         }
     }
+
+    @Test
+    fun workManagerNeverResumesQuotaPausedRunBeforeResetAndSchedulesDelayedRetryAfterActualReset() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        var aiPostCalls = 0
+        val bundle = buildBundlePayload(
+            WebBundleSpec(
+                title = "QuotaDelayApp",
+                inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"text\" /><button id=\"actionBtn\" type=\"submit\">Save</button></form>",
+                storagePrefix = "quotadelay",
+                appJs = """
+                    function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                    let rows = loadRecords();
+                    document.getElementById('mainForm').addEventListener('submit', function(e) {
+                      e.preventDefault();
+                      rows.push({ title: document.getElementById('primaryInput').value });
+                      saveRecords(rows);
+                    });
+                """.trimIndent(),
+                testCasesJson = """[{"id":"1","name":"t1"},{"id":"2","name":"t2"},{"id":"3","name":"t3"}]""",
+                runTestsAssertJs = "assert(typeof loadRecords === 'function', 'load');"
+            )
+        )
+        val baseMock = createDomainMockHttp(bundle)
+        val countingHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                baseMock.get(url, headers)
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                aiPostCalls++
+                return baseMock.postJson(url, headers, jsonBody)
+            }
+        }
+
+        val scheduledDelays = mutableListOf<Long>()
+        val recordingScheduler = object : FactoryWorkScheduler {
+            override fun enqueueFactoryRun(
+                projectId: Long,
+                targetPlatform: TargetRuntimePlatform,
+                resume: Boolean,
+                initialDelayMillis: Long,
+                requireFounderApproval: Boolean
+            ) {
+                scheduledDelays += initialDelayMillis
+            }
+
+            override fun cancelFactoryRun(projectId: Long) = Unit
+        }
+
+        var zipToClean: File? = null
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(countingHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(
+                    name = "QuotaDelayApp",
+                    description = "Quota reset test",
+                    requirements = "Store records locally",
+                    priority = ProjectPriority.HIGH
+                )
+            )
+            val runsDir = File(tempRoot, "quota_delay_runs")
+            val wsManager = FactoryWorkspaceManager(File(tempRoot, "quota_delay_ws"))
+            val runStore = FactoryRunStore(runsDir)
+            val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
+
+            val t0 = System.currentTimeMillis()
+            val resetAt = t0 + 300_000L
+            val pausedStages = FactoryProjectRun.defaultStages().mapIndexed { idx, s ->
+                if (idx == 0) s.copy(status = StageStatus.COMPLETED, outputSummary = "Reqs done")
+                else if (idx == 1) s.copy(status = StageStatus.PAUSED_QUOTA, errorDetail = "429 reset")
+                else s
+            }
+            runStore.saveRun(
+                FactoryProjectRun(
+                    runId = "quota_delay_run",
+                    projectId = projectId,
+                    projectName = "QuotaDelayApp",
+                    founderCommand = "QuotaDelayApp\nRequirements:\nStore records locally",
+                    targetPlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                    status = FactoryRunStatus.PAUSED_QUOTA,
+                    currentStageIndex = 1,
+                    startedAtMillis = t0,
+                    updatedAtMillis = t0,
+                    resumeQuotaResetAtMillis = resetAt,
+                    workspaceDirPath = wsManager.workspaceDirForProject(projectId, "QuotaDelayApp").absolutePath,
+                    stages = pausedStages,
+                    agentExecutions = FactoryProjectRun.defaultAgents(),
+                    requireFounderApproval = false
+                )
+            )
+
+            // 1. Trigger before resetAt -> must NOT call AI API and must reschedule with remaining delay until resetAt
+            val earlyRes = AutonomousFactoryWorker.executeFactoryWork(
+                repository = factoryRepo,
+                projectId = projectId,
+                platform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resumeRequested = true,
+                requireFounderApproval = false,
+                workScheduler = recordingScheduler,
+                nowMillisProvider = { t0 + 10_000L }
+            )
+            assertEquals(ListenableWorker.Result.success(), earlyRes)
+            assertEquals("Worker must NOT invoke AI before quota reset time", 0, aiPostCalls)
+            assertEquals(1, scheduledDelays.size)
+            assertEquals(290_000L, scheduledDelays.first())
+            assertEquals(FactoryRunStatus.PAUSED_QUOTA, factoryRepo.getRunSnapshot(projectId)?.status)
+
+            // Verify WorkManager request builder applies exact initialDelayMillis
+            val realScheduler = WorkManagerFactoryWorkScheduler(context)
+            val workReq = realScheduler.buildWorkRequest(
+                projectId = projectId,
+                targetPlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resume = true,
+                initialDelayMillis = 290_000L,
+                requireFounderApproval = false
+            )
+            assertEquals(290_000L, workReq.workSpec.initialDelay)
+
+            // 2. Trigger AFTER resetAt -> resumes and completes cleanly
+            val lateRes = AutonomousFactoryWorker.executeFactoryWork(
+                repository = factoryRepo,
+                projectId = projectId,
+                platform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resumeRequested = true,
+                requireFounderApproval = false,
+                workScheduler = recordingScheduler,
+                nowMillisProvider = { resetAt + 5_000L }
+            )
+            assertEquals(ListenableWorker.Result.success(), lateRes)
+            val completed = factoryRepo.getRunSnapshot(projectId)!!
+            assertEquals(FactoryRunStatus.COMPLETED, completed.status)
+            assertTrue(aiPostCalls > 0)
+            zipToClean = File(completed.zipDeliverablePath)
+        } finally {
+            zipToClean?.delete()
+            db.close()
+        }
+    }
 }

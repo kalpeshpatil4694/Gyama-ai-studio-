@@ -418,7 +418,7 @@ export function evaluateModelPolicy(
   const activeEnts = entitlements.filter(
     (e) =>
       e.providerId === provider.id &&
-      e.verificationStatus !== 'EXPIRED' &&
+      (e.verificationStatus === 'API_VERIFIED' || e.verificationStatus === 'USER_DECLARED_NOT_VERIFIED') &&
       (e.validUntil === null || e.validUntil > nowMillis) &&
       entitlementCoversModel(e, model.modelId)
   );
@@ -426,7 +426,10 @@ export function evaluateModelPolicy(
     (e) => e.planType === 'SUBSCRIPTION' || e.planType === 'PRO_DEVELOPER_PLAN' || e.planType === 'ORGANIZATION_PLAN'
   );
   const credEnt = activeEnts.find(
-    (e) => (e.planType === 'PREPAID_CREDITS' || e.planType === 'PROMOTIONAL_CREDITS') && (e.creditsRemainingUsd === null || e.creditsRemainingUsd > 0)
+    (e) =>
+      (e.planType === 'PREPAID_CREDITS' || e.planType === 'PROMOTIONAL_CREDITS') &&
+      e.creditsRemainingUsd !== null &&
+      e.creditsRemainingUsd > 0
   );
   const freeEnt = activeEnts.find((e) => e.planType === 'FREE_PLAN');
 
@@ -519,10 +522,11 @@ export function evaluateModelPolicy(
     };
   }
 
+  const hasExpiredProviderCooldown = provider.cooldownUntilMillis !== null && provider.cooldownUntilMillis <= nowMillis;
   if (
-    provider.connectionStatus === 'RATE_LIMITED' ||
-    provider.connectionStatus === 'QUOTA_EXHAUSTED' ||
-    (provider.cooldownUntilMillis !== null && provider.cooldownUntilMillis > nowMillis)
+    (provider.cooldownUntilMillis !== null && provider.cooldownUntilMillis > nowMillis) ||
+    (!hasExpiredProviderCooldown &&
+      (provider.connectionStatus === 'RATE_LIMITED' || provider.connectionStatus === 'QUOTA_EXHAUSTED'))
   ) {
     return {
       ...baseTelemetry,

@@ -124,7 +124,8 @@ class AutonomousFactoryWorker(
             projectId = projectId,
             platform = platform,
             resumeRequested = resumeRequested,
-            requireFounderApproval = requireFounderApproval
+            requireFounderApproval = requireFounderApproval,
+            workScheduler = WorkManagerFactoryWorkScheduler(applicationContext)
         )
     }
 
@@ -139,7 +140,9 @@ class AutonomousFactoryWorker(
             projectId: Long,
             platform: TargetRuntimePlatform,
             resumeRequested: Boolean,
-            requireFounderApproval: Boolean = true
+            requireFounderApproval: Boolean = true,
+            workScheduler: FactoryWorkScheduler? = null,
+            nowMillisProvider: () -> Long = { System.currentTimeMillis() }
         ): Result {
             val existing = repository.getRunSnapshot(projectId)
             if (existing?.status == FactoryRunStatus.CANCELLED) {
@@ -160,6 +163,32 @@ class AutonomousFactoryWorker(
                 requireFounderApproval
             }
 
+            // Never resume a quota-paused run before its recorded quota reset time.
+            val now = nowMillisProvider()
+            val quotaPausedRun = existing != null &&
+                existing.targetPlatform == platform &&
+                resumeRequested && (
+                    existing.status == FactoryRunStatus.PAUSED_QUOTA ||
+                        (existing.status == FactoryRunStatus.QUEUED &&
+                            existing.stages.any { it.status == com.gyama.app.core.factory.StageStatus.PAUSED_QUOTA })
+                    )
+            val existingResetAt = existing?.resumeQuotaResetAtMillis
+            if (quotaPausedRun && existingResetAt != null && existingResetAt > now) {
+                val remainingDelayMs = (existingResetAt - now).coerceAtLeast(1_000L)
+                return if (workScheduler != null) {
+                    workScheduler.enqueueFactoryRun(
+                        projectId = projectId,
+                        targetPlatform = platform,
+                        resume = true,
+                        initialDelayMillis = remainingDelayMs,
+                        requireFounderApproval = effectiveRequireApproval
+                    )
+                    Result.success()
+                } else {
+                    Result.retry()
+                }
+            }
+
             return try {
                 val run = repository.startOrResumeRun(
                     projectId = projectId,
@@ -171,7 +200,22 @@ class AutonomousFactoryWorker(
                     FactoryRunStatus.COMPLETED,
                     FactoryRunStatus.BUILD_BLOCKED_TOOLCHAIN,
                     FactoryRunStatus.AWAITING_FOUNDER_APPROVAL -> Result.success()
-                    FactoryRunStatus.PAUSED_QUOTA,
+                    FactoryRunStatus.PAUSED_QUOTA -> {
+                        val afterNow = nowMillisProvider()
+                        val targetResetAt = run.resumeQuotaResetAtMillis
+                        if (workScheduler != null && targetResetAt != null && targetResetAt > afterNow) {
+                            workScheduler.enqueueFactoryRun(
+                                projectId = projectId,
+                                targetPlatform = platform,
+                                resume = true,
+                                initialDelayMillis = (targetResetAt - afterNow).coerceAtLeast(1_000L),
+                                requireFounderApproval = effectiveRequireApproval
+                            )
+                            Result.success()
+                        } else {
+                            Result.retry()
+                        }
+                    }
                     FactoryRunStatus.INTERRUPTED,
                     FactoryRunStatus.QUEUED -> Result.retry()
                     else -> Result.failure()

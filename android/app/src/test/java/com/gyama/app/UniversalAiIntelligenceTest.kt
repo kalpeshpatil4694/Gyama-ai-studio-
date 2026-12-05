@@ -25,6 +25,7 @@ import com.gyama.app.core.ai.OnboardingStage
 import com.gyama.app.core.ai.ProviderAdapterRegistry
 import com.gyama.app.core.ai.ProviderHealthStatus
 import com.gyama.app.core.ai.ProviderIdentifier
+import com.gyama.app.core.ai.QuotaManager
 import com.gyama.app.core.ai.QuotaSourceType
 import com.gyama.app.core.domain.ProjectPriority
 import com.gyama.app.core.domain.ProjectStatus
@@ -1869,6 +1870,186 @@ class UniversalAiIntelligenceTest {
             assertTrue(bundle.readyModelCount >= 1)
             assertEquals(ModelIntelligenceState.RATE_LIMITED, bundle.modelEvaluations["openai/gpt-oss-20b"]?.intelligenceState)
             assertEquals(ModelIntelligenceState.ACTIVE, bundle.modelEvaluations["openai/gpt-oss-120b"]?.intelligenceState)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun nullCreditsRemainingUsdCannotEnableAutoRoutingForPrepaidOrPromotionalCredits() {
+        val now = 2_000_000_000L
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+        keyManager.saveKey("key_openai_null_cred", "sk-proj-test-null-credits-123456").getOrThrow()
+        val routingEngine = AiRoutingEngine(ProviderAdapterRegistry.default(), keyManager)
+
+        val openai = BuiltInProviderCatalog.builtInProviders.first { it.provider.id == "openai" }.provider.copy(
+            isEnabled = true,
+            healthStatus = ProviderHealthStatus.CONNECTED
+        )
+        val paidModel = BuiltInProviderCatalog.builtInProviders.first { it.provider.id == "openai" }.starterModels
+            .first { it.modelId == "gpt-4o-mini" }
+            .copy(isDiscovered = true, isEnabled = true, isChatCapable = true)
+        val key = AiApiKeyEntity(
+            id = "key_openai_null_cred",
+            providerId = "openai",
+            nickname = "Test",
+            maskedHint = "••••3456",
+            isEnabled = true,
+            healthStatus = ProviderHealthStatus.CONNECTED
+        )
+
+        val prepaidNull = AiEntitlementEntity(
+            providerId = "openai",
+            planType = EntitlementPlanType.PREPAID_CREDITS,
+            planName = "Unverified Prepaid",
+            verificationSource = "USER",
+            verificationStatus = EntitlementVerificationStatus.USER_DECLARED_NOT_VERIFIED,
+            creditsRemainingUsd = null
+        )
+        val promoNull = prepaidNull.copy(planType = EntitlementPlanType.PROMOTIONAL_CREDITS, planName = "Promo")
+
+        val evalPrepaid = ModelPolicyEngine.evaluateModel(openai, paidModel, listOf(prepaidNull), hasValidKey = true, nowMillis = now)
+        val evalPromo = ModelPolicyEngine.evaluateModel(openai, paidModel, listOf(promoNull), hasValidKey = true, nowMillis = now)
+
+        assertEquals(ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED, evalPrepaid.status)
+        assertFalse(evalPrepaid.eligibleForAutoRouting)
+        assertFalse(evalPrepaid.creditCovered)
+        assertEquals(ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED, evalPromo.status)
+        assertFalse(evalPromo.eligibleForAutoRouting)
+
+        val candidates = routingEngine.buildCandidates(
+            providers = listOf(openai),
+            keys = listOf(key),
+            models = listOf(paidModel),
+            request = AiRequest(prompt = "Hello", taskType = AiTaskType.GENERAL_CHAT, allowBillableExecution = false),
+            entitlements = listOf(prepaidNull, promoNull),
+            nowMillis = now
+        )
+        assertTrue("Null credit balance must NEVER auto-route billable model", candidates.isEmpty())
+    }
+
+    @Test
+    fun staleQuotaExhaustedRecoversAfterResetAndMonthlyLimitsResetEachUtcMonth() = runTest {
+        val db = buildInMemoryDb()
+        val store = PersistentMemorySecretStore()
+        val keyManager = ApiKeyManager(store)
+        try {
+            val repo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default())
+            repo.seedBuiltInCatalogIfNeeded()
+            val added = repo.addApiKey("groq", "Groq Recovery", "gsk_recovery_test_1234567890", autoVerify = false).getOrThrow()
+
+            val t0 = 1_796_428_800_000L // 2026-12-05T00:00:00Z
+            val expiredAt = t0 + 10_000L
+            val groqBase = db.aiProviderDao().getProviderById("groq")!!
+            val exhaustedProvider = groqBase.copy(
+                isEnabled = true,
+                healthStatus = ProviderHealthStatus.QUOTA_EXHAUSTED,
+                quotaResetAt = expiredAt,
+                lastError = "Quota exhausted"
+            )
+            db.aiProviderDao().updateProvider(exhaustedProvider)
+            db.aiModelDao().insertModelIfAbsent(
+                AiModelEntity(
+                    providerId = "groq",
+                    modelId = "llama-3.3-70b-versatile",
+                    displayName = "Llama 3.3 70B",
+                    isFreeVerified = true,
+                    freeTierEligible = true,
+                    isEnabled = true,
+                    isDiscovered = true,
+                    isChatCapable = true,
+                    accountAccessStatus = "ACCESSIBLE",
+                    lastTestStatus = ProviderHealthStatus.QUOTA_EXHAUSTED,
+                    capabilityTestSummary = ModelRegistrationProfileCodec.withVerifiedKey("", added.id)
+                )
+            )
+            val model = db.aiModelDao().findByProviderAndModelId("groq", "llama-3.3-70b-versatile")!!
+            val quotaManager = QuotaManager(db.aiQuotaUsageDao())
+
+            // Before quotaResetAt -> still exhausted & blocked
+            assertTrue(quotaManager.buildQuotaSnapshot(exhaustedProvider, emptyList(), t0 + 5_000L).isExhausted)
+            assertFalse(
+                ModelPolicyEngine.evaluateModel(
+                    exhaustedProvider,
+                    model,
+                    hasValidKey = true,
+                    nowMillis = t0 + 5_000L
+                ).eligibleForAutoRouting
+            )
+
+            // After quotaResetAt -> QuotaSnapshot, ModelPolicyEngine, and reconcileAllProviderHealthStates all recover cleanly
+            val afterReset = t0 + 15_000L
+            assertFalse(quotaManager.buildQuotaSnapshot(exhaustedProvider, emptyList(), afterReset).isExhausted)
+            val evalRecovered = ModelPolicyEngine.evaluateModel(
+                exhaustedProvider,
+                model,
+                hasValidKey = true,
+                nowMillis = afterReset
+            )
+            assertTrue(evalRecovered.eligibleForAutoRouting)
+            assertEquals(ModelAvailabilityStatus.READY_FREE_QUOTA, evalRecovered.status)
+
+            repo.reconcileAllProviderHealthStates(nowMillis = afterReset)
+            val reconciledProv = db.aiProviderDao().getProviderById("groq")!!
+            val reconciledModel = db.aiModelDao().findByProviderAndModelId("groq", "llama-3.3-70b-versatile")!!
+            assertEquals(ProviderHealthStatus.CONNECTED, reconciledProv.healthStatus)
+            assertEquals(null, reconciledProv.quotaResetAt)
+            assertEquals(ProviderHealthStatus.NOT_CONNECTED, reconciledModel.lastTestStatus)
+
+            // Monthly request/token limit enforcement and UTC monthly period reset
+            val decMid = 1_797_292_800_000L // 2026-12-15T00:00:00Z
+            val janStart = 1_798_761_600_001L // 2027-01-01T00:00:00.001Z
+            val limitedProv = reconciledProv.copy(
+                monthlyRequestLimit = 2,
+                monthlyTokenLimit = 500L,
+                paidUsageEnabled = true,
+                paidMaxSpendUsd = 2.0,
+                paidSpentUsd = 2.0,
+                paidPeriod = "MONTHLY",
+                lastSuccessAt = decMid
+            )
+            val decUsages = listOf(
+                AiQuotaUsageEntity(
+                    providerId = "groq",
+                    keyId = added.id,
+                    modelId = "llama-3.3-70b-versatile",
+                    periodKey = "2026-12-05",
+                    taskType = AiTaskType.GENERAL_CHAT,
+                    requestCount = 1,
+                    totalTokens = 200L,
+                    updatedAt = t0
+                ),
+                AiQuotaUsageEntity(
+                    providerId = "groq",
+                    keyId = added.id,
+                    modelId = "llama-3.3-70b-versatile",
+                    periodKey = "2026-12-10",
+                    taskType = AiTaskType.PROJECT_PLANNING,
+                    requestCount = 1,
+                    totalTokens = 250L,
+                    updatedAt = decMid
+                )
+            )
+            assertFalse(quotaManager.canFinishWithinQuota(limitedProv, reconciledModel, decUsages, 50, decMid))
+            val decSnap = quotaManager.buildQuotaSnapshot(limitedProv, decUsages, decMid)
+            assertTrue(decSnap.isExhausted)
+            assertEquals(2, decSnap.monthlyRequestsUsed)
+            assertEquals(450L, decSnap.monthlyTokensUsed)
+            assertEquals(0.0, ModelPolicyEngine.effectiveProviderPaidSpent(limitedProv, janStart), 0.0001)
+
+            // Token limit check even with 1 request below request cap (450 used + 100 requested > 500 cap)
+            val tokLimitedProv = limitedProv.copy(monthlyRequestLimit = 10, monthlyTokenLimit = 500L)
+            assertFalse(quotaManager.canFinishWithinQuota(tokLimitedProv, reconciledModel, decUsages, 100, decMid))
+            assertTrue(quotaManager.canFinishWithinQuota(tokLimitedProv, reconciledModel, decUsages, 40, decMid))
+
+            // Next UTC month (2027-01) resets monthly usage totals cleanly while preserving historical records
+            val janSnap = quotaManager.buildQuotaSnapshot(limitedProv, decUsages, janStart)
+            assertFalse(janSnap.isExhausted)
+            assertEquals(0, janSnap.monthlyRequestsUsed)
+            assertEquals(0L, janSnap.monthlyTokensUsed)
+            assertTrue(quotaManager.canFinishWithinQuota(limitedProv, reconciledModel, decUsages, 256, janStart))
+            assertTrue(ModelPolicyEngine.evaluateModel(limitedProv, reconciledModel, usageRecords = decUsages, hasValidKey = true, nowMillis = janStart).eligibleForAutoRouting)
         } finally {
             db.close()
         }

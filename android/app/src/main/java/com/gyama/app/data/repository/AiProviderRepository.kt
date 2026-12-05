@@ -73,13 +73,18 @@ data class AiProviderBundle(
         get() = when {
             !isSecureStorageAvailable -> ProviderHealthStatus.UNKNOWN_STATUS
             activeKeyCount == 0 -> ProviderHealthStatus.NOT_CONNECTED
+            quotaSnapshot?.isExhausted == true && readyModelCount == 0 -> ProviderHealthStatus.QUOTA_EXHAUSTED
             readyModelCount > 0 &&
                 (provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED ||
                     provider.healthStatus == ProviderHealthStatus.RATE_LIMITED) -> ProviderHealthStatus.CONNECTED
-            quotaSnapshot?.isExhausted == true && readyModelCount == 0 -> ProviderHealthStatus.QUOTA_EXHAUSTED
             readyModelCount == 0 &&
-                rateLimitedModelCount > 0 &&
+                (rateLimitedModelCount > 0 || quotaSnapshot?.isRateLimited == true) &&
                 quotaSnapshot?.isExhausted != true -> ProviderHealthStatus.RATE_LIMITED
+            (provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED ||
+                provider.healthStatus == ProviderHealthStatus.RATE_LIMITED) &&
+                quotaSnapshot?.isExhausted == false &&
+                quotaSnapshot.isRateLimited == false &&
+                rateLimitedModelCount == 0 -> ProviderHealthStatus.CONNECTED
             else -> provider.healthStatus
         }
 
@@ -295,10 +300,23 @@ class AiProviderRepository(
                 val pEnts = entByProvider[provider.id].orEmpty()
                 val pUsage = usageByProvider[provider.id].orEmpty()
 
-                val effectiveProvider = if (!activeKeyExists && provider.healthStatus == ProviderHealthStatus.CONNECTED) {
-                    provider.copy(healthStatus = ProviderHealthStatus.NOT_CONNECTED)
-                } else {
-                    provider
+                val snap = quotaManager.buildQuotaSnapshot(provider, pUsage, now)
+                val recoveredInMemory = (provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED ||
+                    provider.healthStatus == ProviderHealthStatus.RATE_LIMITED) &&
+                    activeKeyExists &&
+                    !snap.isExhausted &&
+                    !snap.isRateLimited
+
+                val effectiveProvider = when {
+                    !activeKeyExists && provider.healthStatus == ProviderHealthStatus.CONNECTED ->
+                        provider.copy(healthStatus = ProviderHealthStatus.NOT_CONNECTED)
+                    recoveredInMemory ->
+                        provider.copy(
+                            healthStatus = ProviderHealthStatus.CONNECTED,
+                            lastError = null,
+                            quotaResetAt = provider.quotaResetAt?.takeIf { it > now }
+                        )
+                    else -> provider
                 }
 
                 val evals = pModels.associate { m ->
@@ -329,15 +347,20 @@ class AiProviderRepository(
         val initialNow = System.currentTimeMillis()
         emit(buildBundles(initialNow))
 
-        // Automatically re-evaluate once upcoming short rate-limit cooldowns expire so UI & Resume unlock cleanly
-        var nextExpiry = usages.mapNotNull { it.cooldownUntilMillis }.filter { it > initialNow }.minOrNull()
+        // Automatically re-evaluate once upcoming short rate-limit cooldowns or quota resets expire so UI & Resume unlock cleanly
+        fun nextUpcomingExpiry(nowTs: Long): Long? = buildList {
+            usages.mapNotNull { it.cooldownUntilMillis }.filter { it > nowTs }.forEach { add(it) }
+            providers.mapNotNull { it.quotaResetAt }.filter { it > nowTs }.forEach { add(it) }
+        }.minOrNull()
+
+        var nextExpiry = nextUpcomingExpiry(initialNow)
         while (nextExpiry != null) {
             val currentNow = System.currentTimeMillis()
             val waitMs = (nextExpiry - currentNow + 250L).coerceIn(250L, 120_000L)
             delay(waitMs)
             val refreshedNow = System.currentTimeMillis()
             emit(buildBundles(refreshedNow))
-            nextExpiry = usages.mapNotNull { it.cooldownUntilMillis }.filter { it > refreshedNow }.minOrNull()
+            nextExpiry = nextUpcomingExpiry(refreshedNow)
         }
     }
 
@@ -377,17 +400,18 @@ class AiProviderRepository(
      * Ensures persisted provider health statuses and stale cached model availability never stay active
      * when keys are missing, deleted, disabled, or encrypted storage lost secrets on restore.
      */
-    suspend fun reconcileAllProviderHealthStates() {
+    suspend fun reconcileAllProviderHealthStates(nowMillis: Long = System.currentTimeMillis()) {
         val storageOk = apiKeyManager.isSecureStorageAvailable()
         val providers = providerDao.getAllProvidersSnapshot()
         for (provider in providers) {
-            reconcileProviderHealthState(provider, storageOk)
+            reconcileProviderHealthState(provider, storageOk, nowMillis)
         }
     }
 
     private suspend fun reconcileProviderHealthState(
         provider: AiProviderEntity,
-        storageOk: Boolean = apiKeyManager.isSecureStorageAvailable()
+        storageOk: Boolean = apiKeyManager.isSecureStorageAvailable(),
+        nowMillis: Long = System.currentTimeMillis()
     ) {
         val keys = keyDao.getKeysForProvider(provider.id)
         val activeValidKeyIds = if (storageOk) {
@@ -396,14 +420,49 @@ class AiProviderRepository(
             emptySet()
         }
         val hasActiveSecret = activeValidKeyIds.isNotEmpty()
+        var currentProvider = provider
         if (!hasActiveSecret && provider.healthStatus != ProviderHealthStatus.NOT_CONNECTED) {
-            providerDao.updateProvider(
-                provider.copy(
-                    healthStatus = ProviderHealthStatus.NOT_CONNECTED,
-                    lastError = if (keys.isNotEmpty() && !storageOk) "Encrypted key storage unavailable." else null
-                )
+            currentProvider = provider.copy(
+                healthStatus = ProviderHealthStatus.NOT_CONNECTED,
+                lastError = if (keys.isNotEmpty() && !storageOk) "Encrypted key storage unavailable." else null
             )
+            providerDao.updateProvider(currentProvider)
+        } else if (hasActiveSecret) {
+            val usages = quotaUsageDao.getQuotaUsageForProvider(provider.id)
+            val monthly = quotaManager.monthlyUsageTotals(provider.id, usages, nowMillis)
+            val monthlyExhausted = (provider.monthlyRequestLimit != null && monthly.requestCount >= provider.monthlyRequestLimit) ||
+                (provider.monthlyTokenLimit != null && monthly.totalTokens >= provider.monthlyTokenLimit)
+            val accountUsages = usages.filter { it.modelId.isBlank() }
+            val activeAccountCooldown = accountUsages.mapNotNull { it.cooldownUntilMillis }.maxOrNull() ?: 0L
+            val hasTrackedReset = provider.quotaResetAt != null || accountUsages.any {
+                it.cooldownUntilMillis != null ||
+                    it.lastErrorCode?.contains("QUOTA_EXHAUSTED") == true ||
+                    it.lastErrorCode?.contains("RATE_LIMITED") == true ||
+                    it.lastErrorCode?.contains("429") == true
+            }
+            val effectiveResetAt = maxOf(activeAccountCooldown, provider.quotaResetAt ?: 0L)
+            val recoveredHealth = (provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED ||
+                provider.healthStatus == ProviderHealthStatus.RATE_LIMITED) &&
+                !monthlyExhausted &&
+                hasTrackedReset &&
+                effectiveResetAt <= nowMillis
+
+            val effectiveSpent = ModelPolicyEngine.effectiveProviderPaidSpent(provider, nowMillis)
+            val spendRolledOver = provider.paidSpentUsd > 0.0 && effectiveSpent == 0.0
+
+            if (recoveredHealth || spendRolledOver) {
+                currentProvider = provider.copy(
+                    healthStatus = if (recoveredHealth) ProviderHealthStatus.CONNECTED else provider.healthStatus,
+                    lastError = if (recoveredHealth) null else provider.lastError,
+                    quotaResetAt = if (recoveredHealth || (provider.quotaResetAt != null && provider.quotaResetAt <= nowMillis)) null else provider.quotaResetAt,
+                    paidSpentUsd = effectiveSpent
+                )
+                providerDao.updateProvider(currentProvider)
+            }
         }
+
+        val usages = if (hasActiveSecret) quotaUsageDao.getQuotaUsageForProvider(provider.id) else emptyList()
+        val accountCooldown = usages.filter { it.modelId.isBlank() }.mapNotNull { it.cooldownUntilMillis }.maxOrNull() ?: 0L
 
         // Never treat previously discovered models as currently available when active secrets are missing or key bindings no longer match
         val models = modelDao.getModelsForProvider(provider.id)
@@ -439,6 +498,30 @@ class AiProviderRepository(
                         }
                     )
                 )
+            } else if (coveredByActiveKey) {
+                val modelSpent = ModelPolicyEngine.effectiveModelPaidSpent(currentProvider, model, nowMillis)
+                val modelSpendRolled = model.paidSpentUsd > 0.0 && modelSpent == 0.0
+                val isModelQuotaOrRate = model.lastTestStatus == ProviderHealthStatus.QUOTA_EXHAUSTED ||
+                    model.lastTestStatus == ProviderHealthStatus.RATE_LIMITED
+                val modelCooldown = usages.filter { it.modelId == model.modelId }.mapNotNull { it.cooldownUntilMillis }.maxOrNull() ?: 0L
+                val modelTracked = modelCooldown > 0L || provider.quotaResetAt != null ||
+                    usages.any { (it.modelId == model.modelId || it.modelId.isBlank()) && (it.cooldownUntilMillis != null || it.lastErrorCode != null) }
+                val effectiveModelReset = maxOf(modelCooldown, accountCooldown, provider.quotaResetAt ?: 0L)
+                val modelRecovered = isModelQuotaOrRate && modelTracked && effectiveModelReset <= nowMillis
+                if (modelRecovered || modelSpendRolled) {
+                    modelDao.updateModel(
+                        model.copy(
+                            lastTestStatus = if (modelRecovered) {
+                                if (model.lastSuccessfulInferenceAt != null) ProviderHealthStatus.CONNECTED else ProviderHealthStatus.NOT_CONNECTED
+                            } else {
+                                model.lastTestStatus
+                            },
+                            lastErrorCategory = if (modelRecovered) "" else model.lastErrorCategory,
+                            statusReason = if (modelRecovered) "Quota/rate-limit window reset." else model.statusReason,
+                            paidSpentUsd = modelSpent
+                        )
+                    )
+                }
             }
         }
     }
@@ -1450,6 +1533,11 @@ class AiProviderRepository(
 
         val isProviderWideFailure = result.status == ProviderHealthStatus.INVALID_KEY ||
             result.status == ProviderHealthStatus.QUOTA_EXHAUSTED
+        val fallbackResetAt = if (!result.inferenceSucceeded && isProviderWideFailure && result.status == ProviderHealthStatus.QUOTA_EXHAUSTED) {
+            quotaManager.nextUtcDayResetMillis(now)
+        } else {
+            null
+        }
         providerDao.updateProvider(
             provider.copy(
                 healthStatus = when {
@@ -1460,7 +1548,11 @@ class AiProviderRepository(
                 providerReportedQuota = result.quotaHeader ?: provider.providerReportedQuota,
                 lastSuccessAt = if (result.inferenceSucceeded) now else provider.lastSuccessAt,
                 lastError = if (result.inferenceSucceeded) null else if (isProviderWideFailure) safeMsg else provider.lastError,
-                quotaResetAt = result.parsedQuota?.resetAtMillis ?: provider.quotaResetAt
+                quotaResetAt = if (result.inferenceSucceeded) {
+                    result.parsedQuota?.resetAtMillis ?: provider.quotaResetAt?.takeIf { it > now }
+                } else {
+                    result.parsedQuota?.resetAtMillis ?: fallbackResetAt ?: provider.quotaResetAt
+                }
             )
         )
 
@@ -1984,6 +2076,7 @@ class AiProviderRepository(
 
                 // Update spend tracking & rolling model reliability telemetry
                 val latency = outcome.response.latencyMs
+                val baseProviderSpent = ModelPolicyEngine.effectiveProviderPaidSpent(outcome.usedProvider, now)
                 val updatedProvider = outcome.usedProvider.copy(
                     healthStatus = ProviderHealthStatus.CONNECTED,
                     requestCountEstimate = outcome.usedProvider.requestCountEstimate + 1,
@@ -1991,8 +2084,8 @@ class AiProviderRepository(
                     providerReportedQuota = outcome.response.providerQuotaHeader ?: outcome.usedProvider.providerReportedQuota,
                     lastSuccessAt = now,
                     lastError = null,
-                    paidSpentUsd = outcome.usedProvider.paidSpentUsd + outcome.estimatedCostUsd,
-                    quotaResetAt = outcome.response.parsedQuota?.resetAtMillis ?: outcome.usedProvider.quotaResetAt
+                    paidSpentUsd = baseProviderSpent + outcome.estimatedCostUsd,
+                    quotaResetAt = outcome.response.parsedQuota?.resetAtMillis ?: outcome.usedProvider.quotaResetAt?.takeIf { it > now }
                 )
                 providerDao.updateProvider(updatedProvider)
 
@@ -2015,11 +2108,12 @@ class AiProviderRepository(
                     updatedSummary,
                     outcome.usedKey.id
                 )
+                val baseModelSpent = ModelPolicyEngine.effectiveModelPaidSpent(outcome.usedProvider, outcome.usedModel, now)
                 modelDao.updateModel(
                     outcome.usedModel.copy(
                         lastTestStatus = ProviderHealthStatus.CONNECTED,
                         accountAccessStatus = "ACCESSIBLE",
-                        paidSpentUsd = outcome.usedModel.paidSpentUsd + outcome.estimatedCostUsd,
+                        paidSpentUsd = baseModelSpent + outcome.estimatedCostUsd,
                         lastVerifiedAt = now,
                         lastCheckedAt = now,
                         lastSuccessfulInferenceAt = now,
@@ -2165,15 +2259,7 @@ class AiProviderRepository(
             val shouldUpdateProviderHealth = accountWideLimit ||
                 (escalateProviderHealth && !isPerModelOnlyFailure)
 
-            providerDao.updateProvider(
-                p.copy(
-                    healthStatus = if (shouldUpdateProviderHealth) fail.status else p.healthStatus,
-                    providerReportedQuota = fail.quotaHeader ?: p.providerReportedQuota,
-                    lastError = if (shouldUpdateProviderHealth) fail.reason else p.lastError,
-                    quotaResetAt = fail.parsedQuota?.resetAtMillis ?: p.quotaResetAt
-                )
-            )
-            quotaManager.recordFailure(
+            val recordedCooldown = quotaManager.recordFailure(
                 provider = p,
                 keyId = fail.keyId,
                 modelId = if (accountWideLimit) "" else fail.modelId,
@@ -2182,6 +2268,18 @@ class AiProviderRepository(
                 httpCode = fail.httpCode,
                 parsedQuota = fail.parsedQuota,
                 nowMillis = now
+            )
+            val resolvedResetAt = fail.parsedQuota?.resetAtMillis
+                ?: recordedCooldown?.takeIf { shouldUpdateProviderHealth || accountWideLimit }
+                ?: p.quotaResetAt
+
+            providerDao.updateProvider(
+                p.copy(
+                    healthStatus = if (shouldUpdateProviderHealth) fail.status else p.healthStatus,
+                    providerReportedQuota = fail.quotaHeader ?: p.providerReportedQuota,
+                    lastError = if (shouldUpdateProviderHealth) fail.reason else p.lastError,
+                    quotaResetAt = resolvedResetAt
+                )
             )
         }
     }
@@ -2229,6 +2327,7 @@ class AiProviderRepository(
                     recordAttemptFailure(fail, request.taskType, now, escalateProviderHealth = false)
                 }
                 val latency = outcome.response.latencyMs
+                val baseProviderSpent = ModelPolicyEngine.effectiveProviderPaidSpent(outcome.usedProvider, now)
                 val updatedProvider = outcome.usedProvider.copy(
                     healthStatus = ProviderHealthStatus.CONNECTED,
                     requestCountEstimate = outcome.usedProvider.requestCountEstimate + 1,
@@ -2236,8 +2335,8 @@ class AiProviderRepository(
                     providerReportedQuota = outcome.response.providerQuotaHeader ?: outcome.usedProvider.providerReportedQuota,
                     lastSuccessAt = now,
                     lastError = null,
-                    paidSpentUsd = outcome.usedProvider.paidSpentUsd + outcome.estimatedCostUsd,
-                    quotaResetAt = outcome.response.parsedQuota?.resetAtMillis ?: outcome.usedProvider.quotaResetAt
+                    paidSpentUsd = baseProviderSpent + outcome.estimatedCostUsd,
+                    quotaResetAt = outcome.response.parsedQuota?.resetAtMillis ?: outcome.usedProvider.quotaResetAt?.takeIf { it > now }
                 )
                 providerDao.updateProvider(updatedProvider)
                 keyDao.updateKey(
@@ -2259,11 +2358,12 @@ class AiProviderRepository(
                     updatedSummary,
                     outcome.usedKey.id
                 )
+                val baseModelSpent = ModelPolicyEngine.effectiveModelPaidSpent(outcome.usedProvider, outcome.usedModel, now)
                 modelDao.updateModel(
                     outcome.usedModel.copy(
                         lastTestStatus = ProviderHealthStatus.CONNECTED,
                         accountAccessStatus = "ACCESSIBLE",
-                        paidSpentUsd = outcome.usedModel.paidSpentUsd + outcome.estimatedCostUsd,
+                        paidSpentUsd = baseModelSpent + outcome.estimatedCostUsd,
                         lastVerifiedAt = now,
                         lastCheckedAt = now,
                         lastSuccessfulInferenceAt = now,
