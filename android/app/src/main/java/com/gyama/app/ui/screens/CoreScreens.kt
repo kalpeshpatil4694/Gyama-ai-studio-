@@ -1361,7 +1361,7 @@ private fun AutonomousFactoryProjectCard(
     var showAllStages by remember(projectId) { mutableStateOf(false) }
     var showArtifacts by remember(projectId) { mutableStateOf(false) }
     var showPlatformPrompt by remember(projectId) { mutableStateOf(false) }
-    var requireApprovalGate by remember(projectId) { mutableStateOf(run?.requireFounderApproval ?: false) }
+    var requireApprovalGate by remember(projectId) { mutableStateOf(run?.requireFounderApproval ?: true) }
     var approvalNote by remember(projectId) { mutableStateOf("") }
     var pendingDialogPlatform by remember(projectId, selectedPlatform) { mutableStateOf(selectedPlatform) }
     val isResumable = run != null && (run.status == FactoryRunStatus.PAUSED_QUOTA || run.status == FactoryRunStatus.INTERRUPTED)

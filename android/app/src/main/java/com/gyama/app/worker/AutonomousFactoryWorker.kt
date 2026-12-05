@@ -22,7 +22,8 @@ interface FactoryWorkScheduler {
         projectId: Long,
         targetPlatform: TargetRuntimePlatform,
         resume: Boolean,
-        initialDelayMillis: Long = 0L
+        initialDelayMillis: Long = 0L,
+        requireFounderApproval: Boolean = true
     )
 
     fun cancelFactoryRun(projectId: Long)
@@ -36,12 +37,14 @@ class WorkManagerFactoryWorkScheduler(
         projectId: Long,
         targetPlatform: TargetRuntimePlatform,
         resume: Boolean,
-        initialDelayMillis: Long = 0L
+        initialDelayMillis: Long = 0L,
+        requireFounderApproval: Boolean = true
     ): androidx.work.OneTimeWorkRequest {
         val input = Data.Builder()
             .putLong(AutonomousFactoryWorker.KEY_PROJECT_ID, projectId)
             .putString(AutonomousFactoryWorker.KEY_TARGET_PLATFORM, targetPlatform.name)
             .putBoolean(AutonomousFactoryWorker.KEY_RESUME, resume)
+            .putBoolean(AutonomousFactoryWorker.KEY_REQUIRE_FOUNDER_APPROVAL, requireFounderApproval)
             .build()
 
         val constraints = Constraints.Builder()
@@ -65,9 +68,16 @@ class WorkManagerFactoryWorkScheduler(
         projectId: Long,
         targetPlatform: TargetRuntimePlatform,
         resume: Boolean,
-        initialDelayMillis: Long
+        initialDelayMillis: Long,
+        requireFounderApproval: Boolean
     ) {
-        val request = buildWorkRequest(projectId, targetPlatform, resume, initialDelayMillis)
+        val request = buildWorkRequest(
+            projectId = projectId,
+            targetPlatform = targetPlatform,
+            resume = resume,
+            initialDelayMillis = initialDelayMillis,
+            requireFounderApproval = requireFounderApproval
+        )
         WorkManager.getInstance(context.applicationContext).enqueueUniqueWork(
             uniqueWorkName(projectId),
             ExistingWorkPolicy.REPLACE,
@@ -107,12 +117,14 @@ class AutonomousFactoryWorker(
         }.getOrDefault(TargetRuntimePlatform.PORTABLE_WEB_APP)
 
         val resumeRequested = inputData.getBoolean(KEY_RESUME, true) || runAttemptCount > 0
+        val requireFounderApproval = inputData.getBoolean(KEY_REQUIRE_FOUNDER_APPROVAL, true)
         val app = applicationContext as? GyamaApplication ?: return Result.failure()
         return executeFactoryWork(
             repository = app.productFactoryRepository,
             projectId = projectId,
             platform = platform,
-            resumeRequested = resumeRequested
+            resumeRequested = resumeRequested,
+            requireFounderApproval = requireFounderApproval
         )
     }
 
@@ -120,26 +132,40 @@ class AutonomousFactoryWorker(
         const val KEY_PROJECT_ID = "factory_project_id"
         const val KEY_TARGET_PLATFORM = "factory_target_platform"
         const val KEY_RESUME = "factory_resume"
+        const val KEY_REQUIRE_FOUNDER_APPROVAL = "factory_require_founder_approval"
 
         suspend fun executeFactoryWork(
             repository: ProductFactoryRepository,
             projectId: Long,
             platform: TargetRuntimePlatform,
-            resumeRequested: Boolean
+            resumeRequested: Boolean,
+            requireFounderApproval: Boolean = true
         ): Result {
             val existing = repository.getRunSnapshot(projectId)
             if (existing?.status == FactoryRunStatus.CANCELLED) {
                 return Result.failure()
             }
-            if (existing?.status == FactoryRunStatus.COMPLETED && resumeRequested) {
+            if (existing?.status == FactoryRunStatus.COMPLETED && resumeRequested && existing.targetPlatform == platform) {
                 return Result.success()
+            }
+            val isResumableStatus = existing != null && (
+                existing.status == FactoryRunStatus.QUEUED ||
+                    existing.status == FactoryRunStatus.PAUSED_QUOTA ||
+                    existing.status == FactoryRunStatus.INTERRUPTED ||
+                    existing.status == FactoryRunStatus.AWAITING_FOUNDER_APPROVAL
+                )
+            val effectiveRequireApproval = if (isResumableStatus && existing.targetPlatform == platform && resumeRequested) {
+                existing.requireFounderApproval
+            } else {
+                requireFounderApproval
             }
 
             return try {
                 val run = repository.startOrResumeRun(
                     projectId = projectId,
                     targetPlatform = platform,
-                    resumeIfPausedOrInterrupted = resumeRequested
+                    resumeIfPausedOrInterrupted = resumeRequested,
+                    requireFounderApproval = effectiveRequireApproval
                 )
                 when (run.status) {
                     FactoryRunStatus.COMPLETED,

@@ -683,8 +683,18 @@ export function selectOrderedSmartRouteCandidates(
       }
       const policy = evaluateModelPolicy(provider, model, entitlements, nowMillis);
       if (!policy.eligibleForRouting) continue;
-      if (policy.isBillable && !options.allowBillable && !provider.paidUsageEnabled && !model.paidUsageApproved) {
-        continue;
+      if (policy.isBillable) {
+        if (!options.allowBillable) continue;
+        if (policy.requiresPaidApproval) continue;
+        const hasProviderCap =
+          provider.paidUsageEnabled &&
+          provider.paidMaxSpendUsd > 0 &&
+          provider.paidSpentUsd < provider.paidMaxSpendUsd;
+        const hasModelCap =
+          model.paidUsageApproved &&
+          model.paidMaxSpendUsd > 0 &&
+          model.paidSpentUsd < model.paidMaxSpendUsd;
+        if (!hasProviderCap && !hasModelCap) continue;
       }
       candidates.push({ provider, model, policy });
     }

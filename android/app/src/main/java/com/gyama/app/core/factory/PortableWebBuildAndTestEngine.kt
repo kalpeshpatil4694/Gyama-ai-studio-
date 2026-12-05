@@ -70,6 +70,11 @@ class PortableWebBuildAndTestEngine(
             }.forEach { webFile ->
                 diagnostics += BuildDiagnostic(webFile, 1, "DISALLOWED_WEB_FILE", "Web file '$webFile' is disallowed in pure Android Native Kotlin target.")
             }
+            allPaths.filter {
+                it.endsWith(".py", ignoreCase = true)
+            }.forEach { pyFile ->
+                diagnostics += BuildDiagnostic(pyFile, 1, "DISALLOWED_FOREIGN_FILE", "Python file '$pyFile' is disallowed in pure Android Native Kotlin target.")
+            }
         } else {
             for (req in requiredFiles) {
                 if (!fileMap.containsKey(req)) {
@@ -78,6 +83,21 @@ class PortableWebBuildAndTestEngine(
                         lineNumber = 1,
                         category = "MISSING_FILE",
                         message = "Required project file '$req' is missing from workspace."
+                    )
+                }
+            }
+            if (targetPlatform == TargetRuntimePlatform.PORTABLE_WEB_APP) {
+                files.map { it.relativePath }.filter { path ->
+                    path.endsWith(".kt", ignoreCase = true) ||
+                        path.endsWith(".kts", ignoreCase = true) ||
+                        path.endsWith(".py", ignoreCase = true) ||
+                        path.endsWith("AndroidManifest.xml", ignoreCase = true)
+                }.forEach { foreignFile ->
+                    diagnostics += BuildDiagnostic(
+                        filePath = foreignFile,
+                        lineNumber = 1,
+                        category = "DISALLOWED_FOREIGN_FILE",
+                        message = "Foreign file '$foreignFile' is disallowed in Portable Web App target."
                     )
                 }
             }
@@ -206,7 +226,9 @@ class PortableWebBuildAndTestEngine(
                 it.endsWith(".html", ignoreCase = true) ||
                     it.endsWith(".css", ignoreCase = true) ||
                     it.endsWith(".js", ignoreCase = true) ||
-                    it.endsWith(".kt", ignoreCase = true)
+                    it.endsWith(".kt", ignoreCase = true) ||
+                    it.endsWith(".kts", ignoreCase = true) ||
+                    it.endsWith("AndroidManifest.xml", ignoreCase = true)
             }.forEach { foreignFile ->
                 diagnostics += BuildDiagnostic(foreignFile, 1, "DISALLOWED_FOREIGN_FILE", "File '$foreignFile' does not belong in pure Python target.")
             }

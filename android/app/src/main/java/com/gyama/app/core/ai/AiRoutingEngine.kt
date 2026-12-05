@@ -160,35 +160,42 @@ class AiRoutingEngine(
                     nowMillis = nowMillis
                 )
 
-                val isZeroCostOrCovered = eval.status == ModelAvailabilityStatus.READY_FREE_QUOTA ||
-                    eval.status == ModelAvailabilityStatus.READY_SUBSCRIPTION ||
-                    eval.status == ModelAvailabilityStatus.READY_CREDITS ||
-                    eval.ownerAcceptedBy != null
+                val isZeroCostOrCovered = !eval.isBillable && (
+                    eval.status == ModelAvailabilityStatus.READY_FREE_QUOTA ||
+                        eval.status == ModelAvailabilityStatus.READY_SUBSCRIPTION ||
+                        eval.status == ModelAvailabilityStatus.READY_CREDITS
+                    )
 
-                val isExplicitlyAuthorizedPaid = eval.status == ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED &&
+                val isExplicitlyAuthorizedPaid = request.allowBillableExecution &&
+                    eval.status == ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED &&
                     eval.eligibleForAutoRouting &&
                     eval.paidUsageAuthorization == PaidUsageAuthorizationState.ENABLED_WITH_CAP &&
-                    (request.allowBillableExecution || provider.paidUsageEnabled || model.paidUsageApproved)
+                    (provider.paidUsageEnabled || model.paidUsageApproved)
 
                 if (!isZeroCostOrCovered && !isExplicitlyAuthorizedPaid) continue
 
-                // Check per-task spending cap and period cap whenever the model is billable (even if owner-accepted)
+                // Check per-task spending cap and period cap whenever the model is billable (never allow <= 0.0 spend cap)
                 if (eval.isBillable && !eval.subscriptionCovered && !eval.creditCovered) {
+                    if (!request.allowBillableExecution) continue
                     val perTaskCap = provider.paidPerTaskLimitUsd
                     val estCost = eval.estimatedRequestCostUsd ?: 0.0
                     if (perTaskCap > 0.0 && estCost > perTaskCap) continue
-                    val providerMax = provider.paidMaxSpendUsd
-                    if (provider.paidUsageEnabled && providerMax > 0.0 && provider.paidSpentUsd + estCost > providerMax) {
+                    val hasProviderCap = provider.paidUsageEnabled && provider.paidMaxSpendUsd > 0.0
+                    val hasModelCap = model.paidUsageApproved && model.paidMaxSpendUsd > 0.0
+                    if (!hasProviderCap && !hasModelCap) continue
+                    if (hasProviderCap && (provider.paidSpentUsd >= provider.paidMaxSpendUsd ||
+                            provider.paidSpentUsd + estCost > provider.paidMaxSpendUsd)
+                    ) {
                         continue
                     }
-                    val modelMax = model.paidMaxSpendUsd
-                    if (model.paidUsageApproved && modelMax > 0.0 && model.paidSpentUsd + estCost > modelMax) {
+                    if (hasModelCap && (model.paidSpentUsd >= model.paidMaxSpendUsd ||
+                            model.paidSpentUsd + estCost > model.paidMaxSpendUsd)
+                    ) {
                         continue
                     }
                 }
 
                 val rank = when {
-                    eval.ownerAcceptedBy != null -> 0
                     eval.status == ModelAvailabilityStatus.READY_FREE_QUOTA -> 0
                     eval.status == ModelAvailabilityStatus.READY_SUBSCRIPTION -> 1
                     eval.status == ModelAvailabilityStatus.READY_CREDITS -> 2
@@ -311,7 +318,8 @@ class AiRoutingEngine(
                         apiKeyManager.hasKey(it.id) &&
                         (boundKeys.isEmpty() || it.id in boundKeys)
                 }
-                hasKey && ModelPolicyEngine.evaluateModel(p, m, entitlements, usageRecords, true, nowMillis).requiresExplicitPaidApproval
+                val eval = ModelPolicyEngine.evaluateModel(p, m, entitlements, usageRecords, true, nowMillis)
+                hasKey && (eval.requiresExplicitPaidApproval || (eval.isBillable && !request.allowBillableExecution))
             }
             val earliestReset = usageRecords.mapNotNull { it.resetAtMillis ?: it.cooldownUntilMillis }.filter { it > nowMillis }.minOrNull()
             return AiRoutingOutcome.Failure(
@@ -358,17 +366,23 @@ class AiRoutingEngine(
                 nowMillis = nowMillis
             )
             if (!eval.eligibleForAutoRouting) continue
-            if (eval.isBillable && eval.paidUsageAuthorization != PaidUsageAuthorizationState.ENABLED_WITH_CAP && eval.ownerAcceptedBy == null) continue
-            if (eval.isBillable && !allowPaidCandidates && eval.ownerAcceptedBy == null) continue
-            if (eval.isBillable && !eval.subscriptionCovered && !eval.creditCovered) {
-                val estCost = eval.estimatedRequestCostUsd ?: 0.0
-                if (candidate.provider.paidPerTaskLimitUsd > 0.0 && estCost > candidate.provider.paidPerTaskLimitUsd) continue
-                if (candidate.provider.paidUsageEnabled && candidate.provider.paidMaxSpendUsd > 0.0 &&
-                    candidate.provider.paidSpentUsd + estCost > candidate.provider.paidMaxSpendUsd
-                ) continue
-                if (candidate.model.paidUsageApproved && candidate.model.paidMaxSpendUsd > 0.0 &&
-                    candidate.model.paidSpentUsd + estCost > candidate.model.paidMaxSpendUsd
-                ) continue
+            if (eval.isBillable) {
+                if (!request.allowBillableExecution) continue
+                if (eval.paidUsageAuthorization != PaidUsageAuthorizationState.ENABLED_WITH_CAP) continue
+                if (!allowPaidCandidates) continue
+                if (!eval.subscriptionCovered && !eval.creditCovered) {
+                    val estCost = eval.estimatedRequestCostUsd ?: 0.0
+                    if (candidate.provider.paidPerTaskLimitUsd > 0.0 && estCost > candidate.provider.paidPerTaskLimitUsd) continue
+                    val hasProviderCap = candidate.provider.paidUsageEnabled && candidate.provider.paidMaxSpendUsd > 0.0
+                    val hasModelCap = candidate.model.paidUsageApproved && candidate.model.paidMaxSpendUsd > 0.0
+                    if (!hasProviderCap && !hasModelCap) continue
+                    if (hasProviderCap && (candidate.provider.paidSpentUsd >= candidate.provider.paidMaxSpendUsd ||
+                            candidate.provider.paidSpentUsd + estCost > candidate.provider.paidMaxSpendUsd)
+                    ) continue
+                    if (hasModelCap && (candidate.model.paidSpentUsd >= candidate.model.paidMaxSpendUsd ||
+                            candidate.model.paidSpentUsd + estCost > candidate.model.paidMaxSpendUsd)
+                    ) continue
+                }
             }
 
             val secret = apiKeyManager.getSecretForTransport(candidate.key.id) ?: continue

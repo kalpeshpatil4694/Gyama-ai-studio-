@@ -1089,13 +1089,25 @@ object ModelPolicyEngine {
             )
         }
 
-        // 1c. Explicitly Accepted by Owner (Kalpesh) -> bypasses catalog/access-denied rejections when key is valid,
-        // model is enabled, and not rate-limited/exhausted.
-        if (ownerAcceptedBy != null && model.isEnabled) {
-            val isCoveredFreeOrEntitled = matchedSub != null || hasUsableCredits ||
-                freeTierAvail == FreeTierAvailability.VERIFIED_FREE ||
-                freeTierAvail == FreeTierAvailability.LIMITED_FREE_QUOTA
-            val isBillableOwnerModel = !isCoveredFreeOrEntitled && freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC
+        val isOpenRouterPaid = FreeCostPolicyValidator.isOpenRouterProvider(provider.id, provider.baseUrl) &&
+            !model.modelId.trim().lowercase().endsWith(":free")
+        val hasPositivePaidPrice = (publicPricing.inputPricePerMillionUsd ?: 0.0) > 0.0 ||
+            (publicPricing.outputPricePerMillionUsd ?: 0.0) > 0.0
+        val isBillableCandidate = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC ||
+            provider.freeTierStatus == FreeTierStatus.PAID_ONLY ||
+            isOpenRouterPaid ||
+            (hasPositivePaidPrice &&
+                freeTierAvail != FreeTierAvailability.VERIFIED_FREE &&
+                freeTierAvail != FreeTierAvailability.LIMITED_FREE_QUOTA)
+        val allowOwnerNonBillableOverride = ownerAcceptedBy != null &&
+            model.isEnabled &&
+            !isBillableCandidate &&
+            (provider.freeTierStatus == FreeTierStatus.FREE_VERIFIED ||
+                provider.freeTierStatus == FreeTierStatus.FREE_LIMITED)
+
+        // 1c. Owner acceptance for a non-billable chat model on a free-tier provider clears prior access rejections,
+        // without ever bypassing key checks, rate-limit/quota cooldowns, or billing/cap authorization.
+        if (allowOwnerNonBillableOverride) {
             return buildEval(
                 status = when {
                     matchedSub != null -> ModelAvailabilityStatus.READY_SUBSCRIPTION
@@ -1105,22 +1117,25 @@ object ModelPolicyEngine {
                 legacyCost = mapLegacyCost(freeTierAvail, publicPricing),
                 eligible = true,
                 requiresPaid = false,
-                billable = isBillableOwnerModel,
+                billable = false,
                 freeAvail = freeTierAvail,
                 matchedEnt = matchedSub ?: matchedCredits ?: matchedFreePlan,
                 subCovered = matchedSub != null,
                 credCovered = hasUsableCredits,
-                estCost = estimatedCost,
-                explanation = "Accepted by $ownerAcceptedBy — authorized to run.",
+                estCost = 0.0,
+                explanation = "Accepted by $ownerAcceptedBy (zero-cost non-billable override).",
                 intelligenceState = ModelIntelligenceState.ACTIVE,
                 retryEligible = true
             )
         }
 
         // 2. Model explicitly reported unavailable, retired, or blocked
-        if (model.lastTestStatus == ProviderHealthStatus.MODEL_UNAVAILABLE ||
-            model.accountAccessStatus.equals("UNAVAILABLE", ignoreCase = true) ||
-            !model.retryEligible
+        // (If owner accepted a billable/entitled model, skip stale rejection here and continue through billing/cap checks.)
+        if ((ownerAcceptedBy == null || !model.isEnabled) && (
+                model.lastTestStatus == ProviderHealthStatus.MODEL_UNAVAILABLE ||
+                    model.accountAccessStatus.equals("UNAVAILABLE", ignoreCase = true) ||
+                    !model.retryEligible
+                )
         ) {
             val blockedReason = model.statusReason.ifBlank {
                 "Provider reported model '${model.modelId}' is unavailable or retired for this account."
@@ -1331,13 +1346,13 @@ object ModelPolicyEngine {
         provider: AiProviderEntity,
         model: AiModelEntity
     ): PaidUsageAuthorizationState {
-        val providerEnabled = provider.paidUsageEnabled
-        val modelEnabled = model.paidUsageApproved
-        if (!providerEnabled && !modelEnabled) {
+        val hasProviderCap = provider.paidUsageEnabled && provider.paidMaxSpendUsd > 0.0
+        val hasModelCap = model.paidUsageApproved && model.paidMaxSpendUsd > 0.0
+        if (!hasProviderCap && !hasModelCap) {
             return PaidUsageAuthorizationState.DISABLED
         }
-        val cap = if (modelEnabled && model.paidMaxSpendUsd > 0.0) model.paidMaxSpendUsd else provider.paidMaxSpendUsd
-        val spent = if (modelEnabled && model.paidMaxSpendUsd > 0.0) model.paidSpentUsd else provider.paidSpentUsd
+        val cap = if (hasModelCap) model.paidMaxSpendUsd else provider.paidMaxSpendUsd
+        val spent = if (hasModelCap) model.paidSpentUsd else provider.paidSpentUsd
         if (cap <= 0.0) {
             return PaidUsageAuthorizationState.DISABLED
         }

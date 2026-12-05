@@ -39,6 +39,7 @@ import com.gyama.app.core.security.SecretKeyStore
 import com.gyama.app.core.security.SecurePrefs
 import com.gyama.app.core.security.SecureStorageUnavailableException
 import com.gyama.app.data.local.GyamaDatabase
+import com.gyama.app.data.local.entity.FounderApprovalStatus
 import com.gyama.app.data.local.entity.ProjectEntity
 import com.gyama.app.data.repository.AiProviderRepository
 import com.gyama.app.data.repository.GyamaRepository
@@ -531,16 +532,17 @@ class FactoryAcceptanceAndBackgroundTest {
             )
         )
         val mockHttp = createDomainMockHttp(calcBundle)
-        val enqueuedEvents = mutableListOf<Pair<Long, TargetRuntimePlatform>>()
+        val enqueuedEvents = mutableListOf<Triple<Long, TargetRuntimePlatform, Boolean>>()
         val cancelledProjects = mutableListOf<Long>()
         val recordingScheduler = object : FactoryWorkScheduler {
             override fun enqueueFactoryRun(
                 projectId: Long,
                 targetPlatform: TargetRuntimePlatform,
                 resume: Boolean,
-                initialDelayMillis: Long
+                initialDelayMillis: Long,
+                requireFounderApproval: Boolean
             ) {
-                enqueuedEvents += projectId to targetPlatform
+                enqueuedEvents += Triple(projectId, targetPlatform, requireFounderApproval)
             }
 
             override fun cancelFactoryRun(projectId: Long) {
@@ -565,6 +567,7 @@ class FactoryAcceptanceAndBackgroundTest {
                 builtRequest.workSpec.input.getString(AutonomousFactoryWorker.KEY_TARGET_PLATFORM)
             )
             assertTrue(builtRequest.workSpec.input.getBoolean(AutonomousFactoryWorker.KEY_RESUME, false))
+            assertTrue(builtRequest.workSpec.input.getBoolean(AutonomousFactoryWorker.KEY_REQUIRE_FOUNDER_APPROVAL, false))
             assertTrue(builtRequest.tags.contains(WorkManagerFactoryWorkScheduler.TAG_FACTORY_WORK))
             assertTrue(builtRequest.tags.contains(WorkManagerFactoryWorkScheduler.projectTag(99L)))
 
@@ -598,7 +601,7 @@ class FactoryAcceptanceAndBackgroundTest {
             advanceUntilIdle()
 
             // Enqueue via ViewModel (connects to FactoryWorkScheduler, NOT viewModelScope long-running work)
-            vm1.startAutonomousFactory(projectId, TargetRuntimePlatform.PORTABLE_WEB_APP, resume = false)
+            vm1.startAutonomousFactory(projectId, TargetRuntimePlatform.PORTABLE_WEB_APP, resume = false, requireFounderApproval = false)
             advanceUntilIdle()
 
             val firstRun = factoryRepo.getRunSnapshot(projectId)!!
@@ -606,7 +609,7 @@ class FactoryAcceptanceAndBackgroundTest {
             assertEquals(1, enqueuedEvents.size)
 
             // Duplicate start call while QUEUED must NOT overwrite runId or schedule duplicate work
-            vm1.startAutonomousFactory(projectId, TargetRuntimePlatform.PORTABLE_WEB_APP, resume = false)
+            vm1.startAutonomousFactory(projectId, TargetRuntimePlatform.PORTABLE_WEB_APP, resume = false, requireFounderApproval = false)
             advanceUntilIdle()
             assertEquals(firstRun.runId, factoryRepo.getRunSnapshot(projectId)!!.runId)
             assertEquals(1, enqueuedEvents.size)
@@ -632,7 +635,8 @@ class FactoryAcceptanceAndBackgroundTest {
                 repository = factoryRepo,
                 projectId = projectId,
                 platform = TargetRuntimePlatform.PORTABLE_WEB_APP,
-                resumeRequested = true
+                resumeRequested = true,
+                requireFounderApproval = false
             )
             assertEquals(ListenableWorker.Result.success(), workerResult)
             val completed = factoryRepo.getRunSnapshot(projectId)!!
@@ -645,12 +649,13 @@ class FactoryAcceptanceAndBackgroundTest {
                 repository = factoryRepo,
                 projectId = projectId,
                 platform = TargetRuntimePlatform.PORTABLE_WEB_APP,
-                resumeRequested = true
+                resumeRequested = true,
+                requireFounderApproval = false
             )
             assertEquals(ListenableWorker.Result.success(), dupResult)
 
             // Verify cancellation cancels both scheduler work and RunStore
-            vm2.startAutonomousFactory(projectId, TargetRuntimePlatform.PORTABLE_WEB_APP, resume = false)
+            vm2.startAutonomousFactory(projectId, TargetRuntimePlatform.PORTABLE_WEB_APP, resume = false, requireFounderApproval = false)
             advanceUntilIdle()
             vm2.cancelAutonomousFactory(projectId)
             advanceUntilIdle()
@@ -659,7 +664,7 @@ class FactoryAcceptanceAndBackgroundTest {
             // Worker must NOT restart a cancelled run
             assertEquals(
                 ListenableWorker.Result.failure(),
-                AutonomousFactoryWorker.executeFactoryWork(factoryRepo, projectId, TargetRuntimePlatform.PORTABLE_WEB_APP, true)
+                AutonomousFactoryWorker.executeFactoryWork(factoryRepo, projectId, TargetRuntimePlatform.PORTABLE_WEB_APP, true, requireFounderApproval = false)
             )
             collectJob2.cancel()
         } finally {
@@ -753,7 +758,8 @@ class FactoryAcceptanceAndBackgroundTest {
                 repository = repo1,
                 projectId = projectId,
                 platform = TargetRuntimePlatform.PORTABLE_WEB_APP,
-                resumeRequested = true
+                resumeRequested = true,
+                requireFounderApproval = false
             )
             assertEquals(ListenableWorker.Result.retry(), res1)
             val paused = repo1.getRunSnapshot(projectId)!!
@@ -777,7 +783,8 @@ class FactoryAcceptanceAndBackgroundTest {
                 repository = repo2,
                 projectId = projectId,
                 platform = TargetRuntimePlatform.PORTABLE_WEB_APP,
-                resumeRequested = true
+                resumeRequested = true,
+                requireFounderApproval = false
             )
             assertEquals(ListenableWorker.Result.success(), res2)
             val completed = repo2.getRunSnapshot(projectId)!!
@@ -1094,7 +1101,7 @@ class FactoryAcceptanceAndBackgroundTest {
                 val runStore = FactoryRunStore(File(tempRoot, "matrix_runs_$idx"))
                 val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
 
-                val run = factoryRepo.startOrResumeRun(projectId)
+                val run = factoryRepo.startOrResumeRun(projectId, requireFounderApproval = false)
                 val deliverables = db.deliverableDao().observeDeliverables().first().filter { it.projectId == projectId }
                 val projectState = db.projectDao().getProjectById(projectId)!!
 
@@ -1316,7 +1323,7 @@ class FactoryAcceptanceAndBackgroundTest {
             val wsManager = FactoryWorkspaceManager(File(tempRoot, "allam_ws"))
             val runStore = FactoryRunStore(File(tempRoot, "allam_runs"))
             val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
-            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.PORTABLE_WEB_APP)
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.PORTABLE_WEB_APP, requireFounderApproval = false)
 
             assertEquals("Run failed: ${run.lastErrorSummary}", FactoryRunStatus.COMPLETED, run.status)
             assertTrue("Expected retry failover onto llama-3.3-70b-versatile", llamaCalls > 0)
@@ -1434,7 +1441,7 @@ class FactoryAcceptanceAndBackgroundTest {
                 androidBuildRunner = verifiedAndroidBuildStub()
             )
 
-            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN, requireFounderApproval = false)
             assertEquals(
                 "Android Kotlin failed: ${run.lastErrorSummary} | build=${run.buildReport?.diagnostics} | failedTests=${run.testReport?.cases?.filter { !it.passed }} | recovery=${run.recoveryHistory}",
                 FactoryRunStatus.COMPLETED,
@@ -1559,7 +1566,7 @@ class FactoryAcceptanceAndBackgroundTest {
             val runStore = FactoryRunStore(File(tempRoot, "py_runs"))
             val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
 
-            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.PYTHON_CLI_DESKTOP)
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.PYTHON_CLI_DESKTOP, requireFounderApproval = false)
             assertEquals(FactoryRunStatus.COMPLETED, run.status)
             assertTrue(run.buildReport!!.passed)
             assertTrue(run.testReport!!.passed)
@@ -1696,7 +1703,7 @@ class FactoryAcceptanceAndBackgroundTest {
                 androidBuildRunner = verifiedAndroidBuildStub()
             )
 
-            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN, requireFounderApproval = false)
             assertEquals("Failed: ${run.lastErrorSummary}", FactoryRunStatus.COMPLETED, run.status)
             assertTrue("Build diags: ${run.buildReport?.diagnostics}", run.buildReport!!.passed)
             assertTrue("Test failures: ${run.testReport?.cases?.filter { !it.passed }}", run.testReport!!.passed)
@@ -1841,7 +1848,7 @@ class FactoryAcceptanceAndBackgroundTest {
                 androidBuildRunner = verifiedAndroidBuildStub()
             )
 
-            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN, requireFounderApproval = false)
             assertTrue(brokenStorageReturned)
             assertTrue("Expected Stage 13 format retry calls >= 2, got $repairCalls", repairCalls >= 2)
             assertEquals("Run failed: ${run.lastErrorSummary}", FactoryRunStatus.COMPLETED, run.status)
@@ -2060,7 +2067,7 @@ class FactoryAcceptanceAndBackgroundTest {
                 androidBuildRunner = blockedToolchainBuildStub()
             )
 
-            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN, requireFounderApproval = false)
             assertEquals(FactoryRunStatus.BUILD_BLOCKED_TOOLCHAIN, run.status)
             assertEquals(FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN, run.deliveryStatus)
             assertFalse("Toolchain blocked must not claim APK verified", run.apkReport?.verified == true)
@@ -2098,7 +2105,7 @@ class FactoryAcceptanceAndBackgroundTest {
                 androidBuildRunner = failingGradleBuildStub()
             )
 
-            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN, requireFounderApproval = false)
             assertEquals(FactoryRunStatus.FAILED, run.status)
             assertEquals(FactoryDeliveryStageStatus.BUILD_FAILED, run.deliveryStatus)
             assertFalse(run.gradleBuildReport?.assemblePassed == true)
@@ -2511,5 +2518,155 @@ class FactoryAcceptanceAndBackgroundTest {
         writeAttr(minIdx, 26)
         writeAttr(targetIdx, 35)
         return baos.toByteArray()
+    }
+
+    @Test
+    fun founderApprovalDefaultsTrueAndBackgroundPlatformSwitchCleansContamination() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val webBundle = buildBundlePayload(
+            WebBundleSpec(
+                title = "Approval Calc",
+                inputMarkup = "<form id=\"mainForm\"><input id=\"primaryInput\" type=\"number\" /><button id=\"actionBtn\" type=\"submit\">Convert</button></form>",
+                storagePrefix = "approval_calc",
+                appJs = """
+                    function showError(m) { document.getElementById('errorBanner').textContent = m; }
+                    function convertMeters(n) { return n * 3.28084; }
+                    function renderOut(v) { document.getElementById('outputBox').textContent = 'ft: ' + v; }
+                    document.getElementById('mainForm').addEventListener('submit', function(e) {
+                      e.preventDefault();
+                      const n = parseFloat(document.getElementById('primaryInput').value);
+                      if (isNaN(n)) { showError('Invalid'); return; }
+                      const out = convertMeters(n);
+                      saveRecords([{ n, out }]);
+                      renderOut(out);
+                    });
+                """.trimIndent(),
+                testCasesJson = """[{"id":"1","name":"c1"},{"id":"2","name":"c2"},{"id":"3","name":"c3"}]""",
+                runTestsAssertJs = "assert(typeof saveRecords === 'function', 'save');"
+            )
+        )
+        val mockHttp = createDomainMockHttp(webBundle)
+        val wsManager = FactoryWorkspaceManager(File(tempRoot, "phase2a_ws"))
+        val runStore = FactoryRunStore(File(tempRoot, "phase2a_runs"))
+        var zipToClean: File? = null
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(
+                    name = "Phase2aApp",
+                    description = "Converter",
+                    requirements = "Convert meters to feet cleanly",
+                    priority = ProjectPriority.HIGH
+                )
+            )
+            // Seed manual user task & prior deliverable that MUST survive platform-switch cleanup
+            db.taskDao().insertTask(
+                com.gyama.app.data.local.entity.TaskEntity(
+                    projectId = projectId,
+                    title = "User manual note",
+                    notes = "Created manually by founder",
+                    status = com.gyama.app.core.domain.TaskStatus.TODO
+                )
+            )
+            db.taskDao().insertTask(
+                com.gyama.app.data.local.entity.TaskEntity(
+                    projectId = projectId,
+                    title = "[BACKEND] Stale Kotlin task",
+                    notes = "Assigned by GYAMA Planning Agent",
+                    status = com.gyama.app.core.domain.TaskStatus.TODO
+                )
+            )
+            db.deliverableDao().insert(
+                com.gyama.app.data.local.entity.DeliverableFileEntity(
+                    projectId = projectId,
+                    fileName = "prior_spec.md",
+                    filePath = "/tmp/prior_spec.md",
+                    format = "MD",
+                    sizeBytes = 128L
+                )
+            )
+
+            // Seed prior Android Kotlin workspace contamination
+            val wsDir = wsManager.workspaceDirForProject(projectId, "Phase2aApp")
+            wsManager.writeWorkspaceFile(wsDir, "app/src/main/java/com/generated/app/AppLogic.kt", "package com.generated.app")
+            wsManager.writeWorkspaceFile(wsDir, "settings.gradle.kts", "rootProject.name=\"old\"")
+
+            // 1. PortableWebBuildAndTestEngine rejects stray .kt/.kts in PORTABLE_WEB_APP
+            val engine = PortableWebBuildAndTestEngine(wsManager)
+            wsManager.writeWorkspaceFile(wsDir, "index.html", "<!DOCTYPE html><html><body><input id=\"x\"><button id=\"b\">Go</button><script src=\"storage.js\"></script><script src=\"app.js\"></script></body></html>")
+            wsManager.writeWorkspaceFile(wsDir, "styles.css", "body { color: #fff; }")
+            wsManager.writeWorkspaceFile(wsDir, "storage.js", "function l(){return [];}")
+            wsManager.writeWorkspaceFile(wsDir, "app.js", "function x(){}")
+            val dirtyReport = engine.runBuildVerification(wsDir, TargetRuntimePlatform.PORTABLE_WEB_APP)
+            assertFalse(dirtyReport.passed)
+            assertTrue(dirtyReport.diagnostics.any { it.category == "DISALLOWED_FOREIGN_FILE" && it.filePath.endsWith(".kt") })
+
+            // 2. Seed existing paused Android run, then switch to PORTABLE_WEB_APP via prepareRunForBackgroundQueue (default requireFounderApproval = true)
+            runStore.saveRun(
+                FactoryProjectRun(
+                    runId = "old_android_run",
+                    projectId = projectId,
+                    projectName = "Phase2aApp",
+                    founderCommand = "Old Android",
+                    targetPlatform = TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN,
+                    status = FactoryRunStatus.PAUSED_QUOTA,
+                    currentStageIndex = 8
+                )
+            )
+            val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
+            val queued = factoryRepo.prepareRunForBackgroundQueue(
+                projectId = projectId,
+                targetPlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resumeIfPausedOrInterrupted = true
+            )
+            assertTrue("Background queue must default requireFounderApproval=true", queued.requireFounderApproval)
+            assertEquals(TargetRuntimePlatform.PORTABLE_WEB_APP, queued.targetPlatform)
+            assertFalse(queued.runId == "old_android_run")
+            assertTrue("Workspace must be wiped on platform switch", wsManager.listWorkspaceFiles(wsDir).isEmpty())
+            val tasksAfterWipe = db.taskDao().getTasksForProjectSnapshot(projectId)
+            assertTrue("Manual user task must survive", tasksAfterWipe.any { it.title == "User manual note" })
+            assertFalse("Stale factory task must be cleaned", tasksAfterWipe.any { it.title == "[BACKEND] Stale Kotlin task" })
+            assertEquals(1, db.deliverableDao().observeDeliverables().first().count { it.projectId == projectId })
+
+            // 3. Worker pauses at Stage 5 AWAITING_FOUNDER_APPROVAL & cannot be bypassed before approval
+            val waitResult = AutonomousFactoryWorker.executeFactoryWork(
+                repository = factoryRepo,
+                projectId = projectId,
+                platform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resumeRequested = true
+            )
+            assertEquals(ListenableWorker.Result.success(), waitResult)
+            val awaitingRun = factoryRepo.getRunSnapshot(projectId)!!
+            assertEquals(FactoryRunStatus.AWAITING_FOUNDER_APPROVAL, awaitingRun.status)
+
+            val bypassAttempt = factoryRepo.startOrResumeRun(
+                projectId = projectId,
+                targetPlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resumeIfPausedOrInterrupted = true,
+                requireFounderApproval = false
+            )
+            assertEquals(FactoryRunStatus.AWAITING_FOUNDER_APPROVAL, bypassAttempt.status)
+
+            // 4. Explicit Founder approval allows completion cleanly
+            factoryRepo.submitFounderApprovalDecision(projectId, FounderApprovalStatus.APPROVED, "Approved")
+            val finalWorkerResult = AutonomousFactoryWorker.executeFactoryWork(
+                repository = factoryRepo,
+                projectId = projectId,
+                platform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resumeRequested = true
+            )
+            assertEquals(ListenableWorker.Result.success(), finalWorkerResult)
+            val completedRun = factoryRepo.getRunSnapshot(projectId)!!
+            assertEquals(FactoryRunStatus.COMPLETED, completedRun.status)
+            assertTrue(completedRun.buildReport?.passed == true)
+            assertFalse(wsManager.listWorkspaceFiles(wsDir).any { it.relativePath.endsWith(".kt") || it.relativePath.endsWith(".kts") })
+            zipToClean = File(completedRun.zipDeliverablePath)
+        } finally {
+            zipToClean?.delete()
+            db.close()
+        }
     }
 }

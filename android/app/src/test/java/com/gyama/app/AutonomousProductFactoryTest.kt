@@ -293,7 +293,8 @@ class AutonomousProductFactoryTest {
 
             val completedRun = factoryRepo.startOrResumeRun(
                 projectId = projectId,
-                targetPlatform = TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION
+                targetPlatform = TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION,
+                requireFounderApproval = false
             )
 
             assertEquals(FactoryRunStatus.COMPLETED, completedRun.status)
@@ -399,7 +400,7 @@ class AutonomousProductFactoryTest {
             val runStore = FactoryRunStore(File(tempRoot, "runs"))
             val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), workspaceManager, runStore)
 
-            val run = factoryRepo.startOrResumeRun(projectId)
+            val run = factoryRepo.startOrResumeRun(projectId, requireFounderApproval = false)
 
             assertTrue(repairCalled)
             assertEquals(FactoryRunStatus.COMPLETED, run.status)
@@ -462,7 +463,7 @@ class AutonomousProductFactoryTest {
                 FactoryWorkspaceManager(File(tempRoot, "workspaces")), runStore
             )
 
-            val run = factoryRepo.startOrResumeRun(projectId)
+            val run = factoryRepo.startOrResumeRun(projectId, requireFounderApproval = false)
 
             assertEquals(FactoryRunStatus.FAILED, run.status)
             assertEquals(ProductFactoryRepository.MAX_FIX_ATTEMPTS, run.fixAttemptsCount)
@@ -537,7 +538,7 @@ class AutonomousProductFactoryTest {
                 FactoryWorkspaceManager(File(tempRoot, "workspaces")), runStore
             )
 
-            val pausedRun = factoryRepo.startOrResumeRun(projectId)
+            val pausedRun = factoryRepo.startOrResumeRun(projectId, requireFounderApproval = false)
             assertEquals(FactoryRunStatus.PAUSED_QUOTA, pausedRun.status)
             assertEquals(0, openAiCalls)
             assertEquals(1, reqUnderstandCalls)
@@ -550,7 +551,7 @@ class AutonomousProductFactoryTest {
             val groqUsages = db.aiQuotaUsageDao().getQuotaUsageForProvider("groq")
             groqUsages.forEach { db.aiQuotaUsageDao().upsertUsage(it.copy(cooldownUntilMillis = 1L)) }
 
-            val resumedRun = factoryRepo.startOrResumeRun(projectId, resumeIfPausedOrInterrupted = true)
+            val resumedRun = factoryRepo.startOrResumeRun(projectId, resumeIfPausedOrInterrupted = true, requireFounderApproval = false)
             assertEquals(FactoryRunStatus.COMPLETED, resumedRun.status)
             assertEquals(1, reqUnderstandCalls) // Must NOT re-run Stage 2 on resume
             assertEquals(0, openAiCalls)
@@ -721,7 +722,7 @@ class AutonomousProductFactoryTest {
                 FactoryWorkspaceManager(File(tempRoot, "workspaces")),
                 FactoryRunStore(File(tempRoot, "runs"))
             )
-            val failedRun = factoryRepo.startOrResumeRun(projectId)
+            val failedRun = factoryRepo.startOrResumeRun(projectId, requireFounderApproval = false)
             assertEquals(FactoryRunStatus.FAILED, failedRun.status)
             assertEquals(
                 StageStatus.FAILED,
@@ -788,7 +789,7 @@ class AutonomousProductFactoryTest {
                 FactoryWorkspaceManager(File(tempRoot, "workspaces")),
                 FactoryRunStore(File(tempRoot, "runs"))
             )
-            val failedRun = factoryRepo.startOrResumeRun(projectId)
+            val failedRun = factoryRepo.startOrResumeRun(projectId, requireFounderApproval = false)
             assertEquals(FactoryRunStatus.FAILED, failedRun.status)
             assertEquals(
                 StageStatus.FAILED,
@@ -1144,7 +1145,7 @@ class AutonomousProductFactoryTest {
                 FactoryWorkspaceManager(File(tempRoot, "workspaces")),
                 FactoryRunStore(File(tempRoot, "runs"))
             )
-            val run = factoryRepo.startOrResumeRun(projectId)
+            val run = factoryRepo.startOrResumeRun(projectId, requireFounderApproval = false)
             exportedZipToDelete = File(run.zipDeliverablePath)
 
             assertEquals(1, frontendTeamCalls)
@@ -1228,7 +1229,8 @@ class AutonomousProductFactoryTest {
             val webRun = factoryRepo.startOrResumeRun(
                 projectId = projectId,
                 targetPlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
-                resumeIfPausedOrInterrupted = false
+                resumeIfPausedOrInterrupted = false,
+                requireFounderApproval = false
             )
             webZipToDelete = File(webRun.zipDeliverablePath)
 
@@ -1307,7 +1309,7 @@ class AutonomousProductFactoryTest {
                 FactoryWorkspaceManager(File(tempRoot, "sibling_ws")),
                 FactoryRunStore(File(tempRoot, "sibling_runs"))
             )
-            val run = factoryRepo.startOrResumeRun(projectId)
+            val run = factoryRepo.startOrResumeRun(projectId, requireFounderApproval = false)
             zipToDelete = File(run.zipDeliverablePath)
 
             assertEquals(FactoryRunStatus.COMPLETED, run.status)

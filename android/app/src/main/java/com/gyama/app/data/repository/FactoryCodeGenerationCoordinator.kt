@@ -49,6 +49,7 @@ internal class FactoryCodeGenerationCoordinator(
         )
         val session = CodeGenSession(ctx = ctx)
         for (path in ctx.plannedFilePaths) {
+            if (!isAllowedPathForPlatform(path, ctx.targetPlatform)) continue
             val existingOnDisk = workspaceManager.readWorkspaceFile(ctx.workspaceDir, path).getOrNull()
             if (!existingOnDisk.isNullOrBlank()) {
                 session.accumulatedFiles[path] = existingOnDisk
@@ -759,4 +760,17 @@ internal class FactoryCodeGenerationCoordinator(
             .map { "${it.groupValues[1]}(${it.groupValues[2].trim()})" }
             .distinct()
             .toList()
+
+    private fun isAllowedPathForPlatform(path: String, targetPlatform: TargetRuntimePlatform): Boolean {
+        val lower = path.lowercase()
+        return when (targetPlatform) {
+            TargetRuntimePlatform.PORTABLE_WEB_APP ->
+                !lower.endsWith(".kt") && !lower.endsWith(".kts") && !lower.endsWith(".py") && !lower.endsWith("androidmanifest.xml")
+            TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN ->
+                !lower.endsWith(".html") && !lower.endsWith(".css") && !lower.endsWith(".js") && !lower.endsWith(".py")
+            TargetRuntimePlatform.PYTHON_CLI_DESKTOP ->
+                !lower.endsWith(".html") && !lower.endsWith(".css") && !lower.endsWith(".js") && !lower.endsWith(".kt") && !lower.endsWith(".kts") && !lower.endsWith("androidmanifest.xml")
+            TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION -> true
+        }
+    }
 }

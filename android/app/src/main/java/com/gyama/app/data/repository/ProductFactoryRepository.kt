@@ -106,7 +106,8 @@ class ProductFactoryRepository(
     suspend fun prepareRunForBackgroundQueue(
         projectId: Long,
         targetPlatform: TargetRuntimePlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
-        resumeIfPausedOrInterrupted: Boolean = true
+        resumeIfPausedOrInterrupted: Boolean = true,
+        requireFounderApproval: Boolean = true
     ): FactoryProjectRun {
         val lock = projectMutexes.computeIfAbsent(projectId) { Mutex() }
         return lock.withLock {
@@ -116,9 +117,25 @@ class ProductFactoryRepository(
             if (existing?.status == FactoryRunStatus.RUNNING) {
                 return@withLock existing
             }
+            if (resumeIfPausedOrInterrupted &&
+                existing != null &&
+                existing.targetPlatform == targetPlatform &&
+                existing.status == FactoryRunStatus.AWAITING_FOUNDER_APPROVAL
+            ) {
+                val approvals = founderApprovalDao.getApprovalsForProject(projectId)
+                val isApprovedOrRevision = approvals.any {
+                    it.runId == existing.runId &&
+                        (it.status == FounderApprovalStatus.APPROVED.name ||
+                            it.status == FounderApprovalStatus.REVISION_REQUESTED.name)
+                }
+                if (!isApprovedOrRevision) {
+                    return@withLock existing
+                }
+            }
             val now = System.currentTimeMillis()
             val resumable = existing?.takeIf {
-                resumeIfPausedOrInterrupted && (
+                resumeIfPausedOrInterrupted &&
+                    it.targetPlatform == targetPlatform && (
                     it.status == FactoryRunStatus.PAUSED_QUOTA ||
                         it.status == FactoryRunStatus.INTERRUPTED ||
                         it.status == FactoryRunStatus.QUEUED
@@ -131,6 +148,9 @@ class ProductFactoryRepository(
                     lastErrorSummary = ""
                 )
             } else {
+                // Fresh background run or platform switch: wipe stale workspace & previous factory tasks before queuing.
+                workspaceManager.deleteWorkspaceForProject(project.id)
+                stateCoordinator.cleanupPreviousFactoryTasks(project.id)
                 val workspaceDir = workspaceManager.workspaceDirForProject(project.id, project.name)
                 val founderCommand = stateCoordinator.buildFounderCommand(project)
                 FactoryProjectRun(
@@ -145,7 +165,8 @@ class ProductFactoryRepository(
                     updatedAtMillis = now,
                     workspaceDirPath = workspaceDir.absolutePath,
                     stages = FactoryProjectRun.defaultStages(),
-                    agentExecutions = FactoryProjectRun.defaultAgents()
+                    agentExecutions = FactoryProjectRun.defaultAgents(),
+                    requireFounderApproval = requireFounderApproval
                 )
             }
             runStore.saveRun(queuedRun)
@@ -278,7 +299,7 @@ class ProductFactoryRepository(
         projectId: Long,
         targetPlatform: TargetRuntimePlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
         resumeIfPausedOrInterrupted: Boolean = true,
-        requireFounderApproval: Boolean = false
+        requireFounderApproval: Boolean = true
     ): FactoryProjectRun {
         val lock = projectMutexes.computeIfAbsent(projectId) { Mutex() }
         return lock.withLock {
@@ -293,6 +314,20 @@ class ProductFactoryRepository(
         requireFounderApproval: Boolean
     ): FactoryProjectRun {
         cancelFlags[projectId] = false
+        val existingRun = runStore.getRunSnapshot(projectId)
+        if (resumeIfPausedOrInterrupted &&
+            existingRun != null &&
+            existingRun.targetPlatform == targetPlatform &&
+            existingRun.status == FactoryRunStatus.AWAITING_FOUNDER_APPROVAL
+        ) {
+            val approvals = founderApprovalDao.getApprovalsForProject(projectId)
+            val isApproved = approvals.any {
+                it.runId == existingRun.runId && it.status == FounderApprovalStatus.APPROVED.name
+            }
+            if (!isApproved) {
+                return existingRun
+            }
+        }
         val ctx = stateCoordinator.prepareExecutionContext(
             projectId = projectId,
             targetPlatform = targetPlatform,

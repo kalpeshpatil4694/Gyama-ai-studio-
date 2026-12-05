@@ -177,6 +177,22 @@ describe('GYAMA Web Control Center core helpers', () => {
     const routed = selectSmartRouteCandidate([openai, gemini], [paidModel, paidPricedFreeModel], [creditEnt]);
     assert.equal(routed?.provider.id, 'google_gemini');
     assert.equal(routed?.policy.status, 'READY_FREE_QUOTA');
+
+    // Global paid flags must NEVER override allowBillable=false, and <=0 maxSpend must block billable routing
+    const globalPaidOpenAi = { ...openai, paidUsageEnabled: true, paidMaxSpendUsd: 5.0, paidSpentUsd: 0 };
+    assert.equal(
+      selectSmartRouteCandidate([globalPaidOpenAi], [paidModel], [], { allowBillable: false }),
+      null
+    );
+    const zeroCapOpenAi = { ...openai, paidUsageEnabled: true, paidMaxSpendUsd: 0, paidSpentUsd: 0 };
+    assert.equal(
+      selectSmartRouteCandidate([zeroCapOpenAi], [paidModel], [], { allowBillable: true }),
+      null
+    );
+    assert.equal(
+      selectSmartRouteCandidate([globalPaidOpenAi], [paidModel], [], { allowBillable: true })?.model.modelId,
+      'gpt-4o-mini'
+    );
   });
 
   it('auto-allows gpt-oss-120b on free providers, blocks non-chat/paid OpenRouter models, isolates per-model cooldowns, and filters states', () => {

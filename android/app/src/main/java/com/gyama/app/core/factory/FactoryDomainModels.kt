@@ -491,7 +491,7 @@ data class FactoryProjectRun(
     val zipDeliverablePath: String = "",
     val zipSizeBytes: Long = 0L,
     val zipSavedToDownloads: Boolean = false,
-    val requireFounderApproval: Boolean = false,
+    val requireFounderApproval: Boolean = true,
     val pendingApprovalSummary: String = ""
 ) {
     companion object {
@@ -952,7 +952,7 @@ object FactoryJsonCodec {
             zipDeliverablePath = obj.optString("zipDeliverablePath"),
             zipSizeBytes = obj.optLong("zipSizeBytes", 0L),
             zipSavedToDownloads = obj.optBoolean("zipSavedToDownloads", false),
-            requireFounderApproval = obj.optBoolean("requireFounderApproval", false),
+            requireFounderApproval = obj.optBoolean("requireFounderApproval", true),
             pendingApprovalSummary = obj.optString("pendingApprovalSummary", "")
         )
     }.getOrNull()

@@ -1180,7 +1180,12 @@ class SecurityMigrationAndIntegrityTest {
             isEnabled = true,
             healthStatus = ProviderHealthStatus.CONNECTED
         )
-        val ownerMeta = ModelRegistrationProfileCodec.withOwnerAcceptance("", "Kalpesh (Owner)")
+        val ownerMeta = ModelRegistrationProfileCodec.withOwnerAcceptance(
+            existingSummary = "",
+            accepted = true,
+            ownerName = "Kalpesh (Owner)"
+        )
+        assertEquals("Kalpesh (Owner)", ModelRegistrationProfileCodec.ownerAcceptedBy(ownerMeta))
         val ownerModel = AiModelEntity(
             id = 1L,
             providerId = "openai",
@@ -1216,7 +1221,33 @@ class SecurityMigrationAndIntegrityTest {
         assertEquals(ModelAvailabilityStatus.RATE_LIMITED, cooledEval.status)
         assertFalse(cooledEval.eligibleForAutoRouting)
 
-        // 2) Even with no cooldown, exhausted spend cap on a billable owner-accepted model must block routing
+        // 2) Owner acceptance must NEVER bypass allowBillableExecution = false
+        val deniedByRequestFlag = routingEngine.buildCandidates(
+            providers = listOf(provider.copy(paidSpentUsd = 0.0, paidPerTaskLimitUsd = 0.5)),
+            keys = listOf(key),
+            models = listOf(ownerModel.copy(paidSpentUsd = 0.0)),
+            request = AiRequest(prompt = "Build app", taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = false),
+            nowMillis = now
+        )
+        assertTrue(
+            "Owner-accepted billable model must be blocked when allowBillableExecution = false",
+            deniedByRequestFlag.isEmpty()
+        )
+
+        // 3) Zero spend cap (paidMaxSpendUsd <= 0.0) must block billable execution even with allowBillableExecution = true
+        val zeroCapBlocked = routingEngine.buildCandidates(
+            providers = listOf(provider.copy(paidMaxSpendUsd = 0.0, paidSpentUsd = 0.0)),
+            keys = listOf(key),
+            models = listOf(ownerModel.copy(paidMaxSpendUsd = 0.0, paidSpentUsd = 0.0)),
+            request = AiRequest(prompt = "Build app", taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = true),
+            nowMillis = now
+        )
+        assertTrue(
+            "Billable model with paidMaxSpendUsd <= 0.0 must never be allowed",
+            zeroCapBlocked.isEmpty()
+        )
+
+        // 4) Even with no cooldown, exhausted spend cap on a billable owner-accepted model must block routing
         val candidatesAfterCap = routingEngine.buildCandidates(
             providers = listOf(provider),
             keys = listOf(key),

@@ -54,13 +54,15 @@ internal class FactoryRunStateCoordinator(
 
         val existing = runStore.getRunSnapshot(projectId)
         val existingApprovals = founderApprovalDao.getApprovalsForProject(projectId)
-        val canResume = existing != null && resumeIfPausedOrInterrupted && (
-            existing.status == FactoryRunStatus.PAUSED_QUOTA ||
-                existing.status == FactoryRunStatus.INTERRUPTED ||
-                existing.status == FactoryRunStatus.QUEUED ||
-                (existing.status == FactoryRunStatus.AWAITING_FOUNDER_APPROVAL &&
-                    existingApprovals.any { it.runId == existing.runId && it.status == FounderApprovalStatus.APPROVED.name })
-            )
+        val canResume = existing != null &&
+            resumeIfPausedOrInterrupted &&
+            existing.targetPlatform == targetPlatform && (
+                existing.status == FactoryRunStatus.PAUSED_QUOTA ||
+                    existing.status == FactoryRunStatus.INTERRUPTED ||
+                    existing.status == FactoryRunStatus.QUEUED ||
+                    (existing.status == FactoryRunStatus.AWAITING_FOUNDER_APPROVAL &&
+                        existingApprovals.any { it.runId == existing.runId && it.status == FounderApprovalStatus.APPROVED.name })
+                )
         val resumableRun = if (canResume) existing else null
 
         val now = System.currentTimeMillis()
@@ -147,7 +149,7 @@ internal class FactoryRunStateCoordinator(
         )
     }
 
-    private suspend fun cleanupPreviousFactoryTasks(projectId: Long) {
+    internal suspend fun cleanupPreviousFactoryTasks(projectId: Long) {
         val factoryPrefixes = listOf(
             "[FRONTEND]", "[DATABASE]", "[BACKEND]", "[FEATURE]",
             "[QA]", "[SECURITY]", "[DOCS]", "[EXECUTIVE]"

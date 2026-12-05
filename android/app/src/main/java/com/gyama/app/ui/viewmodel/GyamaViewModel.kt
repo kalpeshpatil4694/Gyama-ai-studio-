@@ -397,19 +397,25 @@ class GyamaViewModel(
         projectId: Long,
         targetPlatform: TargetRuntimePlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
         resume: Boolean = true,
-        requireFounderApproval: Boolean = false
+        requireFounderApproval: Boolean = true
     ) {
         val factoryRepo = productFactoryRepository ?: return
-        val existingStatus = factoryRepo.getRunSnapshot(projectId)?.status
+        val existing = factoryRepo.getRunSnapshot(projectId)
+        val existingStatus = existing?.status
         if (projectId in _activeFactoryProjects.value ||
             existingStatus == FactoryRunStatus.RUNNING ||
             existingStatus == FactoryRunStatus.QUEUED
         ) {
             return
         }
+        val effectiveRequireApproval = if (resume && existing != null && existing.targetPlatform == targetPlatform) {
+            existing.requireFounderApproval
+        } else {
+            requireFounderApproval
+        }
 
         val scheduler = factoryWorkScheduler
-        if (scheduler != null && !requireFounderApproval) {
+        if (scheduler != null) {
             viewModelScope.launch {
                 _activeFactoryProjects.value = _activeFactoryProjects.value + projectId
                 try {
@@ -417,15 +423,19 @@ class GyamaViewModel(
                         val prepared = factoryRepo.prepareRunForBackgroundQueue(
                             projectId = projectId,
                             targetPlatform = targetPlatform,
-                            resumeIfPausedOrInterrupted = resume
+                            resumeIfPausedOrInterrupted = resume,
+                            requireFounderApproval = effectiveRequireApproval
                         )
-                        if (prepared.status == FactoryRunStatus.RUNNING) {
+                        if (prepared.status == FactoryRunStatus.RUNNING ||
+                            prepared.status == FactoryRunStatus.AWAITING_FOUNDER_APPROVAL
+                        ) {
                             return@withContext
                         }
                         scheduler.enqueueFactoryRun(
                             projectId = projectId,
                             targetPlatform = targetPlatform,
-                            resume = true
+                            resume = true,
+                            requireFounderApproval = prepared.requireFounderApproval
                         )
                     }
                 } catch (ce: CancellationException) {
@@ -447,7 +457,7 @@ class GyamaViewModel(
                         projectId = projectId,
                         targetPlatform = targetPlatform,
                         resumeIfPausedOrInterrupted = resume,
-                        requireFounderApproval = requireFounderApproval
+                        requireFounderApproval = effectiveRequireApproval
                     )
                 }
             } catch (ce: CancellationException) {
@@ -461,9 +471,15 @@ class GyamaViewModel(
     }
 
     fun resumeAutonomousFactory(projectId: Long) {
-        val existingPlatform = productFactoryRepository?.getRunSnapshot(projectId)?.targetPlatform
-            ?: TargetRuntimePlatform.PORTABLE_WEB_APP
-        startAutonomousFactory(projectId = projectId, targetPlatform = existingPlatform, resume = true)
+        val existingRun = productFactoryRepository?.getRunSnapshot(projectId)
+        val existingPlatform = existingRun?.targetPlatform ?: TargetRuntimePlatform.PORTABLE_WEB_APP
+        val requireApproval = existingRun?.requireFounderApproval ?: true
+        startAutonomousFactory(
+            projectId = projectId,
+            targetPlatform = existingPlatform,
+            resume = true,
+            requireFounderApproval = requireApproval
+        )
     }
 
     fun submitFounderApproval(
@@ -481,7 +497,7 @@ class GyamaViewModel(
                     projectId = projectId,
                     targetPlatform = updated.targetPlatform,
                     resume = true,
-                    requireFounderApproval = false
+                    requireFounderApproval = updated.requireFounderApproval
                 )
             }
         }
