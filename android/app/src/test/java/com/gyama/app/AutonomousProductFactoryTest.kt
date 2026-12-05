@@ -549,7 +549,13 @@ class AutonomousProductFactoryTest {
             // Simulate cooldown period expiring -> resume cleanly from exact paused stage
             simulate429 = false
             val groqUsages = db.aiQuotaUsageDao().getQuotaUsageForProvider("groq")
-            groqUsages.forEach { db.aiQuotaUsageDao().upsertUsage(it.copy(cooldownUntilMillis = 1L)) }
+            groqUsages.forEach {
+                db.aiQuotaUsageDao().upsertUsage(it.copy(cooldownUntilMillis = 1L, resetAtMillis = 1L))
+            }
+            // Expire the provider-level reset marker as well as the per-model cooldown.
+            db.aiProviderDao().getProviderById("groq")?.let { provider ->
+                db.aiProviderDao().upsertProvider(provider.copy(quotaResetAt = 1L))
+            }
 
             val resumedRun = factoryRepo.startOrResumeRun(projectId, resumeIfPausedOrInterrupted = true, requireFounderApproval = false)
             assertEquals(FactoryRunStatus.COMPLETED, resumedRun.status)
