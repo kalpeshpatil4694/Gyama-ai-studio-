@@ -70,6 +70,7 @@ import com.gyama.app.core.domain.ProjectProgressCalculator
 import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
 import com.gyama.app.core.export.FileShareHelper
+import com.gyama.app.core.factory.FactoryDeliveryStageStatus
 import com.gyama.app.core.factory.FactoryProjectRun
 import com.gyama.app.core.factory.FactoryRunStatus
 import com.gyama.app.core.factory.StageStatus
@@ -284,12 +285,13 @@ fun FounderDashboardScreen(
                     modifier = Modifier.weight(1f)
                 )
             }
-            if (factorySummary.totalExecutionTimeMs > 0L || factorySummary.pausedQuotaRuns > 0 || factorySummary.failedRuns > 0) {
+            if (factorySummary.totalExecutionTimeMs > 0L || factorySummary.pausedQuotaRuns > 0 || factorySummary.failedRuns > 0 || factorySummary.toolchainBlockedRuns > 0) {
                 Spacer(Modifier.height(6.dp))
                 Text(
                     text = "${AppStrings.get(lang, "metric_factory_exec_time")}: ${factorySummary.totalExecutionTimeMs / 1000}s" +
                         (if (factorySummary.pausedQuotaRuns > 0) " · Quota Paused: ${factorySummary.pausedQuotaRuns}" else "") +
                         (if (factorySummary.interruptedRuns > 0) " · Interrupted: ${factorySummary.interruptedRuns}" else "") +
+                        (if (factorySummary.toolchainBlockedRuns > 0) " · SDK Blocked: ${factorySummary.toolchainBlockedRuns}" else "") +
                         (if (factorySummary.failedRuns > 0) " · Failed: ${factorySummary.failedRuns}" else ""),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1323,6 +1325,7 @@ internal fun factoryRunStatusLabel(lang: AppLanguage, status: FactoryRunStatus):
     FactoryRunStatus.PAUSED_QUOTA -> AppStrings.get(lang, "factory_status_paused_quota")
     FactoryRunStatus.INTERRUPTED -> AppStrings.get(lang, "factory_status_interrupted")
     FactoryRunStatus.COMPLETED -> AppStrings.get(lang, "factory_status_completed")
+    FactoryRunStatus.BUILD_BLOCKED_TOOLCHAIN -> AppStrings.get(lang, "factory_status_toolchain_blocked")
     FactoryRunStatus.FAILED -> AppStrings.get(lang, "factory_status_failed")
     FactoryRunStatus.CANCELLED -> AppStrings.get(lang, "factory_status_cancelled")
 }
@@ -1521,8 +1524,23 @@ private fun AutonomousFactoryProjectCard(
                 Text(
                     text = "${factoryRunStatusLabel(lang, run.status)} · $finishedStages/${run.stages.size} · ${run.totalDurationMs / 1000}s · ${run.totalTokensUsed} tok",
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (run.status == FactoryRunStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                    color = when (run.status) {
+                        FactoryRunStatus.FAILED -> MaterialTheme.colorScheme.error
+                        FactoryRunStatus.BUILD_BLOCKED_TOOLCHAIN -> MaterialTheme.colorScheme.tertiary
+                        else -> MaterialTheme.colorScheme.primary
+                    }
                 )
+                run.deliveryStatus?.let { dStatus ->
+                    Text(
+                        text = "Delivery Stage: ${dStatus.name}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when (dStatus) {
+                            FactoryDeliveryStageStatus.BUILD_FAILED -> MaterialTheme.colorScheme.error
+                            FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN -> MaterialTheme.colorScheme.tertiary
+                            else -> MaterialTheme.colorScheme.secondary
+                        }
+                    )
+                }
                 if (run.usedAiProviderName.isNotBlank()) {
                     Text(
                         text = "${run.usedAiProviderName} · ${run.usedAiModelId} · Est. $${"%.4f".format(run.estimatedCostUsd)}",
@@ -1606,6 +1624,65 @@ private fun AutonomousFactoryProjectCard(
                                     text = "• ${diag.filePath}:${diag.lineNumber} [${diag.category}] ${diag.message}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Gradle Native Build Report
+                run.gradleBuildReport?.let { gradle ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.background.copy(alpha = 0.4f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "${AppStrings.get(lang, "factory_gradle_build_header")}: ${gradle.status.name}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (gradle.assemblePassed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
+                            )
+                            Text(text = gradle.summary, style = MaterialTheme.typography.bodySmall)
+                            if (gradle.executed) {
+                                Text(
+                                    text = "assemble=${gradle.assemblePassed} · test=${gradle.unitTestPassed}/${gradle.unitTestTotal} · lintErrors=${gradle.lintErrorCount} warnings=${gradle.lintWarningCount}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // APK Verification & Device Install Report
+                run.apkReport?.let { apk ->
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.background.copy(alpha = 0.4f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "${AppStrings.get(lang, "factory_apk_verification_header")}: ${apk.status.name}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (apk.verified) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
+                            )
+                            if (apk.apkFileName.isNotBlank()) {
+                                Text(
+                                    text = "${apk.apkFileName} (${apk.apkSizeBytes} B) · sha256=${apk.apkSha256.take(12)}...",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                                Text(
+                                    text = "appId=${apk.applicationId} · sdk=${apk.minSdk}/${apk.targetSdk} · runIdMatch=${apk.runIdMatched} · device=${apk.deviceInstallStatus.name}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                Text(
+                                    text = apk.summary.ifBlank { apk.failureReason },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
                         }

@@ -43,7 +43,7 @@ class FactoryCodeRepairEngine(
             .entries
             .sortedByDescending { it.value.size }
             .map { it.key }
-        val testTargets = inferFilesFromFailedTests(failedTests, targetPlatform)
+        val testTargets = inferFilesFromFailedTests(projectDir, failedTests, targetPlatform)
         val defaultCandidates = when (targetPlatform) {
             TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> listOf(
                 "app/src/main/java/com/generated/app/AppLogic.kt",
@@ -278,24 +278,43 @@ class FactoryCodeRepairEngine(
                 }
             }
         }
+        if (targetFile.endsWith(".kt", ignoreCase = true) || targetFile.endsWith(".kts", ignoreCase = true)) {
+            val ktFiles = workspaceManager.listWorkspaceFiles(projectDir)
+                .filter { it.relativePath.endsWith(".kt", ignoreCase = true) && it.relativePath != targetFile }
+                .associate { it.relativePath to workspaceManager.readWorkspaceFile(projectDir, it.relativePath).getOrDefault("") }
+            val ktApi = AndroidProjectScaffolder.extractKotlinPublicApiSummary(ktFiles)
+            if (ktApi.isNotBlank()) {
+                parts += ktApi
+            }
+        }
         return parts.joinToString("\n")
     }
 
     private fun inferFilesFromFailedTests(
+        projectDir: File,
         failedTests: List<TestCaseResult>,
         targetPlatform: TargetRuntimePlatform = TargetRuntimePlatform.PORTABLE_WEB_APP
     ): List<String> {
+        val workspacePaths = workspaceManager.listWorkspaceFiles(projectDir).map { it.relativePath }
+        val ktTestPath = workspacePaths.firstOrNull { it.endsWith(".kt", true) && (it.contains("/test/", true) || it.endsWith("Test.kt", true)) }
+            ?: "app/src/test/java/com/generated/app/AppLogicTest.kt"
+        val ktLogicPath = workspacePaths.firstOrNull { it.endsWith(".kt", true) && !it.contains("/test/", true) && it.substringAfterLast('/').contains("logic", true) }
+            ?: "app/src/main/java/com/generated/app/AppLogic.kt"
+        val ktMainPath = workspacePaths.firstOrNull { it.endsWith("MainActivity.kt", true) && !it.contains("/test/", true) }
+            ?: "app/src/main/java/com/generated/app/MainActivity.kt"
+        val ktStoragePath = workspacePaths.firstOrNull { it.endsWith(".kt", true) && !it.contains("/test/", true) && it.substringAfterLast('/').contains("storage", true) }
+            ?: "app/src/main/java/com/generated/app/AppStorage.kt"
         val files = mutableListOf<String>()
         for (t in failedTests) {
             val d = "${t.testId} ${t.detail}".lowercase()
             when (targetPlatform) {
                 TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> {
-                    if ("applogictest.kt" in d || "t8_" in d) files += "app/src/test/java/com/generated/app/AppLogicTest.kt"
+                    if ("applogictest.kt" in d || "t8_" in d) files += ktTestPath
                     if ("applogic.kt" in d || "validation" in d || "t4_" in d || "t6_" in d || "t7_" in d) {
-                        files += "app/src/main/java/com/generated/app/AppLogic.kt"
+                        files += ktLogicPath
                     }
-                    if ("mainactivity.kt" in d || "compose" in d || "t3_" in d) files += "app/src/main/java/com/generated/app/MainActivity.kt"
-                    if ("appstorage.kt" in d || "persistence" in d || "t5_" in d) files += "app/src/main/java/com/generated/app/AppStorage.kt"
+                    if ("mainactivity.kt" in d || "compose" in d || "t3_" in d) files += ktMainPath
+                    if ("appstorage.kt" in d || "persistence" in d || "t5_" in d) files += ktStoragePath
                     if ("androidmanifest" in d) files += "app/src/main/AndroidManifest.xml"
                 }
                 TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> {

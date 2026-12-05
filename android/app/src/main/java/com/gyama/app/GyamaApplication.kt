@@ -63,7 +63,8 @@ class GyamaApplication : Application() {
             aiProviderRepository = aiProviderRepository,
             exporter = exporter,
             workspaceManager = workspaceManager,
-            runStore = runStore
+            runStore = runStore,
+            assetLoader = { rel -> runCatching { assets.open(rel).use { it.readBytes() } }.getOrNull() }
         )
         factoryWorkScheduler = WorkManagerFactoryWorkScheduler(this)
         scheduleControlledCatalogRefresh()

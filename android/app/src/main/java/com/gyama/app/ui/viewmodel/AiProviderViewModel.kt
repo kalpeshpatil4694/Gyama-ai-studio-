@@ -2,6 +2,8 @@ package com.gyama.app.ui.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.lifecycle.viewModelScope
 import com.gyama.app.core.ai.AiRoutingOutcome
 import com.gyama.app.core.ai.AiTaskType
@@ -840,12 +842,13 @@ class AiProviderViewModel(
         val filter: ModelIntelligenceFilter
     )
 
-    class Factory(
-        private val repository: AiProviderRepository
-    ) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return AiProviderViewModel(repository) as T
+    companion object {
+        fun Factory(
+            repository: AiProviderRepository
+        ): ViewModelProvider.Factory = viewModelFactory {
+            initializer {
+                AiProviderViewModel(repository)
+            }
         }
     }
 }

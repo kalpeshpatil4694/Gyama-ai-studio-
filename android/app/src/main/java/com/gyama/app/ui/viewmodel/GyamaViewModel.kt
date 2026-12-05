@@ -2,6 +2,8 @@ package com.gyama.app.ui.viewmodel
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import androidx.lifecycle.viewModelScope
 import com.gyama.app.core.domain.AppLanguage
 import com.gyama.app.core.domain.InputValidator
@@ -431,22 +433,23 @@ class GyamaViewModel(
         val error: String?
     )
 
-    class Factory(
-        private val repository: GyamaRepository,
-        private val settingsRepository: SettingsRepository,
-        private val expansionRegistry: OfflineExpansionRegistry,
-        private val productFactoryRepository: ProductFactoryRepository? = null,
-        private val factoryWorkScheduler: FactoryWorkScheduler? = null
-    ) : ViewModelProvider.Factory {
-        @Suppress("UNCHECKED_CAST")
-        override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return GyamaViewModel(
-                repository = repository,
-                settingsRepository = settingsRepository,
-                expansionRegistry = expansionRegistry,
-                productFactoryRepository = productFactoryRepository,
-                factoryWorkScheduler = factoryWorkScheduler
-            ) as T
+    companion object {
+        fun Factory(
+            repository: GyamaRepository,
+            settingsRepository: SettingsRepository,
+            expansionRegistry: OfflineExpansionRegistry,
+            productFactoryRepository: ProductFactoryRepository? = null,
+            factoryWorkScheduler: FactoryWorkScheduler? = null
+        ): ViewModelProvider.Factory = viewModelFactory {
+            initializer {
+                GyamaViewModel(
+                    repository = repository,
+                    settingsRepository = settingsRepository,
+                    expansionRegistry = expansionRegistry,
+                    productFactoryRepository = productFactoryRepository,
+                    factoryWorkScheduler = factoryWorkScheduler
+                )
+            }
         }
     }
 }

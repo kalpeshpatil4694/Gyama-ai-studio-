@@ -895,4 +895,37 @@ class SecurityMigrationAndIntegrityTest {
             context.deleteDatabase(dbName)
         }
     }
+
+    @Test
+    fun securePrefsAesGcmEncryptsDigestsKeysAndFailsClosedOnTamper() {
+        val rawBacking = context.getSharedPreferences("test_vault_${System.nanoTime()}", Context.MODE_PRIVATE)
+        val keyBytes = ByteArray(32) { idx -> (idx + 17).toByte() }
+        val testKey = javax.crypto.spec.SecretKeySpec(keyBytes, "AES")
+        val prefs = com.gyama.app.core.security.SecurePrefs(
+            prefsFactory = { rawBacking },
+            keyProvider = { testKey }
+        )
+        assertTrue(prefs.isEncryptionAvailable)
+        val secret = "gsk_live_aes_gcm_roundtrip_secret_value"
+        prefs.putString("provider_key_1", secret)
+
+        // Plaintext secret and plaintext key name must never appear in backing SharedPreferences
+        val dumped = rawBacking.all.entries.joinToString("\n") { "${it.key}=${it.value}" }
+        assertFalse(dumped.contains(secret))
+        assertFalse(dumped.contains("provider_key_1"))
+        assertEquals(secret, prefs.getString("provider_key_1"))
+
+        // Tampering with ciphertext must fail closed via AEAD tag rejection
+        val storedKeyName = rawBacking.all.keys.first()
+        val rawVal = rawBacking.getString(storedKeyName, "")!!
+        val tampered = rawVal.dropLast(4) + "AAAA"
+        rawBacking.edit().putString(storedKeyName, tampered).commit()
+        var threw = false
+        try {
+            prefs.getString("provider_key_1")
+        } catch (_: com.gyama.app.core.security.SecureStorageUnavailableException) {
+            threw = true
+        }
+        assertTrue("Expected AEAD tamper detection to throw SecureStorageUnavailableException", threw)
+    }
 }

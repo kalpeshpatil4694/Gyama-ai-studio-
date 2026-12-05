@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { Suspense, lazy, useState } from 'react';
 import {
   Bell,
   Bot,
@@ -17,24 +17,20 @@ import {
 import { GyamaProject, ScreenId } from './types/gyama';
 import { t, TranslationKey } from './data/translations';
 import { useGyamaStore } from './store/useGyamaStore';
-import { downloadAndroidProjectZip } from './utils/androidProjectBundle';
 import { SplashScreen } from './components/SplashScreen';
-import {
-  AiAssistantView,
-  FounderDashboardView,
-  NewProjectView,
-  ProjectDetailsView,
-  ProjectsListView,
-} from './components/CoreViews';
-import {
-  AgentMonitorView,
-  FilesDeliverablesView,
-  FreeResourcesView,
-  NotificationsView,
-  QuotaMonitorView,
-  SettingsView,
-} from './components/SystemViews';
-import { AiProvidersView } from './components/AiProvidersView';
+
+const FounderDashboardView = lazy(() => import('./components/CoreViews').then((m) => ({ default: m.FounderDashboardView })));
+const ProjectsListView = lazy(() => import('./components/CoreViews').then((m) => ({ default: m.ProjectsListView })));
+const NewProjectView = lazy(() => import('./components/CoreViews').then((m) => ({ default: m.NewProjectView })));
+const ProjectDetailsView = lazy(() => import('./components/CoreViews').then((m) => ({ default: m.ProjectDetailsView })));
+const AiAssistantView = lazy(() => import('./components/CoreViews').then((m) => ({ default: m.AiAssistantView })));
+const AgentMonitorView = lazy(() => import('./components/SystemViews').then((m) => ({ default: m.AgentMonitorView })));
+const FreeResourcesView = lazy(() => import('./components/SystemViews').then((m) => ({ default: m.FreeResourcesView })));
+const QuotaMonitorView = lazy(() => import('./components/SystemViews').then((m) => ({ default: m.QuotaMonitorView })));
+const FilesDeliverablesView = lazy(() => import('./components/SystemViews').then((m) => ({ default: m.FilesDeliverablesView })));
+const NotificationsView = lazy(() => import('./components/SystemViews').then((m) => ({ default: m.NotificationsView })));
+const SettingsView = lazy(() => import('./components/SystemViews').then((m) => ({ default: m.SettingsView })));
+const AiProvidersView = lazy(() => import('./components/AiProvidersView').then((m) => ({ default: m.AiProvidersView })));
 
 interface NavEntry {
   id: ScreenId;
@@ -73,6 +69,7 @@ export default function App() {
   };
 
   const handleDownloadAndroidZip = async () => {
+    const { downloadAndroidProjectZip } = await import('./utils/androidProjectBundle');
     const result = await downloadAndroidProjectZip();
     showToast(
       lang === 'mr'
@@ -262,6 +259,13 @@ export default function App() {
 
         {/* Viewport */}
         <main className="flex-1 px-4 sm:px-6 lg:px-8 py-6 lg:py-8 max-w-6xl w-full mx-auto">
+          <Suspense
+            fallback={
+              <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
+                Loading...
+              </div>
+            }
+          >
           {screen === 'dashboard' && (
             <FounderDashboardView
               lang={lang}
@@ -372,6 +376,7 @@ export default function App() {
               onRequestReset={() => setConfirmResetOpen(true)}
             />
           )}
+          </Suspense>
         </main>
       </div>
 

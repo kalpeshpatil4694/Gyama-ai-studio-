@@ -1,23 +1,26 @@
-import JSZip from 'jszip';
-
-// Loads all real Native Android project files directly from /android/ at build time
-// Excludes generated Gradle caches and build outputs if built locally before bundling.
+// Lazy-loads all real Native Android text source files directly from /android/ on demand
+// Excludes binary archives (*.jar, *.apk), Gradle caches, and build outputs.
 const rawAndroidModules = import.meta.glob<string>(
-  ['/android/**/*', '!/android/**/build/**', '!/android/.gradle/**', '!/android/**/.gradle/**'],
+  [
+    '/android/**/*',
+    '!/android/**/*.jar',
+    '!/android/**/*.apk',
+    '!/android/**/build/**',
+    '!/android/.gradle/**',
+    '!/android/**/.gradle/**',
+  ],
   {
     query: '?raw',
     import: 'default',
-    eager: true,
   }
 );
 
-// Load dotfiles and the canonical root GitHub Actions Android CI workflow
+// Lazy-load dotfiles and the canonical root GitHub Actions Android CI workflow
 const rawDotModules = import.meta.glob<string>(
   ['/android/.gitignore', '/.github/workflows/build-android-apk.yml'],
   {
     query: '?raw',
     import: 'default',
-    eager: true,
   }
 );
 
@@ -30,19 +33,20 @@ export interface AndroidSourceFile {
 function classifyPath(path: string): AndroidSourceFile['category'] {
   if (path.includes('/src/test/')) return 'tests';
   if (path.endsWith('.kt')) return 'kotlin';
-  if (path.endsWith('.kts') || path.endsWith('.properties') || path.endsWith('.pro')) return 'gradle';
+  if (path.endsWith('.kts') || path.endsWith('.properties') || path.endsWith('.pro') || path === 'gradlew' || path === 'gradlew.bat') return 'gradle';
   if (path.endsWith('.xml')) return 'resources';
   return 'ci_docs';
 }
 
-export function getAndroidProjectFiles(): AndroidSourceFile[] {
-  const merged: Record<string, string> = {
+export async function getAndroidProjectFiles(): Promise<AndroidSourceFile[]> {
+  const mergedLoaders: Record<string, () => Promise<string>> = {
     ...rawAndroidModules,
     ...rawDotModules,
   };
 
-  return Object.entries(merged)
-    .map(([fullPath, content]) => {
+  const resolvedEntries = await Promise.all(
+    Object.entries(mergedLoaders).map(async ([fullPath, loader]) => {
+      const content = await loader();
       const relative = fullPath.startsWith('/android/')
         ? fullPath.replace(/^\/android\//, '')
         : fullPath.replace(/^\//, '');
@@ -52,11 +56,16 @@ export function getAndroidProjectFiles(): AndroidSourceFile[] {
         category: classifyPath(relative),
       };
     })
-    .sort((a, b) => a.path.localeCompare(b.path));
+  );
+
+  return resolvedEntries.sort((a, b) => a.path.localeCompare(b.path));
 }
 
 export async function downloadAndroidProjectZip(): Promise<{ fileName: string; fileCount: number }> {
-  const files = getAndroidProjectFiles();
+  const [{ default: JSZip }, files] = await Promise.all([
+    import('jszip'),
+    getAndroidProjectFiles(),
+  ]);
   const zip = new JSZip();
   const rootFolder = zip.folder('Gyama-ai-studio-android');
 

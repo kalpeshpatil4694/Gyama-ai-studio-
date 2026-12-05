@@ -81,11 +81,32 @@ class FactoryWorkspaceManager(
         target.parentFile?.let { if (!it.exists()) it.mkdirs() }
         val bytes = content.toByteArray(StandardCharsets.UTF_8)
         target.writeBytes(bytes)
+        if (relativePath.replace('\\', '/').trim() == "gradlew") {
+            runCatching { target.setExecutable(true, false) }
+        }
         GeneratedWorkspaceFile(
             relativePath = relativePath.replace('\\', '/').trim().trimStart('/'),
             category = categorizeFile(relativePath),
             sizeBytes = bytes.size.toLong(),
             lineCount = if (content.isEmpty()) 0 else content.lines().size,
+            sha256 = sha256Hex(bytes),
+            verified = false
+        )
+    }
+
+    fun writeWorkspaceBytes(
+        projectDir: File,
+        relativePath: String,
+        bytes: ByteArray
+    ): Result<GeneratedWorkspaceFile> = runCatching {
+        val target = resolveSafePath(projectDir, relativePath).getOrThrow()
+        target.parentFile?.let { if (!it.exists()) it.mkdirs() }
+        target.writeBytes(bytes)
+        GeneratedWorkspaceFile(
+            relativePath = relativePath.replace('\\', '/').trim().trimStart('/'),
+            category = categorizeFile(relativePath),
+            sizeBytes = bytes.size.toLong(),
+            lineCount = 0,
             sha256 = sha256Hex(bytes),
             verified = false
         )
@@ -103,17 +124,25 @@ class FactoryWorkspaceManager(
         if (!projectDir.exists() || !projectDir.isDirectory) return emptyList()
         val rootCanonical = projectDir.canonicalFile
         return rootCanonical.walkTopDown()
+            .onEnter { dir ->
+                val relDir = dir.relativeTo(rootCanonical).path.replace('\\', '/')
+                relDir != ".gradle" && relDir != "build" && relDir != "app/build" && !relDir.startsWith(".gradle/")
+            }
             .filter { it.isFile }
             .sortedBy { it.relativeTo(rootCanonical).path }
             .map { file ->
                 val rel = file.relativeTo(rootCanonical).path.replace('\\', '/')
                 val bytes = file.readBytes()
-                val text = runCatching { bytes.toString(StandardCharsets.UTF_8) }.getOrDefault("")
+                val isBinary = isBinaryAssetPath(rel)
+                val lineCount = if (isBinary) 0 else runCatching {
+                    val text = bytes.toString(StandardCharsets.UTF_8)
+                    if (text.isEmpty()) 0 else text.lines().size
+                }.getOrDefault(0)
                 GeneratedWorkspaceFile(
                     relativePath = rel,
                     category = categorizeFile(rel),
                     sizeBytes = bytes.size.toLong(),
-                    lineCount = if (text.isEmpty()) 0 else text.lines().size,
+                    lineCount = lineCount,
                     sha256 = sha256Hex(bytes),
                     verified = true
                 )
@@ -131,6 +160,10 @@ class FactoryWorkspaceManager(
         }
         val rootCanonical = projectDir.canonicalFile
         val files = rootCanonical.walkTopDown()
+            .onEnter { dir ->
+                val relDir = dir.relativeTo(rootCanonical).path.replace('\\', '/')
+                relDir != ".gradle" && relDir != "build" && relDir != "app/build" && !relDir.startsWith(".gradle/")
+            }
             .filter { it.isFile }
             .sortedBy { it.relativeTo(rootCanonical).path }
             .toList()
@@ -143,14 +176,17 @@ class FactoryWorkspaceManager(
             for (file in files) {
                 val rel = file.relativeTo(rootCanonical).path.replace('\\', '/')
                 resolveSafePath(rootCanonical, rel).getOrThrow()
-                val text = file.readText(StandardCharsets.UTF_8)
-                val redacted = ApiKeyManager.redactSecrets(text)
-                if (redacted != text) {
-                    throw SecurityException("Refusing ZIP creation: secret token pattern detected in $rel")
+                val rawBytes = file.readBytes()
+                if (!isBinaryAssetPath(rel)) {
+                    val text = rawBytes.toString(StandardCharsets.UTF_8)
+                    val redacted = ApiKeyManager.redactSecrets(text)
+                    if (redacted != text) {
+                        throw SecurityException("Refusing ZIP creation: secret token pattern detected in $rel")
+                    }
                 }
                 val entry = ZipEntry(rel)
                 zos.putNextEntry(entry)
-                zos.write(text.toByteArray(StandardCharsets.UTF_8))
+                zos.write(rawBytes)
                 zos.closeEntry()
             }
         }
@@ -209,15 +245,30 @@ class FactoryWorkspaceManager(
             foundEntries
         }
 
+        fun isBinaryAssetPath(path: String): Boolean {
+            val lower = path.lowercase()
+            return lower.endsWith(".apk") ||
+                lower.endsWith(".jar") ||
+                lower.endsWith(".png") ||
+                lower.endsWith(".webp") ||
+                lower.endsWith(".jpg") ||
+                lower.endsWith(".jpeg") ||
+                lower.endsWith(".dex") ||
+                lower.endsWith(".so")
+        }
+
         fun categorizeFile(path: String): String {
             val lower = path.lowercase()
             return when {
-                lower.startsWith("tests/") -> "TEST"
+                lower.endsWith(".apk") -> "APK_DELIVERABLE"
+                lower.startsWith("tests/") || lower.contains("/src/test/") -> "TEST"
                 lower.startsWith("docs/") || lower.endsWith(".md") -> "DOCS"
                 lower.endsWith(".html") || lower.endsWith(".css") -> "FRONTEND"
                 lower.endsWith("storage.js") || lower.contains("storage") -> "DATABASE"
                 lower.endsWith(".js") || lower.endsWith(".json") -> "LOGIC"
-                lower.endsWith(".kt") || lower.endsWith(".xml") -> "ANDROID_BLUEPRINT"
+                lower.endsWith(".kt") || lower.endsWith(".kts") || lower.endsWith(".xml") ||
+                    lower.endsWith(".jar") || lower.endsWith(".properties") ||
+                    lower == "gradlew" || lower == "gradlew.bat" -> "ANDROID_NATIVE"
                 else -> "OTHER"
             }
         }

@@ -142,7 +142,8 @@ class AutonomousFactoryWorker(
                     resumeIfPausedOrInterrupted = resumeRequested
                 )
                 when (run.status) {
-                    FactoryRunStatus.COMPLETED -> Result.success()
+                    FactoryRunStatus.COMPLETED,
+                    FactoryRunStatus.BUILD_BLOCKED_TOOLCHAIN -> Result.success()
                     FactoryRunStatus.PAUSED_QUOTA,
                     FactoryRunStatus.INTERRUPTED,
                     FactoryRunStatus.QUEUED -> Result.retry()

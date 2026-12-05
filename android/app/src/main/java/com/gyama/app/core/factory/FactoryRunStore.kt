@@ -120,6 +120,7 @@ class FactoryRunStore(
                 failedRuns = latestByProject.count { it.status == FactoryRunStatus.FAILED },
                 pausedQuotaRuns = latestByProject.count { it.status == FactoryRunStatus.PAUSED_QUOTA },
                 interruptedRuns = latestByProject.count { it.status == FactoryRunStatus.INTERRUPTED },
+                toolchainBlockedRuns = latestByProject.count { it.status == FactoryRunStatus.BUILD_BLOCKED_TOOLCHAIN },
                 passedBuilds = latestByProject.count { it.buildReport?.passed == true },
                 failedBuilds = latestByProject.count { it.buildReport != null && !it.buildReport.passed },
                 passedTestSuites = latestByProject.count { it.testReport?.passed == true },

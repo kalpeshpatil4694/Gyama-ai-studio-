@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -20,7 +20,7 @@ import {
   PLANNED_AGENTS,
   t,
 } from '../data/translations';
-import { getAndroidProjectFiles } from '../utils/androidProjectBundle';
+import { AndroidSourceFile, getAndroidProjectFiles } from '../utils/androidProjectBundle';
 
 function formatTime(ts: number, lang: AppLanguage): string {
   return new Date(ts).toLocaleString(lang === 'mr' ? 'mr-IN' : 'en-US', {
@@ -195,10 +195,21 @@ export function FilesDeliverablesView({
   onDownloadAndroidZip: () => void;
 }) {
   const [activeTab, setActiveTab] = useState<'android' | 'exports'>('android');
-  const androidFiles = useMemo(() => getAndroidProjectFiles(), []);
-  const [selectedPath, setSelectedPath] = useState<string>(
-    androidFiles.find((f) => f.path.endsWith('MainActivity.kt'))?.path ?? androidFiles[0]?.path ?? ''
-  );
+  const [androidFiles, setAndroidFiles] = useState<AndroidSourceFile[]>([]);
+  const [selectedPath, setSelectedPath] = useState<string>('');
+  useEffect(() => {
+    let mounted = true;
+    void getAndroidProjectFiles().then((files) => {
+      if (!mounted) return;
+      setAndroidFiles(files);
+      setSelectedPath((prev) =>
+        prev || files.find((f) => f.path.endsWith('MainActivity.kt'))?.path || files[0]?.path || ''
+      );
+    });
+    return () => {
+      mounted = false;
+    };
+  }, []);
   const [copied, setCopied] = useState(false);
   const [importFeedback, setImportFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);

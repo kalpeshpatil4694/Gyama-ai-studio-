@@ -1251,7 +1251,7 @@ private fun WorkingModelRow(
             )
             eval.ownerAcceptedBy?.let { owner ->
                 Text(
-                    text = "✓ ${AppStrings.get(lang, "ai_owner_accepted_badge")} ($owner)",
+                    text = "✓ $owner",
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
                     color = MaterialTheme.colorScheme.primary

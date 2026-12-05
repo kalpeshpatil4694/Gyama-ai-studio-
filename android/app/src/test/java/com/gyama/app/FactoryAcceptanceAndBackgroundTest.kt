@@ -14,13 +14,22 @@ import com.gyama.app.core.domain.ProjectPriority
 import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.export.BackupExporter
 import com.gyama.app.core.factory.AgentExecutionStatus
+import com.gyama.app.core.factory.AndroidNativeBuildResult
+import com.gyama.app.core.factory.AndroidNativeBuildRunner
+import com.gyama.app.core.factory.AndroidProjectScaffolder
+import com.gyama.app.core.factory.AndroidToolchainStatus
+import com.gyama.app.core.factory.ApkVerificationReport
+import com.gyama.app.core.factory.ApkVerifier
 import com.gyama.app.core.factory.FactoryAgentRole
+import com.gyama.app.core.factory.FactoryDeliveryStageStatus
 import com.gyama.app.core.factory.FactoryProjectRun
 import com.gyama.app.core.factory.FactoryRunStatus
 import com.gyama.app.core.factory.FactoryRunStore
 import com.gyama.app.core.factory.FactoryStage
 import com.gyama.app.core.factory.FactoryWorkspaceManager
 import com.gyama.app.core.factory.FeatureRequirementExtractor
+import com.gyama.app.core.factory.GradleBuildReport
+import com.gyama.app.core.factory.LocalAndroidNativeBuildRunner
 import com.gyama.app.core.factory.PortableWebBuildAndTestEngine
 import com.gyama.app.core.factory.StageStatus
 import com.gyama.app.core.factory.TargetRuntimePlatform
@@ -1416,10 +1425,21 @@ class FactoryAcceptanceAndBackgroundTest {
             )
             val wsManager = FactoryWorkspaceManager(File(tempRoot, "kt_ws"))
             val runStore = FactoryRunStore(File(tempRoot, "kt_runs"))
-            val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
+            val factoryRepo = ProductFactoryRepository(
+                db,
+                aiRepo,
+                BackupExporter(context),
+                wsManager,
+                runStore,
+                androidBuildRunner = verifiedAndroidBuildStub()
+            )
 
             val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
-            assertEquals("Android Kotlin failed: ${run.lastErrorSummary}", FactoryRunStatus.COMPLETED, run.status)
+            assertEquals(
+                "Android Kotlin failed: ${run.lastErrorSummary} | build=${run.buildReport?.diagnostics} | failedTests=${run.testReport?.cases?.filter { !it.passed }} | recovery=${run.recoveryHistory}",
+                FactoryRunStatus.COMPLETED,
+                run.status
+            )
             assertTrue("Build failed: ${run.buildReport?.diagnostics}", run.buildReport!!.passed)
             assertTrue("Test failed: ${run.testReport?.cases?.filter { !it.passed }}", run.testReport!!.passed)
             assertEquals(8, run.testReport!!.passedTests)
@@ -1667,7 +1687,14 @@ class FactoryAcceptanceAndBackgroundTest {
             )
             val wsManager = FactoryWorkspaceManager(File(tempRoot, "kt_custom_pkg_ws"))
             val runStore = FactoryRunStore(File(tempRoot, "kt_custom_pkg_runs"))
-            val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
+            val factoryRepo = ProductFactoryRepository(
+                db,
+                aiRepo,
+                BackupExporter(context),
+                wsManager,
+                runStore,
+                androidBuildRunner = verifiedAndroidBuildStub()
+            )
 
             val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
             assertEquals("Failed: ${run.lastErrorSummary}", FactoryRunStatus.COMPLETED, run.status)
@@ -1805,7 +1832,14 @@ class FactoryAcceptanceAndBackgroundTest {
             )
             val wsManager = FactoryWorkspaceManager(File(tempRoot, "repair_retry_ws"))
             val runStore = FactoryRunStore(File(tempRoot, "repair_retry_runs"))
-            val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
+            val factoryRepo = ProductFactoryRepository(
+                db,
+                aiRepo,
+                BackupExporter(context),
+                wsManager,
+                runStore,
+                androidBuildRunner = verifiedAndroidBuildStub()
+            )
 
             val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
             assertTrue(brokenStorageReturned)
@@ -1887,5 +1921,595 @@ class FactoryAcceptanceAndBackgroundTest {
         } finally {
             db.close()
         }
+    }
+
+    @Test
+    fun staticVerifierRejectsMissingRootGradleAndWrapperFiles() {
+        val wsManager = FactoryWorkspaceManager(File(tempRoot, "static_missing_gradle"))
+        val engine = PortableWebBuildAndTestEngine(wsManager)
+        val projectDir = wsManager.workspaceDirForProject(901L, "CalcMissing")
+        wsManager.writeWorkspaceFile(
+            projectDir,
+            "app/src/main/java/com/generated/app/MainActivity.kt",
+            """
+            package com.generated.app
+            import android.os.Bundle
+            import androidx.activity.ComponentActivity
+            class MainActivity : ComponentActivity()
+            """.trimIndent()
+        )
+        wsManager.writeWorkspaceFile(
+            projectDir,
+            "app/src/main/java/com/generated/app/AppStorage.kt",
+            "package com.generated.app\nobject AppStorage { fun noop() {} }"
+        )
+        wsManager.writeWorkspaceFile(
+            projectDir,
+            "app/src/main/java/com/generated/app/AppLogic.kt",
+            "package com.generated.app\nobject AppLogic { fun add(a: Double, b: Double) = a + b }"
+        )
+        wsManager.writeWorkspaceFile(
+            projectDir,
+            "app/build.gradle.kts",
+            """
+            plugins { id("com.android.application") }
+            android { defaultConfig { applicationId = "com.generated.app" } }
+            """.trimIndent()
+        )
+        wsManager.writeWorkspaceFile(
+            projectDir,
+            "app/src/main/AndroidManifest.xml",
+            """
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+                <application android:label="Calc">
+                    <activity android:name=".MainActivity" />
+                </application>
+            </manifest>
+            """.trimIndent()
+        )
+
+        val report = engine.runBuildVerification(projectDir, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
+        assertFalse("Missing root Gradle & wrapper must fail static verifier", report.passed)
+        val paths = report.diagnostics.map { it.filePath }.toSet()
+        assertTrue(paths.contains("settings.gradle.kts"))
+        assertTrue(paths.contains("build.gradle.kts"))
+        assertTrue(paths.contains("gradle.properties"))
+        assertTrue(paths.contains("gradlew"))
+        assertTrue(paths.contains("gradlew.bat"))
+        assertTrue(paths.contains("gradle/wrapper/gradle-wrapper.properties"))
+        assertTrue(report.diagnostics.any { it.category == "MISSING_NAMESPACE" })
+        assertTrue(report.diagnostics.any { it.category == "MANIFEST_EXPORTED_MISSING" })
+    }
+
+    @Test
+    fun staticVerifierRejectsMissingResourcesInvalidAppIdAndCalculatorTestMismatch() {
+        val wsManager = FactoryWorkspaceManager(File(tempRoot, "static_mismatch_ws"))
+        val engine = PortableWebBuildAndTestEngine(wsManager)
+        val projectDir = wsManager.workspaceDirForProject(902L, "CalcMismatch")
+        val scaffolded = AndroidProjectScaffolder.ensureCompleteAndroidProject(
+            project = ProjectEntity(name = "calculator", description = "calc", requirements = "add subtract"),
+            runId = "run_mismatch",
+            existingTextFiles = mapOf(
+                "app/src/main/java/com/generated/app/MainActivity.kt" to
+                    "package com.generated.app\nimport android.os.Bundle\nimport androidx.activity.ComponentActivity\nclass MainActivity : ComponentActivity()",
+                "app/src/main/java/com/generated/app/AppStorage.kt" to
+                    "package com.generated.app\nobject AppStorage { fun load() = emptyList<String>() }",
+                "app/src/main/java/com/generated/app/AppLogic.kt" to
+                    "package com.generated.app\nobject AppLogic { fun add(a: Double, b: Double) = a + b }",
+                "app/src/test/java/com/generated/app/AppLogicTest.kt" to
+                    "package com.generated.app\nimport org.junit.Test\nclass AppLogicTest { @Test fun t() { val x = Calculator.add(1.0, 2.0) } }"
+            )
+        )
+        scaffolded.textFiles.forEach { (rel, content) -> wsManager.writeWorkspaceFile(projectDir, rel, content) }
+        // Corrupt Manifest icon reference & delete generated themes.xml, plus set invalid applicationId
+        wsManager.writeWorkspaceFile(
+            projectDir,
+            "app/src/main/AndroidManifest.xml",
+            """
+            <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+                <application android:icon="@mipmap/missing_icon" android:theme="@style/Theme.MissingCustom">
+                    <activity android:name=".MainActivity" android:exported="true">
+                        <intent-filter>
+                            <action android:name="android.intent.action.MAIN" />
+                            <category android:name="android.intent.category.LAUNCHER" />
+                        </intent-filter>
+                    </activity>
+                </application>
+            </manifest>
+            """.trimIndent()
+        )
+        wsManager.writeWorkspaceFile(
+            projectDir,
+            "app/build.gradle.kts",
+            """
+            plugins { id("com.android.application") }
+            android {
+                namespace = "com.generated.app"
+                compileSdk = 35
+                defaultConfig { applicationId = "invalid_single_segment" }
+            }
+            """.trimIndent()
+        )
+
+        val report = engine.runBuildVerification(projectDir, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
+        assertFalse(report.passed)
+        assertTrue(report.diagnostics.any { it.category == "MISSING_ANDROID_RESOURCE" })
+        assertTrue(report.diagnostics.any { it.category == "INVALID_APPLICATION_ID" })
+        assertTrue(report.diagnostics.any { it.category == "UNRESOLVED_TEST_SYMBOL" })
+    }
+
+    @Test
+    fun androidNativeToolchainBlockedReturnsHonestBuildBlockedAndNeverMarksCompleted() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val mockHttp = calculatorMockAiHttp()
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(name = "calculator", description = "engineering", requirements = "unit converter")
+            )
+            val wsManager = FactoryWorkspaceManager(File(tempRoot, "blocked_ws"))
+            val runStore = FactoryRunStore(File(tempRoot, "blocked_runs"))
+            val factoryRepo = ProductFactoryRepository(
+                db,
+                aiRepo,
+                BackupExporter(context),
+                wsManager,
+                runStore,
+                androidBuildRunner = blockedToolchainBuildStub()
+            )
+
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
+            assertEquals(FactoryRunStatus.BUILD_BLOCKED_TOOLCHAIN, run.status)
+            assertEquals(FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN, run.deliveryStatus)
+            assertFalse("Toolchain blocked must not claim APK verified", run.apkReport?.verified == true)
+            assertTrue("Source ZIP should still be exported honestly", run.zipDeliverablePath.isNotBlank())
+            val projectAfter = db.projectDao().getProjectById(projectId)!!
+            assertFalse(
+                "Project must NEVER be marked COMPLETED when APK was not compiled",
+                projectAfter.status == ProjectStatus.COMPLETED
+            )
+            exportedFilesToClean += File(run.zipDeliverablePath)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun androidNativeGradleFailureReturnsHonestFailedAndNeverMarksCompleted() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val mockHttp = calculatorMockAiHttp()
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(name = "calculator", description = "engineering", requirements = "unit converter")
+            )
+            val wsManager = FactoryWorkspaceManager(File(tempRoot, "gradle_fail_ws"))
+            val runStore = FactoryRunStore(File(tempRoot, "gradle_fail_runs"))
+            val factoryRepo = ProductFactoryRepository(
+                db,
+                aiRepo,
+                BackupExporter(context),
+                wsManager,
+                runStore,
+                androidBuildRunner = failingGradleBuildStub()
+            )
+
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
+            assertEquals(FactoryRunStatus.FAILED, run.status)
+            assertEquals(FactoryDeliveryStageStatus.BUILD_FAILED, run.deliveryStatus)
+            assertFalse(run.gradleBuildReport?.assemblePassed == true)
+            val projectAfter = db.projectDao().getProjectById(projectId)!!
+            assertFalse(projectAfter.status == ProjectStatus.COMPLETED)
+            if (run.zipDeliverablePath.isNotBlank()) exportedFilesToClean += File(run.zipDeliverablePath)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun apkVerifierRejectsMissingZeroByteStaleCorruptAndMismatchedApks() {
+        val dir = File(tempRoot, "apk_verifier_cases").apply { mkdirs() }
+        val appId = "com.gyama.generated.calculator"
+        val runId = "run_apk_valid_1"
+
+        // 1. Missing file
+        val missing = ApkVerifier.verifyApkFile(File(dir, "missing.apk"), appId, runId)
+        assertFalse(missing.verified)
+
+        // 2. Zero-byte placeholder
+        val emptyApk = File(dir, "empty.apk").apply { writeBytes(ByteArray(0)) }
+        val emptyRes = ApkVerifier.verifyApkFile(emptyApk, appId, runId)
+        assertFalse(emptyRes.verified)
+        assertTrue(emptyRes.failureReason.contains("0 bytes", ignoreCase = true))
+
+        // 3. Corrupt non-ZIP bytes
+        val corruptApk = File(dir, "corrupt.apk").apply { writeText("NOT A VALID ZIP APK") }
+        assertFalse(ApkVerifier.verifyApkFile(corruptApk, appId, runId).verified)
+
+        // 4. Stale APK from previous build timestamp
+        val staleApk = File(dir, "stale.apk")
+        writeSyntheticApkZip(
+            target = staleApk,
+            entries = mapOf(
+                "AndroidManifest.xml" to buildSyntheticAxml(appId, runId, ".MainActivity"),
+                "classes.dex" to byteArrayOf(0x64, 0x65, 0x78, 0x0A),
+                "resources.arsc" to byteArrayOf(0x02, 0x00, 0x0C, 0x00)
+            )
+        )
+        staleApk.setLastModified(System.currentTimeMillis() - 60_000L)
+        val staleRes = ApkVerifier.verifyApkFile(
+            apkFile = staleApk,
+            expectedApplicationId = appId,
+            expectedRunId = runId,
+            minBuildStartMillis = System.currentTimeMillis()
+        )
+        assertFalse(staleRes.verified)
+        assertTrue(staleRes.failureReason.contains("stale", ignoreCase = true))
+
+        // 5. Wrong applicationId inside Manifest
+        val wrongAppApk = File(dir, "wrong_app.apk")
+        writeSyntheticApkZip(
+            target = wrongAppApk,
+            entries = mapOf(
+                "AndroidManifest.xml" to buildSyntheticAxml("com.other.wrong", runId, ".MainActivity"),
+                "classes.dex" to byteArrayOf(0x64, 0x65, 0x78, 0x0A),
+                "resources.arsc" to byteArrayOf(0x02, 0x00, 0x0C, 0x00)
+            )
+        )
+        assertFalse(ApkVerifier.verifyApkFile(wrongAppApk, appId, runId).verified)
+
+        // 6. Wrong runId inside Manifest
+        val wrongRunApk = File(dir, "wrong_run.apk")
+        writeSyntheticApkZip(
+            target = wrongRunApk,
+            entries = mapOf(
+                "AndroidManifest.xml" to buildSyntheticAxml(appId, "run_stale_999", ".MainActivity"),
+                "classes.dex" to byteArrayOf(0x64, 0x65, 0x78, 0x0A),
+                "resources.arsc" to byteArrayOf(0x02, 0x00, 0x0C, 0x00)
+            )
+        )
+        val wrongRunRes = ApkVerifier.verifyApkFile(wrongRunApk, appId, runId)
+        assertFalse(wrongRunRes.verified)
+        assertFalse(wrongRunRes.runIdMatched)
+
+        // 7. Missing classes.dex or resources.arsc
+        val missingDexApk = File(dir, "no_dex.apk")
+        writeSyntheticApkZip(
+            target = missingDexApk,
+            entries = mapOf(
+                "AndroidManifest.xml" to buildSyntheticAxml(appId, runId, ".MainActivity"),
+                "resources.arsc" to byteArrayOf(0x02, 0x00, 0x0C, 0x00)
+            )
+        )
+        assertFalse(ApkVerifier.verifyApkFile(missingDexApk, appId, runId).verified)
+
+        // 8. Authentic valid APK matching all checks
+        val goodApk = File(dir, "app-debug.apk")
+        writeSyntheticApkZip(
+            target = goodApk,
+            entries = mapOf(
+                "AndroidManifest.xml" to buildSyntheticAxml(appId, runId, ".MainActivity"),
+                "classes.dex" to byteArrayOf(0x64, 0x65, 0x78, 0x0A, 0x30, 0x33, 0x35),
+                "resources.arsc" to byteArrayOf(0x02, 0x00, 0x0C, 0x00)
+            )
+        )
+        val goodRes = ApkVerifier.verifyApkFile(goodApk, appId, runId)
+        assertTrue("Expected valid APK verification to pass: ${goodRes.failureReason}", goodRes.verified)
+        assertEquals(appId, goodRes.applicationId)
+        assertTrue(goodRes.runIdMatched)
+        assertEquals(64, goodRes.apkSha256.length)
+        assertTrue(goodRes.apkSizeBytes > 0L)
+    }
+
+    @Test
+    fun androidScaffolderUsesCompilerOptionsMonochromeIconsAndPinnedWrapperChecksum() {
+        val output = AndroidProjectScaffolder.ensureCompleteAndroidProject(
+            project = ProjectEntity(
+                name = "Solar Tracker",
+                description = "Track rooftop panel output",
+                requirements = "Log kWh readings and alert drops"
+            ),
+            runId = "run_solar_42",
+            existingTextFiles = mapOf(
+                "app/src/main/java/MainActivity.kt" to
+                    "import androidx.activity.ComponentActivity\nimport androidx.activity.compose.setContent\nclass MainActivity : ComponentActivity()"
+            )
+        )
+        assertEquals("com.gyama.generated.solar_tracker", output.applicationId)
+        val appGradle = output.textFiles["app/build.gradle.kts"]!!
+        assertFalse("Deprecated kotlinOptions must NOT be generated", appGradle.contains("kotlinOptions"))
+        assertTrue("Expected compilerOptions DSL", appGradle.contains("compilerOptions"))
+        assertTrue("Expected JvmTarget.JVM_17", appGradle.contains("JvmTarget.JVM_17"))
+
+        val rootGradle = output.textFiles["build.gradle.kts"]!!
+        assertTrue(rootGradle.contains(AndroidProjectScaffolder.AGP_VERSION))
+
+        val wrapperProps = output.textFiles["gradle/wrapper/gradle-wrapper.properties"]!!
+        assertTrue(wrapperProps.contains("gradle-8.10.2-bin.zip"))
+        assertTrue(wrapperProps.contains("distributionSha256Sum=${AndroidProjectScaffolder.GRADLE_WRAPPER_SHA256}"))
+
+        assertTrue(output.textFiles.containsKey("app/src/main/res/mipmap-anydpi/ic_launcher.xml"))
+        assertTrue(output.textFiles.containsKey("app/src/main/res/mipmap-anydpi/ic_launcher_round.xml"))
+        assertFalse(output.textFiles.keys.any { it.contains("mipmap-anydpi-v26") })
+        assertTrue(output.textFiles["app/src/main/res/mipmap-anydpi/ic_launcher.xml"]!!.contains("<monochrome"))
+        assertTrue(output.textFiles["app/src/main/res/mipmap-anydpi/ic_launcher_round.xml"]!!.contains("<monochrome"))
+    }
+
+    @Test
+    fun adbDeviceProbeNeverClaimsDeviceTestPassedWithoutOnlineDevice() {
+        val runner = LocalAndroidNativeBuildRunner()
+        val missingAdbApk = File(tempRoot, "no_adb_app.apk").apply { writeText("stub") }
+        val (status, note) = runner.attemptAdbInstallAndLaunch(
+            adbExe = File(tempRoot, "nonexistent_adb.exe").absolutePath,
+            apkFile = missingAdbApk,
+            applicationId = "com.gyama.generated.test",
+            launchActivity = ".MainActivity"
+        )
+        assertEquals(FactoryDeliveryStageStatus.DEVICE_INSTALL_PENDING, status)
+        assertEquals("", note)
+    }
+
+    private fun calculatorMockAiHttp(): AiHttpClient = object : AiHttpClient {
+        override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+            Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+        override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+            val prompt = extractUserPrompt(jsonBody)
+            return when {
+                prompt.contains("Android Jetpack Compose UI") -> Result.success(
+                    aiTextResponse(
+                        """
+                        ===FILE: app/src/main/java/com/gyama/generated/calculator/MainActivity.kt===
+                        package com.gyama.generated.calculator
+                        import android.os.Bundle
+                        import androidx.activity.ComponentActivity
+                        import androidx.activity.compose.setContent
+                        class MainActivity : ComponentActivity() {
+                            override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); setContent {} }
+                        }
+                        ===END_FILE===
+                        ===FILE: app/build.gradle.kts===
+                        plugins { id("com.android.application") }
+                        android { namespace = "com.gyama.generated.calculator" }
+                        ===END_FILE===
+                        """.trimIndent()
+                    )
+                )
+                prompt.contains("AppStorage.kt") -> Result.success(
+                    aiTextResponse(
+                        """
+                        ===FILE: app/src/main/java/com/gyama/generated/calculator/AppStorage.kt===
+                        package com.gyama.generated.calculator
+                        import java.io.File
+                        object AppStorage {
+                            fun save(file: File, line: String) { try { file.writeText(line) } catch (_: Exception) {} }
+                            fun load(file: File): List<String> = try { file.readLines() } catch (_: Exception) { emptyList() }
+                        }
+                        ===END_FILE===
+                        """.trimIndent()
+                    )
+                )
+                prompt.contains("AppLogic.kt") && prompt.contains("AndroidManifest.xml") -> Result.success(
+                    aiTextResponse(
+                        """
+                        ===FILE: app/src/main/java/com/gyama/generated/calculator/AppLogic.kt===
+                        package com.gyama.generated.calculator
+                        object AppLogic {
+                            fun add(a: Double, b: Double): Double = a + b
+                            fun convertMetersToFeet(raw: String): Result<Double> {
+                                val m = raw.trim().toDoubleOrNull() ?: return Result.failure(IllegalArgumentException("Invalid"))
+                                return Result.success(m * 3.28084)
+                            }
+                        }
+                        ===END_FILE===
+                        ===FILE: app/src/main/AndroidManifest.xml===
+                        <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+                            <application android:label="calculator">
+                                <activity android:name=".MainActivity" android:exported="true" />
+                            </application>
+                        </manifest>
+                        ===END_FILE===
+                        """.trimIndent()
+                    )
+                )
+                prompt.contains("AppLogicTest.kt") -> Result.success(
+                    aiTextResponse(
+                        """
+                        ===FILE: app/src/test/java/com/gyama/generated/calculator/AppLogicTest.kt===
+                        package com.gyama.generated.calculator
+                        import org.junit.Assert.assertEquals
+                        import org.junit.Test
+                        class AppLogicTest {
+                            @Test fun testAdd() { assertEquals(5.0, AppLogic.add(2.0, 3.0), 0.001) }
+                        }
+                        ===END_FILE===
+                        """.trimIndent()
+                    )
+                )
+                else -> Result.success(aiTextResponse("Native Android calculator & unit converter specification"))
+            }
+        }
+    }
+
+    private fun verifiedAndroidBuildStub(): AndroidNativeBuildRunner = object : AndroidNativeBuildRunner {
+        override fun detectToolchain(projectDir: File?): AndroidToolchainStatus =
+            AndroidToolchainStatus(available = true, javaHome = "stub-jdk", androidHome = "stub-sdk", gradleExecutable = "gradlew")
+
+        override fun buildAndVerify(
+            projectDir: File,
+            expectedApplicationId: String,
+            expectedRunId: String,
+            skipRealBuildIfBlocked: Boolean
+        ): AndroidNativeBuildResult {
+            val apkOut = File(projectDir, "app/build/outputs/apk/debug/app-debug.apk").apply {
+                parentFile?.mkdirs()
+            }
+            writeSyntheticApkZip(
+                target = apkOut,
+                entries = mapOf(
+                    "AndroidManifest.xml" to buildSyntheticAxml(expectedApplicationId, expectedRunId, ".MainActivity"),
+                    "classes.dex" to byteArrayOf(0x64, 0x65, 0x78, 0x0A, 0x30, 0x33, 0x35),
+                    "resources.arsc" to byteArrayOf(0x02, 0x00, 0x0C, 0x00)
+                )
+            )
+            val verifiedApk = ApkVerifier.verifyApkFile(apkOut, expectedApplicationId, expectedRunId)
+            return AndroidNativeBuildResult(
+                gradleReport = GradleBuildReport(
+                    executed = true,
+                    toolchainAvailable = true,
+                    status = FactoryDeliveryStageStatus.GRADLE_BUILD_PASSED,
+                    assembleCommand = "./gradlew assembleDebug",
+                    testCommand = "./gradlew testDebugUnitTest",
+                    lintCommand = "./gradlew lintDebug",
+                    assemblePassed = true,
+                    testPassed = true,
+                    lintPassed = true,
+                    unitTestTotal = 2,
+                    unitTestPassed = 2,
+                    unitTestFailed = 0,
+                    durationMs = 150L,
+                    summary = "Test-runner double assembleDebug + testDebugUnitTest + lintDebug PASSED"
+                ),
+                apkReport = verifiedApk
+            )
+        }
+    }
+
+    private fun blockedToolchainBuildStub(): AndroidNativeBuildRunner = object : AndroidNativeBuildRunner {
+        override fun detectToolchain(projectDir: File?): AndroidToolchainStatus =
+            AndroidToolchainStatus(
+                available = false,
+                missingComponents = listOf("JDK", "Android SDK"),
+                summary = "Android SDK/JDK unavailable on device"
+            )
+
+        override fun buildAndVerify(
+            projectDir: File,
+            expectedApplicationId: String,
+            expectedRunId: String,
+            skipRealBuildIfBlocked: Boolean
+        ): AndroidNativeBuildResult = AndroidNativeBuildResult(
+            gradleReport = GradleBuildReport(
+                executed = false,
+                toolchainAvailable = false,
+                status = FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN,
+                summary = "BUILD_BLOCKED_TOOLCHAIN: Android SDK/JDK unavailable on device"
+            ),
+            apkReport = ApkVerificationReport(
+                verified = false,
+                status = FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN,
+                runId = expectedRunId,
+                failureReason = "Toolchain missing",
+                summary = "APK build skipped: BUILD_BLOCKED_TOOLCHAIN"
+            )
+        )
+    }
+
+    private fun failingGradleBuildStub(): AndroidNativeBuildRunner = object : AndroidNativeBuildRunner {
+        override fun detectToolchain(projectDir: File?): AndroidToolchainStatus =
+            AndroidToolchainStatus(available = true, javaHome = "stub-jdk", androidHome = "stub-sdk", gradleExecutable = "gradlew")
+
+        override fun buildAndVerify(
+            projectDir: File,
+            expectedApplicationId: String,
+            expectedRunId: String,
+            skipRealBuildIfBlocked: Boolean
+        ): AndroidNativeBuildResult = AndroidNativeBuildResult(
+            gradleReport = GradleBuildReport(
+                executed = true,
+                toolchainAvailable = true,
+                status = FactoryDeliveryStageStatus.BUILD_FAILED,
+                assembleCommand = "./gradlew assembleDebug",
+                assemblePassed = false,
+                summary = "Gradle assembleDebug failed: Unresolved reference"
+            ),
+            apkReport = ApkVerificationReport(
+                verified = false,
+                status = FactoryDeliveryStageStatus.BUILD_FAILED,
+                runId = expectedRunId,
+                failureReason = "assembleDebug failed",
+                summary = "APK verification failed: assembleDebug did not succeed"
+            )
+        )
+    }
+
+    private fun writeSyntheticApkZip(target: File, entries: Map<String, ByteArray>) {
+        target.parentFile?.mkdirs()
+        ZipOutputStream(target.outputStream()).use { zos ->
+            entries.forEach { (name, bytes) ->
+                zos.putNextEntry(ZipEntry(name))
+                zos.write(bytes)
+                zos.closeEntry()
+            }
+        }
+    }
+
+    private fun buildSyntheticAxml(vararg strings: String): ByteArray {
+        val baos = ByteArrayOutputStream()
+        // Minimal AXML header (type 0x0003, headerSize 8) + ResStringPool UTF-8 chunk (type 0x0001)
+        // + synthetic uses-sdk ResXMLTree_attribute entries for minSdkVersion=26 & targetSdkVersion=35
+        val allStrings = strings.toList() + listOf("android.intent.action.MAIN", "android.intent.category.LAUNCHER", "minSdkVersion", "targetSdkVersion")
+        val minIdx = allStrings.indexOf("minSdkVersion")
+        val targetIdx = allStrings.indexOf("targetSdkVersion")
+        val encoded = allStrings.map { s ->
+            val utf8 = s.toByteArray(Charsets.UTF_8)
+            byteArrayOf(utf8.size.coerceAtMost(127).toByte(), utf8.size.coerceAtMost(127).toByte()) + utf8 + byteArrayOf(0)
+        }
+        val poolOffsets = IntArray(encoded.size)
+        var cursor = 0
+        encoded.forEachIndexed { idx, bytes ->
+            poolOffsets[idx] = cursor
+            cursor += bytes.size
+        }
+        val stringsStart = 28 + encoded.size * 4
+        val paddedStringSize = ((cursor + 3) / 4) * 4
+        val poolChunkSize = stringsStart + paddedStringSize
+        val sdkAttrsSize = 40 // two 20-byte ResXMLTree_attribute entries
+        val totalFileSize = 8 + poolChunkSize + sdkAttrsSize
+
+        fun writeIntLE(v: Int) {
+            baos.write(v and 0xFF)
+            baos.write((v ushr 8) and 0xFF)
+            baos.write((v ushr 16) and 0xFF)
+            baos.write((v ushr 24) and 0xFF)
+        }
+        fun writeShortLE(v: Int) {
+            baos.write(v and 0xFF)
+            baos.write((v ushr 8) and 0xFF)
+        }
+
+        // XML file header
+        writeShortLE(0x0003)
+        writeShortLE(0x0008)
+        writeIntLE(totalFileSize)
+        // ResStringPool header (28 bytes)
+        writeShortLE(0x0001)
+        writeShortLE(28)
+        writeIntLE(poolChunkSize)
+        writeIntLE(encoded.size) // stringCount
+        writeIntLE(0) // styleCount
+        writeIntLE(0x00000100) // UTF8_FLAG
+        writeIntLE(stringsStart)
+        writeIntLE(0) // stylesStart
+        poolOffsets.forEach { writeIntLE(it) }
+        encoded.forEach { baos.write(it) }
+        repeat(paddedStringSize - cursor) { baos.write(0) }
+        // Append two 20-byte ResXMLTree_attribute entries (minSdkVersion=26, targetSdkVersion=35)
+        fun writeAttr(nameIdx: Int, intVal: Int) {
+            writeIntLE(-1) // ns
+            writeIntLE(nameIdx) // name index in ResStringPool
+            writeIntLE(-1) // rawValue
+            writeShortLE(8) // typedValue size
+            baos.write(0) // res0
+            baos.write(0x10) // TYPE_INT_DEC
+            writeIntLE(intVal)
+        }
+        writeAttr(minIdx, 26)
+        writeAttr(targetIdx, 35)
+        return baos.toByteArray()
     }
 }

@@ -32,10 +32,10 @@ jobs:
         with:
           packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
 
-      - name: Set up Gradle 8.7 (AGP 8.5.2 compatible)
+      - name: Set up Gradle 8.10.2 (AGP 8.8.2 compatible)
         uses: gradle/actions/setup-gradle@v4
         with:
-          gradle-version: '8.7'
+          gradle-version: '8.10.2'
           gradle-home-cache-cleanup: true
 
       - name: Verify Android project & Gradle runner
@@ -51,7 +51,7 @@ jobs:
             echo "Using verified Gradle Wrapper (./gradlew)"
           else
             echo "GRADLE_CMD=gradle" >> "$GITHUB_ENV"
-            echo "Gradle wrapper script/JAR not present; using Gradle 8.7 provisioned by setup-gradle@v4"
+            echo "Gradle wrapper script/JAR not present; using Gradle 8.10.2 provisioned by setup-gradle@v4"
           fi
           gradle --version
 

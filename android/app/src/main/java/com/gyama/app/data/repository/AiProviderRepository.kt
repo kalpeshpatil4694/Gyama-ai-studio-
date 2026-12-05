@@ -245,6 +245,14 @@ class AiProviderRepository(
 
     fun isSecureStorageAvailable(): Boolean = apiKeyManager.isSecureStorageAvailable()
 
+    private data class ProviderBundleDbSnapshot(
+        val providers: List<AiProviderEntity>,
+        val keys: List<AiApiKeyEntity>,
+        val models: List<AiModelEntity>,
+        val entitlements: List<AiEntitlementEntity>,
+        val usages: List<AiQuotaUsageEntity>
+    )
+
     @OptIn(ExperimentalCoroutinesApi::class)
     fun observeProviderBundles(): Flow<List<AiProviderBundle>> = combine(
         providerDao.observeAllProviders(),
@@ -253,18 +261,19 @@ class AiProviderRepository(
         entitlementDao.observeAllEntitlements(),
         quotaUsageDao.observeAllQuotaUsage()
     ) { providers, keys, models, entitlements, usages ->
-        listOf(providers, keys, models, entitlements, usages)
-    }.transformLatest { tuple ->
-        @Suppress("UNCHECKED_CAST")
-        val providers = tuple[0] as List<AiProviderEntity>
-        @Suppress("UNCHECKED_CAST")
-        val keys = tuple[1] as List<AiApiKeyEntity>
-        @Suppress("UNCHECKED_CAST")
-        val models = tuple[2] as List<AiModelEntity>
-        @Suppress("UNCHECKED_CAST")
-        val entitlements = tuple[3] as List<AiEntitlementEntity>
-        @Suppress("UNCHECKED_CAST")
-        val usages = tuple[4] as List<AiQuotaUsageEntity>
+        ProviderBundleDbSnapshot(
+            providers = providers,
+            keys = keys,
+            models = models,
+            entitlements = entitlements,
+            usages = usages
+        )
+    }.transformLatest { snapshot ->
+        val providers = snapshot.providers
+        val keys = snapshot.keys
+        val models = snapshot.models
+        val entitlements = snapshot.entitlements
+        val usages = snapshot.usages
 
         fun buildBundles(now: Long): List<AiProviderBundle> {
             val storageOk = apiKeyManager.isSecureStorageAvailable()

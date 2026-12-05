@@ -45,6 +45,31 @@ class PortableWebBuildAndTestEngine(
             if (findAndroidRoleFile(allPaths, AndroidFileRole.MANIFEST) == null) {
                 diagnostics += BuildDiagnostic("app/src/main/AndroidManifest.xml", 1, "MISSING_FILE", "Required AndroidManifest.xml is missing from workspace.")
             }
+            for (reqScaffold in listOf(
+                "settings.gradle.kts",
+                "build.gradle.kts",
+                "gradle.properties",
+                "gradlew",
+                "gradlew.bat",
+                "gradle/wrapper/gradle-wrapper.properties",
+                "app/build.gradle.kts"
+            )) {
+                if (!fileMap.containsKey(reqScaffold)) {
+                    diagnostics += BuildDiagnostic(
+                        filePath = reqScaffold,
+                        lineNumber = 1,
+                        category = "MISSING_FILE",
+                        message = "Required Gradle/Android Studio project file '$reqScaffold' is missing."
+                    )
+                }
+            }
+            allPaths.filter {
+                it.endsWith(".html", ignoreCase = true) ||
+                    it.endsWith(".css", ignoreCase = true) ||
+                    it.endsWith(".js", ignoreCase = true)
+            }.forEach { webFile ->
+                diagnostics += BuildDiagnostic(webFile, 1, "DISALLOWED_WEB_FILE", "Web file '$webFile' is disallowed in pure Android Native Kotlin target.")
+            }
         } else {
             for (req in requiredFiles) {
                 if (!fileMap.containsKey(req)) {
@@ -60,6 +85,10 @@ class PortableWebBuildAndTestEngine(
 
         val contents = mutableMapOf<String, String>()
         for (f in files) {
+            val lower = f.relativePath.lowercase()
+            if (lower.endsWith(".jar") || lower.endsWith(".apk") || lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".webp") || lower.endsWith(".so") || lower.endsWith(".dex")) {
+                continue
+            }
             val text = workspaceManager.readWorkspaceFile(projectDir, f.relativePath).getOrElse { ex ->
                 diagnostics += BuildDiagnostic(
                     filePath = f.relativePath,
@@ -144,13 +173,22 @@ class PortableWebBuildAndTestEngine(
             }
         }
 
-        // 6. XML / AndroidManifest verification
+        // 6. XML / AndroidManifest / Vector & AdaptiveIcon verification
+        val validXmlRoots = listOf(
+            "<manifest", "<resources", "<paths", "<vector", "<adaptive-icon",
+            "<shape", "<selector", "<layer-list", "<inset", "<ripple", "<set"
+        )
         contents.filterKeys { it.endsWith(".xml", ignoreCase = true) }.forEach { (path, xml) ->
-            if (!xml.contains("<manifest", ignoreCase = true) && !xml.contains("<resources", ignoreCase = true) && !xml.contains("<paths", ignoreCase = true)) {
-                diagnostics += BuildDiagnostic(path, 1, "XML_STRUCTURE", "Android XML '$path' is missing root element.")
+            if (validXmlRoots.none { xml.contains(it, ignoreCase = true) }) {
+                diagnostics += BuildDiagnostic(path, 1, "XML_STRUCTURE", "Android XML '$path' is missing valid Android root element.")
             } else if (path.endsWith("AndroidManifest.xml", ignoreCase = true) && (!xml.contains("<application", true) || !xml.contains("</manifest>", true))) {
                 diagnostics += BuildDiagnostic(path, 1, "MANIFEST_STRUCTURE", "AndroidManifest.xml must declare <application> and closing </manifest>.")
             }
+        }
+
+        // 6b. Full Android Studio Gradle, Resource & Manifest consistency checks
+        if (targetPlatform == TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN) {
+            diagnostics += inspectAndroidProjectConsistency(contents)
         }
 
         // 7. Python syntax / delimiter static verification
@@ -416,12 +454,14 @@ class PortableWebBuildAndTestEngine(
             else false to build.diagnostics.joinToString(" | ") { "${it.filePath}:${it.lineNumber} ${it.message}" }
         }
         recordCase("T3_COMPOSE_UI_AND_MANIFEST", "Jetpack Compose / Activity UI and Manifest entry verified") {
-            val hasUi = mainKt.contains("setContent") || mainKt.contains("@Composable") || mainKt.contains("ComponentActivity")
+            val hasUi = mainKt.contains("setContent") || mainKt.contains("@Composable") || mainKt.contains("ComponentActivity") || mainKt.contains("AppCompatActivity")
             val hasActivity = manifest.contains("<activity", ignoreCase = true)
+            val hasExported = !hasActivity || manifest.contains("android:exported=\"true\"")
             when {
                 !hasUi -> false to "MainActivity.kt must define ComponentActivity / Compose UI."
                 !hasActivity -> false to "AndroidManifest.xml must declare launcher <activity>."
-                else -> true to "Compose UI entrypoint and AndroidManifest activity verified."
+                !hasExported -> false to "AndroidManifest.xml launcher <activity> must declare android:exported=\"true\"."
+                else -> true to "UI entrypoint and AndroidManifest activity verified."
             }
         }
         recordCase("T4_CORE_HANDLERS_AND_RENDER", "Kotlin domain logic and UI state functions verified") {
@@ -472,8 +512,12 @@ class PortableWebBuildAndTestEngine(
         recordCase("T8_TEST_RUNNER_SUITE", "Android unit test suite AppLogicTest.kt verified") {
             val hasTests = testKt.contains("@Test") &&
                 (testKt.contains("assertEquals") || testKt.contains("assertTrue") || testKt.contains("assertFalse") || testKt.contains("assertNotNull"))
-            if (hasTests) true to "$testPath JUnit assertions verified."
-            else false to "$testPath missing @Test assertions."
+            val unresolved = if (hasTests) findUnresolvedTestSymbols(testKt, listOf(mainKt, logicKt, storageKt, extraKtCombined)) else emptyList()
+            when {
+                !hasTests -> false to "$testPath missing @Test assertions."
+                unresolved.isNotEmpty() -> false to "$testPath references undeclared symbol(s): ${unresolved.joinToString(", ")}."
+                else -> true to "$testPath JUnit assertions and symbol references verified."
+            }
         }
 
         val passedCount = cases.count { it.passed }
@@ -1158,6 +1202,121 @@ class PortableWebBuildAndTestEngine(
         }
 
         return JsInspectionResult(diags, declared, domRefs)
+    }
+
+    private fun inspectAndroidProjectConsistency(contents: Map<String, String>): List<BuildDiagnostic> {
+        val diags = mutableListOf<BuildDiagnostic>()
+        val settingsGradle = contents["settings.gradle.kts"].orEmpty()
+        if (settingsGradle.isNotBlank() && !settingsGradle.contains(":app")) {
+            diags += BuildDiagnostic("settings.gradle.kts", 1, "GRADLE_CONFIG_ERROR", "settings.gradle.kts must include(\":app\").")
+        }
+
+        val rootBuild = contents["build.gradle.kts"].orEmpty()
+        if (rootBuild.isNotBlank() && !rootBuild.contains("com.android.application")) {
+            diags += BuildDiagnostic("build.gradle.kts", 1, "GRADLE_CONFIG_ERROR", "Root build.gradle.kts must declare com.android.application plugin.")
+        }
+
+        val wrapperProps = contents["gradle/wrapper/gradle-wrapper.properties"].orEmpty()
+        if (wrapperProps.isNotBlank() && !wrapperProps.contains("distributionUrl=")) {
+            diags += BuildDiagnostic("gradle/wrapper/gradle-wrapper.properties", 1, "WRAPPER_INVALID", "gradle-wrapper.properties missing distributionUrl.")
+        }
+
+        val appGradle = contents["app/build.gradle.kts"].orEmpty()
+        val mainKt = contents.entries
+            .firstOrNull { it.key.endsWith("MainActivity.kt", ignoreCase = true) && !it.key.contains("/test/", ignoreCase = true) }
+            ?.value
+            .orEmpty()
+
+        if (appGradle.isNotBlank()) {
+            val namespaceMatch = Regex("""\bnamespace\s*=\s*["']([^"']+)["']""").find(appGradle)
+            if (namespaceMatch == null) {
+                diags += BuildDiagnostic("app/build.gradle.kts", 1, "MISSING_NAMESPACE", "app/build.gradle.kts must declare namespace = \"...\".")
+            }
+            val appIdMatch = Regex("""\bapplicationId\s*=\s*["']([^"']+)["']""").find(appGradle)
+            val appId = appIdMatch?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (appId.isBlank() || !AndroidProjectScaffolder.isValidApplicationId(appId)) {
+                diags += BuildDiagnostic("app/build.gradle.kts", 1, "INVALID_APPLICATION_ID", "Invalid or missing applicationId '$appId' in app/build.gradle.kts.")
+            }
+            if (appGradle.contains("proguard-rules.pro") && !contents.containsKey("app/proguard-rules.pro")) {
+                diags += BuildDiagnostic("app/proguard-rules.pro", 1, "MISSING_FILE", "Referenced app/proguard-rules.pro is missing from workspace.")
+            }
+            val usesComposeInCode = mainKt.contains("androidx.compose") || mainKt.contains("@Composable")
+            if (usesComposeInCode && (!appGradle.contains("compose = true") || !appGradle.contains("androidx.compose"))) {
+                diags += BuildDiagnostic("app/build.gradle.kts", 1, "COMPOSE_CONFIG_MISMATCH", "MainActivity uses Jetpack Compose, but app/build.gradle.kts lacks compose = true or Compose dependencies.")
+            }
+            if (mainKt.contains("AppCompatActivity") && !appGradle.contains("androidx.appcompat")) {
+                diags += BuildDiagnostic("app/build.gradle.kts", 1, "DEPENDENCY_MISMATCH", "MainActivity uses AppCompatActivity, but androidx.appcompat dependency is missing.")
+            }
+        }
+
+        val manifest = contents["app/src/main/AndroidManifest.xml"].orEmpty()
+        if (manifest.isNotBlank()) {
+            if (manifest.contains("<activity", ignoreCase = true) && !manifest.contains("android:exported=\"true\"")) {
+                diags += BuildDiagnostic("app/src/main/AndroidManifest.xml", 1, "MANIFEST_EXPORTED_MISSING", "Launcher <activity> in AndroidManifest.xml must declare android:exported=\"true\".")
+            }
+            // Verify referenced @mipmap/*, @drawable/*, @string/*, @style/* exist in res/
+            Regex("""@(mipmap|drawable|string|style)/([A-Za-z0-9_.]+)""").findAll(manifest).forEach { m ->
+                val kind = m.groupValues[1]
+                val name = m.groupValues[2]
+                val exists = when (kind) {
+                    "mipmap" -> contents.keys.any { it.contains("app/src/main/res/mipmap") && it.substringAfterLast('/').substringBefore('.') == name }
+                    "drawable" -> contents.keys.any { it.contains("app/src/main/res/drawable") && it.substringAfterLast('/').substringBefore('.') == name }
+                    "string" -> contents.entries.any { (p, txt) ->
+                        p.contains("app/src/main/res/values") && txt.contains("""name="$name"""")
+                    }
+                    "style" -> name.startsWith("Theme.AppCompat") || contents.entries.any { (p, txt) ->
+                        p.contains("app/src/main/res/values") && txt.contains("""name="$name"""")
+                    }
+                    else -> true
+                }
+                if (!exists) {
+                    diags += BuildDiagnostic(
+                        filePath = "app/src/main/AndroidManifest.xml",
+                        lineNumber = 1,
+                        category = "MISSING_ANDROID_RESOURCE",
+                        message = "AndroidManifest.xml references @$kind/$name which does not exist in app/src/main/res/."
+                    )
+                }
+            }
+        }
+
+        // Check production vs test Kotlin class/object references
+        val testKt = contents.entries
+            .firstOrNull { it.key.endsWith(".kt", ignoreCase = true) && (it.key.contains("/test/", true) || it.key.endsWith("Test.kt", true)) }
+        if (testKt != null) {
+            val prodKt = contents.filterKeys { it.endsWith(".kt", true) && !it.contains("/test/", true) && !it.endsWith("Test.kt", true) }.values.toList()
+            val unresolved = findUnresolvedTestSymbols(testKt.value, prodKt)
+            for (sym in unresolved) {
+                diags += BuildDiagnostic(
+                    filePath = testKt.key,
+                    lineNumber = 1,
+                    category = "UNRESOLVED_TEST_SYMBOL",
+                    message = "Unit test '${testKt.key}' references undeclared type '$sym' not found in production Kotlin sources."
+                )
+            }
+        }
+        return diags
+    }
+
+    private fun findUnresolvedTestSymbols(testKt: String, prodSources: List<String>): List<String> {
+        val prodCombined = prodSources.joinToString("\n")
+        val declaredTypes = Regex("""\b(?:object|class|enum\s+class|sealed\s+class|interface)\s+([A-Za-z_][A-Za-z0-9_]*)""")
+            .findAll(prodCombined)
+            .map { it.groupValues[1] }
+            .toSet()
+        val stdlibAndTestTypes = setOf(
+            "Assert", "Test", "Result", "System", "Math", "Double", "Float", "Int", "Long",
+            "String", "Boolean", "Char", "List", "MutableList", "Map", "Set", "File", "Arrays",
+            "Collections", "JSONObject", "JSONArray", "IllegalArgumentException", "Exception",
+            "RuntimeException", "Regex", "StringBuilder", "Thread"
+        )
+        val referenced = Regex("""\b([A-Z][A-Za-z0-9_]*)\.[a-z_][A-Za-z0-9_]*\s*\(""")
+            .findAll(testKt)
+            .map { it.groupValues[1] }
+            .distinct()
+            .filter { it !in stdlibAndTestTypes && it !in declaredTypes }
+            .toList()
+        return referenced
     }
 
     private enum class AndroidFileRole {

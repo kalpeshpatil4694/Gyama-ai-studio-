@@ -10,9 +10,15 @@ import com.gyama.app.core.export.BackupExporter
 import com.gyama.app.core.factory.AgentExecutionRecord
 import com.gyama.app.core.factory.AgentExecutionStatus
 import com.gyama.app.core.factory.AgentRoleRegistry
+import com.gyama.app.core.factory.AndroidNativeBuildRunner
+import com.gyama.app.core.factory.AndroidProjectScaffolder
+import com.gyama.app.core.factory.ApkVerificationReport
+import com.gyama.app.core.factory.BuildDiagnostic
 import com.gyama.app.core.factory.FactoryAgentRole
+import com.gyama.app.core.factory.FactoryBuildReport
 import com.gyama.app.core.factory.FactoryCodeRepairEngine
 import com.gyama.app.core.factory.FactoryDashboardSummary
+import com.gyama.app.core.factory.FactoryDeliveryStageStatus
 import com.gyama.app.core.factory.FactoryProjectRun
 import com.gyama.app.core.factory.FactoryRunStatus
 import com.gyama.app.core.factory.FactoryRunStore
@@ -20,6 +26,8 @@ import com.gyama.app.core.factory.FactoryStage
 import com.gyama.app.core.factory.FactoryStageRecord
 import com.gyama.app.core.factory.FactoryWorkspaceManager
 import com.gyama.app.core.factory.FeatureRequirementExtractor
+import com.gyama.app.core.factory.GradleBuildReport
+import com.gyama.app.core.factory.LocalAndroidNativeBuildRunner
 import com.gyama.app.core.factory.PortableWebBuildAndTestEngine
 import com.gyama.app.core.factory.RecoveryAttemptRecord
 import com.gyama.app.core.factory.StageStatus
@@ -59,7 +67,9 @@ class ProductFactoryRepository(
     private val workspaceManager: FactoryWorkspaceManager,
     private val runStore: FactoryRunStore,
     private val buildAndTestEngine: PortableWebBuildAndTestEngine = PortableWebBuildAndTestEngine(workspaceManager),
-    private val repairEngine: FactoryCodeRepairEngine = FactoryCodeRepairEngine(workspaceManager)
+    private val repairEngine: FactoryCodeRepairEngine = FactoryCodeRepairEngine(workspaceManager),
+    private val androidBuildRunner: AndroidNativeBuildRunner = LocalAndroidNativeBuildRunner(),
+    private val assetLoader: ((String) -> ByteArray?)? = null
 ) {
     private val projectDao = database.projectDao()
     private val taskDao = database.taskDao()
@@ -251,6 +261,8 @@ class ProductFactoryRepository(
                 .map { "${it.errorCategory}: ${it.failureReason}" }
         } else listOf()
         var generatedFilesInMemory = mapOf<String, String>()
+        var generatedBinaryFilesInMemory = mapOf<String, ByteArray>()
+        var resolvedAndroidApplicationId = AndroidProjectScaffolder.computeApplicationId(project.name)
         val targetPlatform = run.targetPlatform
         val plannedFilePaths = targetPlatform.plannedFilePaths
 
@@ -851,11 +863,13 @@ class ProductFactoryRepository(
                                             (it.contains("/test/", ignoreCase = true) || it.substringAfterLast('/').endsWith("Test.kt", ignoreCase = true))
                                     }
                                     if (!hasTestKt) {
+                                        val ktApiContract = AndroidProjectScaffolder.extractKotlinPublicApiSummary(accumulatedFiles)
                                         val ktQaPrompt = """
                                             You are GYAMA's QA & Test Engineering Team.
                                             Generate JUnit 4 unit tests in `app/src/test/java/com/generated/app/AppLogicTest.kt` for "${project.name}" ($reqContext).
+                                            ${if (ktApiContract.isNotBlank()) "MUST call ONLY real public types/functions actually declared in production Kotlin files below:\n$ktApiContract\n" else ""}
                                             ===FILE: app/src/test/java/com/generated/app/AppLogicTest.kt===
-                                            <complete @Test JUnit class in package com.generated.app>
+                                            <complete @Test JUnit class calling real production functions above>
                                             ===END_FILE===
                                         """.trimIndent()
                                         val qaRes = runStructuredTeamCall(
@@ -866,6 +880,27 @@ class ProductFactoryRepository(
                                         ).getOrElse { return run }
                                         lastProviderLabel = qaRes.first
                                         if (qaRes.second.isNotEmpty()) persistAndCheckpoint(qaRes.second)
+                                    }
+                                    // Scaffold complete root Gradle project, wrapper, resources, themes & normalized package
+                                    val scaffold = AndroidProjectScaffolder.ensureCompleteAndroidProject(
+                                        project = project,
+                                        runId = run.runId,
+                                        existingTextFiles = accumulatedFiles,
+                                        assetLoader = assetLoader
+                                    )
+                                    accumulatedFiles.clear()
+                                    accumulatedFiles.putAll(scaffold.textFiles)
+                                    generatedBinaryFilesInMemory = scaffold.binaryFiles
+                                    resolvedAndroidApplicationId = scaffold.applicationId
+                                    persistAndCheckpoint(accumulatedFiles)
+                                    for ((binPath, binBytes) in generatedBinaryFilesInMemory) {
+                                        workspaceManager.writeWorkspaceBytes(workspaceDir, binPath, binBytes)
+                                    }
+                                    updateRun {
+                                        it.copy(
+                                            deliveryStatus = FactoryDeliveryStageStatus.SOURCE_GENERATED,
+                                            artifacts = workspaceManager.listWorkspaceFiles(workspaceDir)
+                                        )
                                     }
                                 }
                                 TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> {
@@ -1199,6 +1234,9 @@ class ProductFactoryRepository(
                                     return run
                                 }
                             }
+                            for ((binPath, binBytes) in generatedBinaryFilesInMemory) {
+                                workspaceManager.writeWorkspaceBytes(workspaceDir, binPath, binBytes)
+                            }
                         }
                         val inventory = workspaceManager.listWorkspaceFiles(workspaceDir)
                         updateRun { it.copy(artifacts = inventory) }
@@ -1214,20 +1252,13 @@ class ProductFactoryRepository(
                     }
 
                     FactoryStage.BUILD_AND_EXECUTION -> {
-                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.BACKEND_AGENT, inputSummary = "Running real disk-backed build verification")
-                        val buildReport = buildAndTestEngine.runBuildVerification(workspaceDir, run.targetPlatform)
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.BACKEND_AGENT, inputSummary = "Running static build & native toolchain verification")
+                        var buildReport = buildAndTestEngine.runBuildVerification(workspaceDir, run.targetPlatform)
                         updateRun { it.copy(buildReport = buildReport) }
-                        executionLogs += "BUILD: ${buildReport.summary} | Toolchain: ${buildReport.nativeToolchainStatus}"
-                        if (buildReport.passed) {
-                            markStage(
-                                stage,
-                                StageStatus.COMPLETED,
-                                FactoryAgentRole.BACKEND_AGENT,
-                                outputSummary = buildReport.summary
-                            )
-                            stageIdx++
-                        } else {
+                        executionLogs += "STATIC_BUILD: ${buildReport.summary}"
+                        if (!buildReport.passed) {
                             val firstDiag = buildReport.diagnostics.firstOrNull()?.let { "${it.filePath}:${it.lineNumber} ${it.message}" } ?: buildReport.summary
+                            updateRun { it.copy(deliveryStatus = FactoryDeliveryStageStatus.BUILD_FAILED) }
                             markStage(
                                 stage,
                                 StageStatus.FAILED,
@@ -1240,8 +1271,51 @@ class ProductFactoryRepository(
                                 FactoryAgentRole.QA_AGENT,
                                 outputSummary = "Deferred until build errors are repaired."
                             )
-                            // Route cleanly to ERROR_DETECTION (Stage 12)
                             stageIdx = FactoryStage.ERROR_DETECTION.order - 1
+                        } else if (run.targetPlatform == TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN) {
+                            updateRun { it.copy(deliveryStatus = FactoryDeliveryStageStatus.STATIC_VERIFICATION_PASSED) }
+                            markStage(stage, StageStatus.RUNNING, FactoryAgentRole.BACKEND_AGENT, inputSummary = "Static checks passed; checking Android SDK / Gradle toolchain & building APK")
+                            updateRun { it.copy(deliveryStatus = FactoryDeliveryStageStatus.GRADLE_BUILD_RUNNING) }
+                            val nativeOutcome = runAndroidNativeBuildPhase(
+                                project = project,
+                                workspaceDir = workspaceDir,
+                                runId = run.runId,
+                                staticBuildReport = buildReport,
+                                fallbackApplicationId = resolvedAndroidApplicationId,
+                                executionLogs = executionLogs
+                            )
+                            buildReport = nativeOutcome.updatedBuildReport
+                            updateRun {
+                                it.copy(
+                                    buildReport = nativeOutcome.updatedBuildReport,
+                                    gradleBuildReport = nativeOutcome.gradleReport,
+                                    apkReport = nativeOutcome.apkReport,
+                                    deliveryStatus = nativeOutcome.deliveryStatus,
+                                    artifacts = if (nativeOutcome.apkCopied) workspaceManager.listWorkspaceFiles(workspaceDir) else it.artifacts
+                                )
+                            }
+                            if (nativeOutcome.passedOrBlocked) {
+                                markStage(stage, StageStatus.COMPLETED, FactoryAgentRole.BACKEND_AGENT, outputSummary = nativeOutcome.stageSummary)
+                                stageIdx++
+                            } else {
+                                markStage(stage, StageStatus.FAILED, FactoryAgentRole.BACKEND_AGENT, errorDetail = nativeOutcome.errorDetail)
+                                markStage(
+                                    FactoryStage.AUTOMATED_TESTING,
+                                    StageStatus.SKIPPED,
+                                    FactoryAgentRole.QA_AGENT,
+                                    outputSummary = "Deferred until Gradle build errors are repaired."
+                                )
+                                stageIdx = FactoryStage.ERROR_DETECTION.order - 1
+                            }
+                        } else {
+                            updateRun { it.copy(deliveryStatus = FactoryDeliveryStageStatus.STATIC_VERIFICATION_PASSED) }
+                            markStage(
+                                stage,
+                                StageStatus.COMPLETED,
+                                FactoryAgentRole.BACKEND_AGENT,
+                                outputSummary = buildReport.summary
+                            )
+                            stageIdx++
                         }
                     }
 
@@ -1385,7 +1459,47 @@ class ProductFactoryRepository(
 
                     FactoryStage.RETESTING -> {
                         markStage(stage, StageStatus.RUNNING, FactoryAgentRole.QA_AGENT, inputSummary = "Re-verifying build and full test suite after bug fix")
-                        val newBuild = buildAndTestEngine.runBuildVerification(workspaceDir, run.targetPlatform)
+                        var newBuild = buildAndTestEngine.runBuildVerification(workspaceDir, run.targetPlatform)
+                        var retestGradle = run.gradleBuildReport
+                        var retestApk = run.apkReport
+                        if (newBuild.passed && run.targetPlatform == TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN) {
+                            val expectedAppId = extractApplicationIdFromWorkspace(workspaceDir) ?: resolvedAndroidApplicationId
+                            val nativeRes = androidBuildRunner.buildAndVerify(
+                                projectDir = workspaceDir,
+                                expectedApplicationId = expectedAppId,
+                                expectedRunId = run.runId
+                            )
+                            retestGradle = nativeRes.gradleReport
+                            retestApk = nativeRes.apkReport
+                            when (nativeRes.gradleReport.status) {
+                                FactoryDeliveryStageStatus.GRADLE_BUILD_PASSED -> {
+                                    val builtApkFile = File(nativeRes.apkReport.apkPath)
+                                    if (nativeRes.apkReport.verified && builtApkFile.isFile) {
+                                        val apkSlug = project.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { "app" }
+                                        val workspaceApkRel = "apk/${apkSlug}-debug.apk"
+                                        workspaceManager.writeWorkspaceBytes(workspaceDir, workspaceApkRel, builtApkFile.readBytes())
+                                        retestApk = nativeRes.apkReport.copy(
+                                            apkFileName = "${apkSlug}-debug.apk",
+                                            apkPath = File(workspaceDir, workspaceApkRel).absolutePath
+                                        )
+                                    }
+                                    newBuild = newBuild.copy(nativeToolchainStatus = nativeRes.gradleReport.summary)
+                                }
+                                FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN -> {
+                                    newBuild = newBuild.copy(nativeToolchainStatus = nativeRes.gradleReport.summary)
+                                }
+                                else -> {
+                                    newBuild = newBuild.copy(
+                                        passed = false,
+                                        nativeToolchainStatus = nativeRes.gradleReport.summary,
+                                        diagnostics = (newBuild.diagnostics + nativeRes.diagnostics).ifEmpty {
+                                            listOf(BuildDiagnostic("app/build.gradle.kts", 1, "GRADLE_BUILD_FAILED", nativeRes.gradleReport.summary))
+                                        },
+                                        summary = nativeRes.gradleReport.summary
+                                    )
+                                }
+                            }
+                        }
                         val newTests = if (newBuild.passed) {
                             buildAndTestEngine.runAutomatedTests(
                                 projectDir = workspaceDir,
@@ -1408,8 +1522,17 @@ class ProductFactoryRepository(
                         updateRun {
                             it.copy(
                                 buildReport = newBuild,
+                                gradleBuildReport = retestGradle,
+                                apkReport = retestApk,
+                                deliveryStatus = when {
+                                    retestApk?.verified == true -> retestApk.status
+                                    retestGradle?.status == FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN -> FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN
+                                    overallOk -> FactoryDeliveryStageStatus.STATIC_VERIFICATION_PASSED
+                                    else -> FactoryDeliveryStageStatus.BUILD_FAILED
+                                },
                                 testReport = newTests ?: it.testReport,
-                                recoveryHistory = updatedHistory
+                                recoveryHistory = updatedHistory,
+                                artifacts = workspaceManager.listWorkspaceFiles(workspaceDir)
                             )
                         }
 
@@ -1507,100 +1630,50 @@ class ProductFactoryRepository(
 
                     FactoryStage.ZIP_AND_DOCUMENTATION_DELIVERY -> {
                         markStage(stage, StageStatus.RUNNING, FactoryAgentRole.EXECUTIVE_AI, inputSummary = "Creating verified secret-free ZIP archive")
-                        val zipBytes = workspaceManager.createVerifiedZipBytes(workspaceDir).getOrElse { ex ->
-                            val ts = System.currentTimeMillis()
-                            val msg = ApiKeyManager.redactSecrets(ex.message ?: "ZIP creation blocked by security verification.")
-                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.EXECUTIVE_AI, errorDetail = msg)
-                            updateRun {
-                                it.copy(
-                                    status = FactoryRunStatus.FAILED,
-                                    completedAtMillis = ts,
-                                    lastErrorSummary = msg
-                                )
-                            }
-                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, ts)
-                            return run
-                        }
-                        val requiredZipEntries = resolveRequiredDeliveryZipEntries(run.targetPlatform, workspaceDir)
-                        val safeSlug = project.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { "project_${project.id}" }
-                        val exportRes = runCatching {
-                            exporter.exportZipBytes(
-                                desiredFileName = "${safeSlug}_${project.id}_product.zip",
-                                zipBytes = zipBytes,
-                                requiredEntries = requiredZipEntries
-                            )
-                        }.getOrElse { ex ->
-                            val ts = System.currentTimeMillis()
-                            val msg = ApiKeyManager.redactSecrets(ex.message ?: "ZIP export failed.")
-                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.EXECUTIVE_AI, errorDetail = msg)
-                            updateRun {
-                                it.copy(
-                                    status = FactoryRunStatus.FAILED,
-                                    completedAtMillis = ts,
-                                    lastErrorSummary = msg
-                                )
-                            }
-                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, ts)
-                            return run
-                        }
-
-                        val physicalZipFile = File(exportRes.absolutePath)
-                        workspaceManager.validatePhysicalZipFile(physicalZipFile, requiredZipEntries).getOrElse { ex ->
-                            val ts = System.currentTimeMillis()
-                            val msg = ApiKeyManager.redactSecrets(ex.message ?: "Physical ZIP verification failed.")
-                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.EXECUTIVE_AI, errorDetail = msg)
-                            updateRun {
-                                it.copy(
-                                    status = FactoryRunStatus.FAILED,
-                                    completedAtMillis = ts,
-                                    lastErrorSummary = msg
-                                )
-                            }
-                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, ts)
-                            return run
-                        }
-
-                        val verifiedSizeBytes = physicalZipFile.length()
-                        val deliverableId = deliverableDao.insert(
-                            DeliverableFileEntity(
-                                projectId = project.id,
-                                fileName = exportRes.fileName,
-                                filePath = physicalZipFile.absolutePath,
-                                format = "ZIP",
-                                sizeBytes = verifiedSizeBytes
-                            )
+                        val deliveryOutcome = executeStage17ZipDelivery(
+                            project = project,
+                            workspaceDir = workspaceDir,
+                            currentRun = run
                         )
-                        advanceRoomTasks(project.id, listOf("[EXECUTIVE]"), TaskStatus.DONE)
-                        val completedAt = System.currentTimeMillis()
-                        projectDao.updateProjectStatusOnly(project.id, ProjectStatus.COMPLETED, completedAt)
-
+                        if (!deliveryOutcome.success) {
+                            markStage(stage, StageStatus.FAILED, FactoryAgentRole.EXECUTIVE_AI, errorDetail = deliveryOutcome.errorMessage)
+                            updateRun {
+                                it.copy(
+                                    status = FactoryRunStatus.FAILED,
+                                    completedAtMillis = deliveryOutcome.timestampMillis,
+                                    lastErrorSummary = deliveryOutcome.errorMessage
+                                )
+                            }
+                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, deliveryOutcome.timestampMillis)
+                            return run
+                        }
+                        if (!deliveryOutcome.isToolchainBlocked) {
+                            advanceRoomTasks(project.id, listOf("[EXECUTIVE]"), TaskStatus.DONE)
+                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.COMPLETED, deliveryOutcome.timestampMillis)
+                        } else {
+                            projectDao.updateProjectStatusOnly(project.id, ProjectStatus.IN_PROGRESS, deliveryOutcome.timestampMillis)
+                        }
                         markStage(
                             stage,
                             StageStatus.COMPLETED,
                             FactoryAgentRole.EXECUTIVE_AI,
-                            outputSummary = "Delivered ${exportRes.fileName} ($verifiedSizeBytes B, deliverable #$deliverableId).",
-                            artifactPaths = listOf(exportRes.fileName)
+                            outputSummary = deliveryOutcome.stageSummary,
+                            artifactPaths = listOf(deliveryOutcome.zipFileName)
                         )
                         updateRun {
                             it.copy(
-                                status = FactoryRunStatus.COMPLETED,
-                                completedAtMillis = completedAt,
-                                totalDurationMs = (completedAt - it.startedAtMillis).coerceAtLeast(1L),
-                                zipFileName = exportRes.fileName,
-                                zipDeliverablePath = physicalZipFile.absolutePath,
-                                zipSizeBytes = verifiedSizeBytes,
-                                zipSavedToDownloads = exportRes.savedToDownloads
+                                status = deliveryOutcome.finalRunStatus,
+                                deliveryStatus = deliveryOutcome.finalDeliveryStatus,
+                                completedAtMillis = deliveryOutcome.timestampMillis,
+                                totalDurationMs = (deliveryOutcome.timestampMillis - it.startedAtMillis).coerceAtLeast(1L),
+                                lastErrorSummary = if (deliveryOutcome.isToolchainBlocked) deliveryOutcome.toolchainBlockedErrorSummary else "",
+                                zipFileName = deliveryOutcome.zipFileName,
+                                zipDeliverablePath = deliveryOutcome.zipAbsolutePath,
+                                zipSizeBytes = deliveryOutcome.zipSizeBytes,
+                                zipSavedToDownloads = deliveryOutcome.savedToDownloads
                             )
                         }
-                        notificationDao.insert(
-                            NotificationEntity(
-                                titleEn = "Product Delivered (ZIP Ready)",
-                                titleMr = "उत्पादन तयार झाले (ZIP पॅकेज उपलब्ध)",
-                                messageEn = "\"${project.name}\" passed build, tests & security checks and saved ${exportRes.fileName}.",
-                                messageMr = "\"${project.name}\" बिल्ड, चाचण्या व सुरक्षा तपासणी पूर्ण करून ${exportRes.fileName} तयार झाले आहे.",
-                                createdAt = completedAt
-                            )
-                        )
+                        notificationDao.insert(deliveryOutcome.notification!!)
                         stageIdx++
                     }
                 }
@@ -1735,9 +1808,20 @@ class ProductFactoryRepository(
         return merged.toList()
     }
 
+    private fun extractApplicationIdFromWorkspace(workspaceDir: File): String? {
+        val appGradle = workspaceManager.readWorkspaceFile(workspaceDir, "app/build.gradle.kts").getOrNull().orEmpty()
+        return Regex("""\bapplicationId\s*=\s*["']([^"']+)["']""")
+            .find(appGradle)
+            ?.groupValues
+            ?.getOrNull(1)
+            ?.trim()
+            ?.takeIf { AndroidProjectScaffolder.isValidApplicationId(it) }
+    }
+
     private fun resolveRequiredDeliveryZipEntries(
         targetPlatform: TargetRuntimePlatform,
-        workspaceDir: File
+        workspaceDir: File,
+        apkReport: ApkVerificationReport? = null
     ): Set<String> {
         if (targetPlatform != TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN) {
             return targetPlatform.requiredDeliveryZipEntries
@@ -1756,15 +1840,36 @@ class ProductFactoryRepository(
         } ?: "app/src/main/java/com/generated/app/AppLogic.kt"
         val manifestEntry = paths.firstOrNull { it.endsWith("AndroidManifest.xml", ignoreCase = true) }
             ?: "app/src/main/AndroidManifest.xml"
-        return setOf(
+        val required = linkedSetOf(
+            "settings.gradle.kts",
+            "build.gradle.kts",
+            "gradle.properties",
+            "gradlew",
+            "gradlew.bat",
+            "gradle/wrapper/gradle-wrapper.properties",
+            "app/build.gradle.kts",
+            "app/proguard-rules.pro",
+            manifestEntry,
+            "app/src/main/res/values/strings.xml",
+            "app/src/main/res/values/themes.xml",
+            "app/src/main/res/drawable/ic_launcher_background.xml",
+            "app/src/main/res/drawable/ic_launcher_foreground.xml",
+            "app/src/main/res/mipmap-anydpi/ic_launcher.xml",
+            "app/src/main/res/mipmap-anydpi/ic_launcher_round.xml",
             mainEntry,
             storageEntry,
             logicEntry,
-            manifestEntry,
             "docs/README.md",
             "docs/USER_GUIDE.md",
-            "docs/BUILD_TEST_REPORT.md"
+            "docs/ARCHITECTURE.md",
+            "docs/BUILD_TEST_REPORT.md",
+            "docs/APK_METADATA.json"
         )
+        if (apkReport?.verified == true && apkReport.apkFileName.isNotBlank()) {
+            val apkEntry = paths.firstOrNull { it.endsWith("/${apkReport.apkFileName}") || it == apkReport.apkFileName }
+            if (apkEntry != null) required += apkEntry
+        }
+        return required
     }
 
     private fun extractFeatureKeywords(project: ProjectEntity): List<String> =
@@ -1844,9 +1949,14 @@ class ProductFactoryRepository(
             appendLine("1. Extract the delivered `.zip` package.")
             when (run.targetPlatform) {
                 TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> {
-                    appendLine("2. Open the extracted folder in Android Studio or run `./gradlew assembleDebug` with Android SDK configured.")
-                    appendLine("3. Run unit tests in `app/src/test/java/com/generated/app/AppLogicTest.kt`.")
-                    appendLine("4. No web HTML/JS files were generated for this native Kotlin target.")
+                    if (run.apkReport?.verified == true) {
+                        appendLine("2. Install the verified APK `apk/${run.apkReport.apkFileName}` on an Android 8.0+ (API 26+) device (`adb install apk/${run.apkReport.apkFileName}`).")
+                    } else {
+                        appendLine("2. Native APK compilation was blocked in this environment (`${run.gradleBuildReport?.status?.name ?: "BUILD_BLOCKED_TOOLCHAIN"}`). Open the extracted root folder in Android Studio or run `./gradlew assembleDebug` / `gradlew.bat assembleDebug` with JDK 17 + Android SDK configured to produce the APK.")
+                    }
+                    appendLine("3. Run unit tests locally with `./gradlew testDebugUnitTest` and Android lint with `./gradlew lintDebug`.")
+                    appendLine("4. Check `docs/APK_METADATA.json` and `docs/BUILD_TEST_REPORT.md` for SHA-256 checksums and exact stage statuses.")
+                    appendLine("5. Zero web HTML/JS files were generated for this native Android Kotlin project.")
                 }
                 TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> {
                     appendLine("2. Run `python main.py` in Python 3.9+.")
@@ -1866,15 +1976,35 @@ class ProductFactoryRepository(
         val reportDoc = buildString {
             appendLine("# Build, Test & Security Verification Report — ${project.name}")
             appendLine()
-            appendLine("## Build Verification")
-            appendLine("- **Passed:** ${run.buildReport?.passed ?: false}")
+            appendLine("## 1. Source Generation & Static Verification")
+            appendLine("- **Static Passed:** ${run.buildReport?.passed ?: false}")
             appendLine("- **Files Checked:** ${run.buildReport?.filesChecked ?: 0}")
             appendLine("- **Summary:** ${run.buildReport?.summary ?: "N/A"}")
-            appendLine("- **Toolchain Honesty Note:** ${run.buildReport?.nativeToolchainStatus ?: "N/A"}")
+            appendLine("- **Toolchain Notice:** ${run.buildReport?.nativeToolchainStatus ?: "N/A"}")
             appendLine()
-            appendLine("## Automated Tests (${run.testReport?.passedTests ?: 0}/${run.testReport?.totalTests ?: 0})")
+            appendLine("## 2. Automated Checks & Tests (${run.testReport?.passedTests ?: 0}/${run.testReport?.totalTests ?: 0})")
             run.testReport?.cases?.forEach { c ->
                 appendLine("- [${if (c.passed) "PASS" else "FAIL"}] `${c.testId}` — ${c.name}: ${c.detail}")
+            }
+            if (run.targetPlatform == TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN) {
+                val g = run.gradleBuildReport
+                val apk = run.apkReport
+                appendLine()
+                appendLine("## 3. Real Gradle Native Build")
+                appendLine("- **Status:** ${g?.status?.name ?: FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN.name}")
+                appendLine("- **Toolchain Available:** ${g?.toolchainAvailable ?: false}")
+                appendLine("- **Commands:** assemble=${g?.assemblePassed ?: false}, test=${g?.testPassed ?: false} (${g?.unitTestPassed ?: 0}/${g?.unitTestTotal ?: 0}), lint=${g?.lintPassed ?: false} (errors=${g?.lintErrorCount ?: 0}, warnings=${g?.lintWarningCount ?: 0})")
+                appendLine("- **Summary:** ${g?.summary ?: "Toolchain unavailable in runtime environment."}")
+                appendLine()
+                appendLine("## 4. APK Binary Verification & Device Installation")
+                appendLine("- **APK Status:** ${apk?.status?.name ?: FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN.name}")
+                appendLine("- **APK File:** ${apk?.apkFileName?.ifBlank { "NONE (NOT GENERATED)" } ?: "NONE (NOT GENERATED)"}")
+                appendLine("- **APK Size (Bytes):** ${apk?.apkSizeBytes ?: 0L}")
+                appendLine("- **APK SHA-256:** ${apk?.apkSha256?.ifBlank { "N/A" } ?: "N/A"}")
+                appendLine("- **Application ID:** ${apk?.applicationId?.ifBlank { "N/A" } ?: "N/A"}")
+                appendLine("- **Launch Activity:** ${apk?.launchActivity?.ifBlank { "N/A" } ?: "N/A"}")
+                appendLine("- **SDK Levels:** minSdk=${apk?.minSdk ?: 0}, targetSdk=${apk?.targetSdk ?: 0}")
+                appendLine("- **Device Install & Launch:** ${apk?.deviceInstallStatus?.name ?: FactoryDeliveryStageStatus.DEVICE_INSTALL_PENDING.name}")
             }
             appendLine()
             appendLine("## Security & Quality Scan")
@@ -1892,7 +2022,254 @@ class ProductFactoryRepository(
         workspaceManager.writeWorkspaceFile(workspaceDir, "docs/BUILD_TEST_REPORT.md", reportDoc)
             .onSuccess { written += it.relativePath }
 
+        if (run.targetPlatform == TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN) {
+            val apk = run.apkReport
+            val grad = run.gradleBuildReport
+            val metadataJson = JSONObject().apply {
+                put("projectName", project.name)
+                put("runId", run.runId)
+                put("deliveryStatus", (run.deliveryStatus ?: grad?.status ?: FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN).name)
+                put("staticVerificationPassed", run.buildReport?.passed ?: false)
+                put("gradleBuildExecuted", grad?.executed ?: false)
+                put("gradleBuildStatus", (grad?.status ?: FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN).name)
+                put("apkVerified", apk?.verified ?: false)
+                put("apkFileName", apk?.apkFileName.orEmpty())
+                put("apkSizeBytes", apk?.apkSizeBytes ?: 0L)
+                put("apkSha256", apk?.apkSha256.orEmpty())
+                put("applicationId", apk?.applicationId ?: (extractApplicationIdFromWorkspace(workspaceDir) ?: ""))
+                put("launchActivity", apk?.launchActivity.orEmpty())
+                put("minSdk", apk?.minSdk ?: 0)
+                put("targetSdk", apk?.targetSdk ?: 0)
+                put("runIdMatched", apk?.runIdMatched ?: false)
+                put("deviceInstallStatus", (apk?.deviceInstallStatus ?: FactoryDeliveryStageStatus.DEVICE_INSTALL_PENDING).name)
+                put("failureReason", apk?.failureReason.orEmpty())
+            }.toString(2)
+            workspaceManager.writeWorkspaceFile(workspaceDir, "docs/APK_METADATA.json", metadataJson)
+                .onSuccess { written += it.relativePath }
+        }
+
         return written
+    }
+
+    private data class AndroidNativeBuildPhaseOutcome(
+        val updatedBuildReport: FactoryBuildReport,
+        val gradleReport: GradleBuildReport,
+        val apkReport: ApkVerificationReport,
+        val deliveryStatus: FactoryDeliveryStageStatus,
+        val passedOrBlocked: Boolean,
+        val apkCopied: Boolean,
+        val stageSummary: String,
+        val errorDetail: String = ""
+    )
+
+    private data class Stage17DeliveryOutcome(
+        val success: Boolean,
+        val timestampMillis: Long,
+        val errorMessage: String = "",
+        val isToolchainBlocked: Boolean = false,
+        val finalRunStatus: FactoryRunStatus = FactoryRunStatus.FAILED,
+        val finalDeliveryStatus: FactoryDeliveryStageStatus = FactoryDeliveryStageStatus.BUILD_FAILED,
+        val stageSummary: String = "",
+        val toolchainBlockedErrorSummary: String = "",
+        val zipFileName: String = "",
+        val zipAbsolutePath: String = "",
+        val zipSizeBytes: Long = 0L,
+        val savedToDownloads: Boolean = false,
+        val notification: NotificationEntity? = null
+    )
+
+    private fun runAndroidNativeBuildPhase(
+        project: ProjectEntity,
+        workspaceDir: File,
+        runId: String,
+        staticBuildReport: FactoryBuildReport,
+        fallbackApplicationId: String,
+        executionLogs: MutableList<String>
+    ): AndroidNativeBuildPhaseOutcome {
+        val expectedAppId = extractApplicationIdFromWorkspace(workspaceDir) ?: fallbackApplicationId
+        val nativeBuild = androidBuildRunner.buildAndVerify(
+            projectDir = workspaceDir,
+            expectedApplicationId = expectedAppId,
+            expectedRunId = runId
+        )
+        executionLogs += "GRADLE: ${nativeBuild.gradleReport.summary}"
+        executionLogs += "APK: ${nativeBuild.apkReport.summary}"
+
+        return when (nativeBuild.gradleReport.status) {
+            FactoryDeliveryStageStatus.GRADLE_BUILD_PASSED -> {
+                var finalApkReport = nativeBuild.apkReport
+                var apkCopied = false
+                val builtApkFile = File(nativeBuild.apkReport.apkPath)
+                if (nativeBuild.apkReport.verified && builtApkFile.isFile) {
+                    val apkSlug = project.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { "app" }
+                    val workspaceApkRel = "apk/${apkSlug}-debug.apk"
+                    workspaceManager.writeWorkspaceBytes(workspaceDir, workspaceApkRel, builtApkFile.readBytes())
+                    finalApkReport = nativeBuild.apkReport.copy(
+                        apkFileName = "${apkSlug}-debug.apk",
+                        apkPath = File(workspaceDir, workspaceApkRel).absolutePath
+                    )
+                    apkCopied = true
+                }
+                val updated = staticBuildReport.copy(
+                    passed = true,
+                    nativeToolchainStatus = nativeBuild.gradleReport.summary,
+                    summary = "${staticBuildReport.summary} ${finalApkReport.summary}"
+                )
+                AndroidNativeBuildPhaseOutcome(
+                    updatedBuildReport = updated,
+                    gradleReport = nativeBuild.gradleReport,
+                    apkReport = finalApkReport,
+                    deliveryStatus = finalApkReport.status,
+                    passedOrBlocked = true,
+                    apkCopied = apkCopied,
+                    stageSummary = "${nativeBuild.gradleReport.summary} ${finalApkReport.summary}"
+                )
+            }
+            FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN -> {
+                val updated = staticBuildReport.copy(
+                    passed = true,
+                    nativeToolchainStatus = nativeBuild.gradleReport.summary
+                )
+                AndroidNativeBuildPhaseOutcome(
+                    updatedBuildReport = updated,
+                    gradleReport = nativeBuild.gradleReport,
+                    apkReport = nativeBuild.apkReport,
+                    deliveryStatus = FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN,
+                    passedOrBlocked = true,
+                    apkCopied = false,
+                    stageSummary = "Static checks passed; ${nativeBuild.gradleReport.summary}"
+                )
+            }
+            else -> {
+                val failedReport = staticBuildReport.copy(
+                    passed = false,
+                    nativeToolchainStatus = nativeBuild.gradleReport.summary,
+                    diagnostics = (staticBuildReport.diagnostics + nativeBuild.diagnostics).ifEmpty {
+                        listOf(
+                            BuildDiagnostic(
+                                filePath = "app/build.gradle.kts",
+                                lineNumber = 1,
+                                category = "GRADLE_BUILD_FAILED",
+                                message = nativeBuild.apkReport.failureReason.ifBlank { nativeBuild.gradleReport.summary }
+                            )
+                        )
+                    },
+                    summary = nativeBuild.gradleReport.summary
+                )
+                val firstDiag = failedReport.diagnostics.firstOrNull()?.let { "${it.filePath}:${it.lineNumber} ${it.message}" }
+                    ?: nativeBuild.gradleReport.summary
+                AndroidNativeBuildPhaseOutcome(
+                    updatedBuildReport = failedReport,
+                    gradleReport = nativeBuild.gradleReport,
+                    apkReport = nativeBuild.apkReport,
+                    deliveryStatus = FactoryDeliveryStageStatus.BUILD_FAILED,
+                    passedOrBlocked = false,
+                    apkCopied = false,
+                    stageSummary = nativeBuild.gradleReport.summary,
+                    errorDetail = firstDiag
+                )
+            }
+        }
+    }
+
+    private suspend fun executeStage17ZipDelivery(
+        project: ProjectEntity,
+        workspaceDir: File,
+        currentRun: FactoryProjectRun
+    ): Stage17DeliveryOutcome {
+        val zipBytes = workspaceManager.createVerifiedZipBytes(workspaceDir).getOrElse { ex ->
+            return Stage17DeliveryOutcome(
+                success = false,
+                timestampMillis = System.currentTimeMillis(),
+                errorMessage = ApiKeyManager.redactSecrets(ex.message ?: "ZIP creation blocked by security verification.")
+            )
+        }
+        val requiredZipEntries = resolveRequiredDeliveryZipEntries(
+            targetPlatform = currentRun.targetPlatform,
+            workspaceDir = workspaceDir,
+            apkReport = currentRun.apkReport
+        )
+        val safeSlug = project.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { "project_${project.id}" }
+        val exportRes = runCatching {
+            exporter.exportZipBytes(
+                desiredFileName = "${safeSlug}_${project.id}_product.zip",
+                zipBytes = zipBytes,
+                requiredEntries = requiredZipEntries
+            )
+        }.getOrElse { ex ->
+            return Stage17DeliveryOutcome(
+                success = false,
+                timestampMillis = System.currentTimeMillis(),
+                errorMessage = ApiKeyManager.redactSecrets(ex.message ?: "ZIP export failed.")
+            )
+        }
+        val physicalZipFile = File(exportRes.absolutePath)
+        workspaceManager.validatePhysicalZipFile(physicalZipFile, requiredZipEntries).getOrElse { ex ->
+            return Stage17DeliveryOutcome(
+                success = false,
+                timestampMillis = System.currentTimeMillis(),
+                errorMessage = ApiKeyManager.redactSecrets(ex.message ?: "Physical ZIP verification failed.")
+            )
+        }
+        val verifiedSizeBytes = physicalZipFile.length()
+        val deliverableId = deliverableDao.insert(
+            DeliverableFileEntity(
+                projectId = project.id,
+                fileName = exportRes.fileName,
+                filePath = physicalZipFile.absolutePath,
+                format = "ZIP",
+                sizeBytes = verifiedSizeBytes
+            )
+        )
+        val isAndroidNative = currentRun.targetPlatform == TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN
+        val androidHasVerifiedApk = !isAndroidNative || (currentRun.apkReport?.verified == true)
+        val isToolchainBlocked = isAndroidNative && !androidHasVerifiedApk
+        val completedAt = System.currentTimeMillis()
+        val finalRunStatus = if (isToolchainBlocked) FactoryRunStatus.BUILD_BLOCKED_TOOLCHAIN else FactoryRunStatus.COMPLETED
+        val finalDeliveryStatus = when {
+            isToolchainBlocked -> FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN
+            isAndroidNative && currentRun.apkReport?.deviceInstallStatus == FactoryDeliveryStageStatus.DEVICE_TEST_PASSED ->
+                FactoryDeliveryStageStatus.DELIVERY_COMPLETE
+            isAndroidNative -> FactoryDeliveryStageStatus.APK_VERIFIED
+            else -> FactoryDeliveryStageStatus.DELIVERY_COMPLETE
+        }
+        val latestApkReport = currentRun.apkReport
+        val stageSummary = if (isToolchainBlocked) {
+            "Source package delivered: ${exportRes.fileName} ($verifiedSizeBytes B, deliverable #$deliverableId); APK build blocked (${currentRun.gradleBuildReport?.summary ?: "toolchain unavailable"})."
+        } else if (isAndroidNative && latestApkReport != null) {
+            "Delivered ${exportRes.fileName} ($verifiedSizeBytes B, deliverable #$deliverableId) + verified APK ${latestApkReport.apkFileName} (${latestApkReport.apkSizeBytes} B)."
+        } else {
+            "Delivered ${exportRes.fileName} ($verifiedSizeBytes B, deliverable #$deliverableId)."
+        }
+        val notification = NotificationEntity(
+            titleEn = if (isToolchainBlocked) "Android Source Delivered (APK Blocked — Toolchain Unavailable)" else "Product Delivered (ZIP Ready)",
+            titleMr = if (isToolchainBlocked) "Android सोर्स ZIP तयार (APK साठी SDK आवश्यक)" else "उत्पादन तयार झाले (ZIP पॅकेज उपलब्ध)",
+            messageEn = if (isToolchainBlocked) {
+                "\"${project.name}\" passed static checks and saved ${exportRes.fileName}. APK build is marked BUILD_BLOCKED_TOOLCHAIN (open in Android Studio or desktop Gradle)."
+            } else {
+                "\"${project.name}\" passed build, tests & security checks and saved ${exportRes.fileName}."
+            },
+            messageMr = if (isToolchainBlocked) {
+                "\"${project.name}\" चे सोर्स पॅकेज ${exportRes.fileName} तयार आहे; डिव्हाइसवर Android SDK नसल्याने APK बिल्ड प्रलंबित आहे."
+            } else {
+                "\"${project.name}\" बिल्ड, चाचण्या व सुरक्षा तपासणी पूर्ण करून ${exportRes.fileName} तयार झाले आहे."
+            },
+            createdAt = completedAt
+        )
+        return Stage17DeliveryOutcome(
+            success = true,
+            timestampMillis = completedAt,
+            isToolchainBlocked = isToolchainBlocked,
+            finalRunStatus = finalRunStatus,
+            finalDeliveryStatus = finalDeliveryStatus,
+            stageSummary = stageSummary,
+            toolchainBlockedErrorSummary = currentRun.gradleBuildReport?.summary ?: "BUILD_BLOCKED_TOOLCHAIN: Source ZIP ready; APK requires Android SDK/JDK toolchain.",
+            zipFileName = exportRes.fileName,
+            zipAbsolutePath = physicalZipFile.absolutePath,
+            zipSizeBytes = verifiedSizeBytes,
+            savedToDownloads = exportRes.savedToDownloads,
+            notification = notification
+        )
     }
 
     companion object {

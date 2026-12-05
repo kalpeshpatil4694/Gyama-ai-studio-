@@ -22,11 +22,25 @@ enum class TargetRuntimePlatform {
     val plannedFilePaths: List<String>
         get() = when (this) {
             ANDROID_NATIVE_KOTLIN -> listOf(
-                "app/src/main/java/com/generated/app/MainActivity.kt",
+                "settings.gradle.kts",
+                "build.gradle.kts",
+                "gradle.properties",
+                "gradlew",
+                "gradlew.bat",
+                "gradle/wrapper/gradle-wrapper.properties",
+                "gradle/wrapper/gradle-wrapper.jar",
+                "app/proguard-rules.pro",
                 "app/build.gradle.kts",
+                "app/src/main/AndroidManifest.xml",
+                "app/src/main/res/values/strings.xml",
+                "app/src/main/res/values/themes.xml",
+                "app/src/main/res/drawable/ic_launcher_background.xml",
+                "app/src/main/res/drawable/ic_launcher_foreground.xml",
+                "app/src/main/res/mipmap-anydpi/ic_launcher.xml",
+                "app/src/main/res/mipmap-anydpi/ic_launcher_round.xml",
+                "app/src/main/java/com/generated/app/MainActivity.kt",
                 "app/src/main/java/com/generated/app/AppStorage.kt",
                 "app/src/main/java/com/generated/app/AppLogic.kt",
-                "app/src/main/AndroidManifest.xml",
                 "app/src/test/java/com/generated/app/AppLogicTest.kt"
             )
             PYTHON_CLI_DESKTOP -> listOf(
@@ -50,10 +64,21 @@ enum class TargetRuntimePlatform {
     val requiredBuildFiles: List<String>
         get() = when (this) {
             ANDROID_NATIVE_KOTLIN -> listOf(
+                "settings.gradle.kts",
+                "build.gradle.kts",
+                "gradle.properties",
+                "gradlew",
+                "gradlew.bat",
+                "gradle/wrapper/gradle-wrapper.properties",
+                "app/build.gradle.kts",
+                "app/src/main/AndroidManifest.xml",
+                "app/src/main/res/values/strings.xml",
+                "app/src/main/res/values/themes.xml",
+                "app/src/main/res/mipmap-anydpi/ic_launcher.xml",
+                "app/src/main/res/mipmap-anydpi/ic_launcher_round.xml",
                 "app/src/main/java/com/generated/app/MainActivity.kt",
                 "app/src/main/java/com/generated/app/AppStorage.kt",
-                "app/src/main/java/com/generated/app/AppLogic.kt",
-                "app/src/main/AndroidManifest.xml"
+                "app/src/main/java/com/generated/app/AppLogic.kt"
             )
             PYTHON_CLI_DESKTOP -> listOf("main.py", "storage.py", "app_logic.py")
             PORTABLE_WEB_APP,
@@ -217,9 +242,61 @@ enum class FactoryRunStatus {
     PAUSED_QUOTA,
     INTERRUPTED,
     COMPLETED,
+    BUILD_BLOCKED_TOOLCHAIN,
     FAILED,
     CANCELLED
 }
+
+enum class FactoryDeliveryStageStatus {
+    SOURCE_GENERATED,
+    STATIC_VERIFICATION_PASSED,
+    GRADLE_BUILD_RUNNING,
+    GRADLE_BUILD_PASSED,
+    APK_VERIFIED,
+    DEVICE_INSTALL_PENDING,
+    DEVICE_TEST_PASSED,
+    BUILD_BLOCKED_TOOLCHAIN,
+    BUILD_FAILED,
+    DELIVERY_COMPLETE
+}
+
+data class GradleBuildReport(
+    val executed: Boolean = false,
+    val toolchainAvailable: Boolean = false,
+    val status: FactoryDeliveryStageStatus = FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN,
+    val assembleCommand: String = "",
+    val testCommand: String = "",
+    val lintCommand: String = "",
+    val assemblePassed: Boolean = false,
+    val testPassed: Boolean = false,
+    val lintPassed: Boolean = false,
+    val unitTestTotal: Int = 0,
+    val unitTestPassed: Int = 0,
+    val unitTestFailed: Int = 0,
+    val lintErrorCount: Int = 0,
+    val lintWarningCount: Int = 0,
+    val durationMs: Long = 0L,
+    val summary: String = "",
+    val outputExcerpt: String = ""
+)
+
+data class ApkVerificationReport(
+    val verified: Boolean = false,
+    val status: FactoryDeliveryStageStatus = FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN,
+    val apkFileName: String = "",
+    val apkPath: String = "",
+    val apkSizeBytes: Long = 0L,
+    val apkSha256: String = "",
+    val applicationId: String = "",
+    val launchActivity: String = "",
+    val minSdk: Int = 0,
+    val targetSdk: Int = 0,
+    val runId: String = "",
+    val runIdMatched: Boolean = false,
+    val deviceInstallStatus: FactoryDeliveryStageStatus = FactoryDeliveryStageStatus.DEVICE_INSTALL_PENDING,
+    val failureReason: String = "",
+    val summary: String = ""
+)
 
 enum class AgentExecutionStatus {
     IDLE,
@@ -350,6 +427,9 @@ data class FactoryProjectRun(
     val buildReport: FactoryBuildReport? = null,
     val testReport: FactoryTestReport? = null,
     val securityReport: FactorySecurityReport? = null,
+    val gradleBuildReport: GradleBuildReport? = null,
+    val apkReport: ApkVerificationReport? = null,
+    val deliveryStatus: FactoryDeliveryStageStatus? = null,
     val recoveryHistory: List<RecoveryAttemptRecord> = emptyList(),
     val zipFileName: String = "",
     val zipDeliverablePath: String = "",
@@ -372,6 +452,7 @@ data class FactoryDashboardSummary(
     val failedRuns: Int = 0,
     val pausedQuotaRuns: Int = 0,
     val interruptedRuns: Int = 0,
+    val toolchainBlockedRuns: Int = 0,
     val passedBuilds: Int = 0,
     val failedBuilds: Int = 0,
     val passedTestSuites: Int = 0,
@@ -413,6 +494,49 @@ object FactoryJsonCodec {
         put("zipDeliverablePath", run.zipDeliverablePath)
         put("zipSizeBytes", run.zipSizeBytes)
         put("zipSavedToDownloads", run.zipSavedToDownloads)
+        run.deliveryStatus?.let { put("deliveryStatus", it.name) }
+
+        run.gradleBuildReport?.let { g ->
+            put("gradleBuildReport", JSONObject().apply {
+                put("executed", g.executed)
+                put("toolchainAvailable", g.toolchainAvailable)
+                put("status", g.status.name)
+                put("assembleCommand", g.assembleCommand)
+                put("testCommand", g.testCommand)
+                put("lintCommand", g.lintCommand)
+                put("assemblePassed", g.assemblePassed)
+                put("testPassed", g.testPassed)
+                put("lintPassed", g.lintPassed)
+                put("unitTestTotal", g.unitTestTotal)
+                put("unitTestPassed", g.unitTestPassed)
+                put("unitTestFailed", g.unitTestFailed)
+                put("lintErrorCount", g.lintErrorCount)
+                put("lintWarningCount", g.lintWarningCount)
+                put("durationMs", g.durationMs)
+                put("summary", g.summary)
+                put("outputExcerpt", g.outputExcerpt)
+            })
+        }
+
+        run.apkReport?.let { apk ->
+            put("apkReport", JSONObject().apply {
+                put("verified", apk.verified)
+                put("status", apk.status.name)
+                put("apkFileName", apk.apkFileName)
+                put("apkPath", apk.apkPath)
+                put("apkSizeBytes", apk.apkSizeBytes)
+                put("apkSha256", apk.apkSha256)
+                put("applicationId", apk.applicationId)
+                put("launchActivity", apk.launchActivity)
+                put("minSdk", apk.minSdk)
+                put("targetSdk", apk.targetSdk)
+                put("runId", apk.runId)
+                put("runIdMatched", apk.runIdMatched)
+                put("deviceInstallStatus", apk.deviceInstallStatus.name)
+                put("failureReason", apk.failureReason)
+                put("summary", apk.summary)
+            })
+        }
 
         put("stages", JSONArray().apply {
             run.stages.forEach { s ->
@@ -683,6 +807,55 @@ object FactoryJsonCodec {
             )
         }
 
+        val gradleBuildReport = obj.optJSONObject("gradleBuildReport")?.let { g ->
+            GradleBuildReport(
+                executed = g.optBoolean("executed", false),
+                toolchainAvailable = g.optBoolean("toolchainAvailable", false),
+                status = runCatching { FactoryDeliveryStageStatus.valueOf(g.optString("status")) }
+                    .getOrDefault(FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN),
+                assembleCommand = g.optString("assembleCommand"),
+                testCommand = g.optString("testCommand"),
+                lintCommand = g.optString("lintCommand"),
+                assemblePassed = g.optBoolean("assemblePassed", false),
+                testPassed = g.optBoolean("testPassed", false),
+                lintPassed = g.optBoolean("lintPassed", false),
+                unitTestTotal = g.optInt("unitTestTotal", 0),
+                unitTestPassed = g.optInt("unitTestPassed", 0),
+                unitTestFailed = g.optInt("unitTestFailed", 0),
+                lintErrorCount = g.optInt("lintErrorCount", 0),
+                lintWarningCount = g.optInt("lintWarningCount", 0),
+                durationMs = g.optLong("durationMs", 0L),
+                summary = g.optString("summary"),
+                outputExcerpt = g.optString("outputExcerpt")
+            )
+        }
+
+        val apkReport = obj.optJSONObject("apkReport")?.let { apk ->
+            ApkVerificationReport(
+                verified = apk.optBoolean("verified", false),
+                status = runCatching { FactoryDeliveryStageStatus.valueOf(apk.optString("status")) }
+                    .getOrDefault(FactoryDeliveryStageStatus.BUILD_BLOCKED_TOOLCHAIN),
+                apkFileName = apk.optString("apkFileName"),
+                apkPath = apk.optString("apkPath"),
+                apkSizeBytes = apk.optLong("apkSizeBytes", 0L),
+                apkSha256 = apk.optString("apkSha256"),
+                applicationId = apk.optString("applicationId"),
+                launchActivity = apk.optString("launchActivity"),
+                minSdk = apk.optInt("minSdk", 0),
+                targetSdk = apk.optInt("targetSdk", 0),
+                runId = apk.optString("runId"),
+                runIdMatched = apk.optBoolean("runIdMatched", false),
+                deviceInstallStatus = runCatching { FactoryDeliveryStageStatus.valueOf(apk.optString("deviceInstallStatus")) }
+                    .getOrDefault(FactoryDeliveryStageStatus.DEVICE_INSTALL_PENDING),
+                failureReason = apk.optString("failureReason"),
+                summary = apk.optString("summary")
+            )
+        }
+
+        val deliveryStatus = if (obj.has("deliveryStatus")) {
+            runCatching { FactoryDeliveryStageStatus.valueOf(obj.optString("deliveryStatus")) }.getOrNull()
+        } else null
+
         FactoryProjectRun(
             runId = obj.optString("runId"),
             projectId = obj.optLong("projectId"),
@@ -711,6 +884,9 @@ object FactoryJsonCodec {
             buildReport = buildReport,
             testReport = testReport,
             securityReport = securityReport,
+            gradleBuildReport = gradleBuildReport,
+            apkReport = apkReport,
+            deliveryStatus = deliveryStatus,
             recoveryHistory = recoveries,
             zipFileName = obj.optString("zipFileName"),
             zipDeliverablePath = obj.optString("zipDeliverablePath"),
