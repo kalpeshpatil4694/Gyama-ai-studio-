@@ -1639,98 +1639,111 @@ class UniversalAiIntelligenceTest {
         val store = PersistentMemorySecretStore()
         val keyManager = ApiKeyManager(store)
 
-        val db1 = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
-            .allowMainThreadQueries()
-            .build()
-
         try {
-            assertEquals(4, db1.openHelper.readableDatabase.version)
-            val repo1 = AiProviderRepository(db1, keyManager)
-            repo1.seedBuiltInCatalogIfNeeded()
+            val db1 = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
+                .allowMainThreadQueries()
+                .build()
+            val key = try {
+                // Create the current schema, remove only the four v5-added tables, and downgrade SQLite user_version to 4
+                val sqliteDb = db1.openHelper.writableDatabase
+                sqliteDb.execSQL("DROP TABLE IF EXISTS `founder_approvals`")
+                sqliteDb.execSQL("DROP TABLE IF EXISTS `resource_registers`")
+                sqliteDb.execSQL("DROP TABLE IF EXISTS `project_memories`")
+                sqliteDb.execSQL("DROP TABLE IF EXISTS `self_audit_reports`")
+                sqliteDb.execSQL("PRAGMA user_version = 4")
+                assertEquals(4, db1.openHelper.readableDatabase.version)
 
-            // Pre-existing user Projects & Tasks
-            val projectId = db1.projectDao().insertProject(
-                ProjectEntity(
-                    name = "GYAMA Mobile App",
-                    description = "Keep existing data safe",
-                    requirements = "Zero data loss",
-                    status = ProjectStatus.IN_PROGRESS,
-                    priority = ProjectPriority.HIGH
-                )
-            )
-            db1.taskDao().insertTask(
-                TaskEntity(
-                    projectId = projectId,
-                    title = "Verify upgrade retention",
-                    notes = "Preserve v4 rows",
-                    status = TaskStatus.DONE
-                )
-            )
+                val repo1 = AiProviderRepository(db1, keyManager)
+                repo1.seedBuiltInCatalogIfNeeded()
 
-            // Pre-existing Key, Usage, Chat History, Operational Knowledge, Discovered Model, and Unused Seeded Row
-            val key = repo1.addApiKey("groq", "Retained Key", "gsk_retained_secret_1234", autoVerify = false).getOrThrow()
-            db1.aiQuotaUsageDao().upsertUsage(
-                AiQuotaUsageEntity(
-                    providerId = "groq",
-                    keyId = key.id,
-                    modelId = "kept-discovered-model",
-                    periodKey = "2026-12-03",
-                    taskType = AiTaskType.GENERAL_CHAT,
-                    requestCount = 7,
-                    promptTokens = 140,
-                    completionTokens = 60,
-                    totalTokens = 200
+                // Pre-existing user Projects & Tasks
+                val projectId = db1.projectDao().insertProject(
+                    ProjectEntity(
+                        name = "GYAMA Mobile App",
+                        description = "Keep existing data safe",
+                        requirements = "Zero data loss",
+                        status = ProjectStatus.IN_PROGRESS,
+                        priority = ProjectPriority.HIGH
+                    )
                 )
-            )
-            db1.aiChatDao().insertMessage(
-                AiChatMessageEntity(
-                    role = "USER",
-                    content = "Retain this history",
-                    providerId = "groq",
-                    providerName = "Groq",
-                    modelId = "kept-discovered-model",
-                    taskType = AiTaskType.GENERAL_CHAT,
-                    totalTokens = 20
+                db1.taskDao().insertTask(
+                    TaskEntity(
+                        projectId = projectId,
+                        title = "Verify upgrade retention",
+                        notes = "Preserve v4 rows",
+                        status = TaskStatus.DONE
+                    )
                 )
-            )
-            db1.operationalKnowledgeDao().insert(
-                OperationalKnowledgeEntity(
-                    providerId = "groq",
-                    providerName = "Groq",
-                    modelId = "kept-discovered-model",
-                    taskType = AiTaskType.GENERAL_CHAT,
-                    succeeded = true,
-                    summary = "Retained knowledge record",
-                    isUserVerified = true
-                )
-            )
-            db1.aiModelDao().insertModelIfAbsent(
-                AiModelEntity(
-                    providerId = "groq",
-                    modelId = "unused-preseeded-row",
-                    displayName = "Unused Seeded",
-                    isDiscovered = false,
-                    isEnabled = true
-                )
-            )
-            db1.aiModelDao().insertModelIfAbsent(
-                AiModelEntity(
-                    providerId = "groq",
-                    modelId = "kept-discovered-model",
-                    displayName = "Kept Discovered",
-                    isDiscovered = true,
-                    isFreeVerified = true,
-                    isEnabled = true,
-                    capabilityTestSummary = ModelRegistrationProfileCodec.withDiscoveredKey("", key.id)
-                )
-            )
-            db1.close()
 
-            // Reopen Room v4 DB and invoke startup cleanup
+                // Pre-existing Key, Usage, Chat History, Operational Knowledge, Discovered Model, and Unused Seeded Row
+                val seededKey = repo1.addApiKey("groq", "Retained Key", "gsk_retained_secret_1234", autoVerify = false).getOrThrow()
+                db1.aiQuotaUsageDao().upsertUsage(
+                    AiQuotaUsageEntity(
+                        providerId = "groq",
+                        keyId = seededKey.id,
+                        modelId = "kept-discovered-model",
+                        periodKey = "2026-12-03",
+                        taskType = AiTaskType.GENERAL_CHAT,
+                        requestCount = 7,
+                        promptTokens = 140,
+                        completionTokens = 60,
+                        totalTokens = 200
+                    )
+                )
+                db1.aiChatDao().insertMessage(
+                    AiChatMessageEntity(
+                        role = "USER",
+                        content = "Retain this history",
+                        providerId = "groq",
+                        providerName = "Groq",
+                        modelId = "kept-discovered-model",
+                        taskType = AiTaskType.GENERAL_CHAT,
+                        totalTokens = 20
+                    )
+                )
+                db1.operationalKnowledgeDao().insert(
+                    OperationalKnowledgeEntity(
+                        providerId = "groq",
+                        providerName = "Groq",
+                        modelId = "kept-discovered-model",
+                        taskType = AiTaskType.GENERAL_CHAT,
+                        succeeded = true,
+                        summary = "Retained knowledge record",
+                        isUserVerified = true
+                    )
+                )
+                db1.aiModelDao().insertModelIfAbsent(
+                    AiModelEntity(
+                        providerId = "groq",
+                        modelId = "unused-preseeded-row",
+                        displayName = "Unused Seeded",
+                        isDiscovered = false,
+                        isEnabled = true
+                    )
+                )
+                db1.aiModelDao().insertModelIfAbsent(
+                    AiModelEntity(
+                        providerId = "groq",
+                        modelId = "kept-discovered-model",
+                        displayName = "Kept Discovered",
+                        isDiscovered = true,
+                        isFreeVerified = true,
+                        isEnabled = true,
+                        capabilityTestSummary = ModelRegistrationProfileCodec.withDiscoveredKey("", seededKey.id)
+                    )
+                )
+                seededKey
+            } finally {
+                db1.close()
+            }
+
+            // Reopen Room v4 DB with MIGRATION_4_5 and invoke startup cleanup
             val db2 = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
+                .addMigrations(GyamaDatabase.MIGRATION_4_5)
                 .allowMainThreadQueries()
                 .build()
             try {
+                assertEquals(5, db2.openHelper.readableDatabase.version)
                 val repo2 = AiProviderRepository(db2, keyManager)
                 repo2.seedBuiltInCatalogIfNeeded()
 
