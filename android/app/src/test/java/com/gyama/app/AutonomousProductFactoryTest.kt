@@ -558,7 +558,11 @@ class AutonomousProductFactoryTest {
             }
 
             val resumedRun = factoryRepo.startOrResumeRun(projectId, resumeIfPausedOrInterrupted = true, requireFounderApproval = false)
-            assertEquals(FactoryRunStatus.COMPLETED, resumedRun.status)
+            assertEquals(
+                "Resume diagnostics: error=${resumedRun.lastErrorSummary}; failedStage=${resumedRun.stages.firstOrNull { it.status == StageStatus.FAILED }?.stage}; provider=${db.aiProviderDao().getProviderById("groq")}; models=${db.aiModelDao().getModelsForProvider("groq")}; usage=${db.aiQuotaUsageDao().getQuotaUsageForProvider("groq")}",
+                FactoryRunStatus.COMPLETED,
+                resumedRun.status
+            )
             assertEquals(1, reqUnderstandCalls) // Must NOT re-run Stage 2 on resume
             assertEquals(0, openAiCalls)
         } finally {
