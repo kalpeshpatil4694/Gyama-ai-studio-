@@ -74,10 +74,19 @@ class FactoryCodeRepairEngine(
             .filter { it.isNotBlank() }
             .distinct()
 
-        // Repair one highest-priority failing/missing file per iteration to stay well within free-tier TPM limits
-        // and prevent LLM output truncation. Prefer files we haven't already failed to modify in prior attempts
-        // unless only one file is broken.
-        val primaryFile = orderedCandidates.firstOrNull() ?: "app.js"
+        val previouslyFailedFiles = previousRecoveryAttempts
+            .filter { it.outcome == "FAILED" }
+            .mapNotNull { rec ->
+                orderedCandidates.firstOrNull { cand -> rec.rootCause.contains(cand) || rec.appliedFixSummary.contains(cand) }
+            }
+            .toSet()
+        val primaryFile = orderedCandidates.firstOrNull { it !in previouslyFailedFiles }
+            ?: orderedCandidates.firstOrNull()
+            ?: when (targetPlatform) {
+                TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> "app/src/main/java/com/generated/app/AppLogic.kt"
+                TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> "app_logic.py"
+                else -> "app.js"
+            }
         val primaryContent = workspaceManager.readWorkspaceFile(projectDir, primaryFile).getOrNull()
 
         val previouslyFailedFixes = previousRecoveryAttempts
@@ -85,7 +94,7 @@ class FactoryCodeRepairEngine(
             .map { "${it.errorCategory}: ${it.appliedFixSummary}" }
 
         val fileContextBlock = if (primaryContent != null) {
-            "Current content of failing file `$primaryFile`:\n```\n${primaryContent.take(6000)}\n```"
+            "Current content of failing file `$primaryFile`:\n```\n${primaryContent.take(14000)}\n```"
         } else {
             "Target file `$primaryFile` is currently MISSING from workspace and must be created cleanly."
         }
@@ -131,51 +140,100 @@ class FactoryCodeRepairEngine(
             ===END_FILE===
         """.trimIndent()
 
-        val aiOutcome = executeAi(
+        val firstOutcome = executeAi(
             AiRequest(
                 prompt = prompt,
                 taskType = AiTaskType.PROJECT_PLANNING,
                 allowBillableExecution = false,
-                maxTokens = 2400
+                maxTokens = 3200
             )
         )
 
-        return when (aiOutcome) {
+        val resolvedSuccess: AiRoutingOutcome.Success = when (firstOutcome) {
+            is AiRoutingOutcome.Failure -> {
+                return RepairAttemptOutcome(
+                    modifiedFiles = emptyList(),
+                    appliedFixSummary = "Repair skipped: ${firstOutcome.detailMessage}",
+                    quotaPausedResetMillis = firstOutcome.earliestResetAtMillis,
+                    abortedError = firstOutcome.detailMessage
+                )
+            }
             is AiRoutingOutcome.Success -> {
-                val extracted = extractMarkedFiles(
-                    text = aiOutcome.response.text,
+                val firstExtracted = extractMarkedFiles(
+                    text = firstOutcome.response.text,
                     expectedFiles = listOf(primaryFile)
                 )
-                val written = mutableListOf<String>()
-                for ((relPath, newContent) in extracted) {
-                    if (newContent.isNotBlank()) {
-                        val res = workspaceManager.writeWorkspaceFile(projectDir, relPath, newContent)
-                        if (res.isSuccess) {
-                            written += relPath
+                if (firstExtracted.isNotEmpty()) {
+                    firstOutcome
+                } else {
+                    // Format-correction retry with sibling model failover when first response omitted markers/fences
+                    val retryPrompt = """
+                        Return ONLY the complete repaired `$primaryFile` file with ZERO explanation or markdown commentary outside the markers.
+                        Required format:
+                        ===FILE: $primaryFile===
+                        <complete corrected file content>
+                        ===END_FILE===
+                    """.trimIndent() + "\n\n" + fileContextBlock + "\n\nErrors to fix:\n$diagSummary\n$testSummary"
+                    var retryOutcome = executeAi(
+                        AiRequest(
+                            prompt = retryPrompt,
+                            taskType = AiTaskType.PROJECT_PLANNING,
+                            allowBillableExecution = false,
+                            maxTokens = 3200,
+                            excludedModelIds = setOf(firstOutcome.response.modelId)
+                        )
+                    )
+                    if (retryOutcome is AiRoutingOutcome.Failure && retryOutcome.errorKey == "ai_no_ready_provider") {
+                        retryOutcome = executeAi(
+                            AiRequest(
+                                prompt = retryPrompt,
+                                taskType = AiTaskType.PROJECT_PLANNING,
+                                allowBillableExecution = false,
+                                maxTokens = 3200
+                            )
+                        )
+                    }
+                    when (retryOutcome) {
+                        is AiRoutingOutcome.Success -> retryOutcome
+                        is AiRoutingOutcome.Failure -> {
+                            return RepairAttemptOutcome(
+                                modifiedFiles = emptyList(),
+                                appliedFixSummary = "Repair retry skipped: ${retryOutcome.detailMessage}",
+                                quotaPausedResetMillis = retryOutcome.earliestResetAtMillis,
+                                abortedError = retryOutcome.detailMessage
+                            )
                         }
                     }
                 }
-                val fixSummary = if (written.isNotEmpty()) {
-                    "AI-repaired ${written.joinToString(", ")} via ${aiOutcome.response.providerName}/${aiOutcome.response.modelId}"
-                } else {
-                    "AI response did not contain valid ===FILE: ...=== blocks; no files updated."
-                }
-                RepairAttemptOutcome(
-                    modifiedFiles = written,
-                    appliedFixSummary = fixSummary,
-                    tokensUsed = (aiOutcome.response.totalTokens ?: 0).toLong(),
-                    abortedError = if (written.isEmpty()) fixSummary else null
-                )
-            }
-            is AiRoutingOutcome.Failure -> {
-                RepairAttemptOutcome(
-                    modifiedFiles = emptyList(),
-                    appliedFixSummary = "Repair skipped: ${aiOutcome.detailMessage}",
-                    quotaPausedResetMillis = aiOutcome.earliestResetAtMillis,
-                    abortedError = aiOutcome.detailMessage
-                )
             }
         }
+
+        val extracted = extractMarkedFiles(
+            text = resolvedSuccess.response.text,
+            expectedFiles = listOf(primaryFile)
+        )
+        val written = mutableListOf<String>()
+        for ((relPath, newContent) in extracted) {
+            if (newContent.isNotBlank()) {
+                val res = workspaceManager.writeWorkspaceFile(projectDir, relPath, newContent)
+                if (res.isSuccess) {
+                    written += relPath
+                }
+            }
+        }
+        val fixSummary = if (written.isNotEmpty()) {
+            "AI-repaired ${written.joinToString(", ")} via ${resolvedSuccess.response.providerName}/${resolvedSuccess.response.modelId}"
+        } else {
+            "AI response did not contain valid ===FILE: ...=== blocks; no files updated."
+        }
+        val totalTok = ((firstOutcome as? AiRoutingOutcome.Success)?.response?.totalTokens ?: 0).toLong() +
+            (if (resolvedSuccess !== firstOutcome) (resolvedSuccess.response.totalTokens ?: 0).toLong() else 0L)
+        return RepairAttemptOutcome(
+            modifiedFiles = written,
+            appliedFixSummary = fixSummary,
+            tokensUsed = totalTok,
+            abortedError = if (written.isEmpty()) fixSummary else null
+        )
     }
 
     private fun buildCrossFileContracts(projectDir: File, targetFile: String): String {
@@ -394,7 +452,10 @@ class FactoryCodeRepairEngine(
 
             for ((label, body) in fencedBlocks) {
                 if (!label.isNullOrBlank()) {
-                    out[label] = body
+                    val prev = out[label]
+                    if (prev == null || body.length >= prev.length) {
+                        out[label] = body
+                    }
                 }
             }
             if (out.isNotEmpty()) return out

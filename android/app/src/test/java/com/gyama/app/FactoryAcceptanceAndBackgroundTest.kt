@@ -1558,4 +1558,334 @@ class FactoryAcceptanceAndBackgroundTest {
             db.close()
         }
     }
+
+    @Test
+    fun androidKotlinLexerHandlesStringsCommentsAndCustomPackageWithoutFalseSyntaxErrors() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val prompt = extractUserPrompt(jsonBody)
+                return when {
+                    prompt.contains("Android Jetpack Compose UI") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: app/src/main/java/com/gyama/generated/app/MainActivity.kt===
+                            package com.gyama.generated.app
+                            import android.os.Bundle
+                            import androidx.activity.ComponentActivity
+                            import androidx.activity.compose.setContent
+                            // Brace inside comment: { should not fail lexer
+                            /* Nested /* { */ comment */
+                            class MainActivity : ComponentActivity() {
+                                override fun onCreate(savedInstanceState: Bundle?) {
+                                    super.onCreate(savedInstanceState)
+                                    val openBrace = '{'
+                                    val jsonTemplate = "{\"status\":\"ok\"}"
+                                    val greeting = "Count=${'$'}{1 + 1}"
+                                    setContent { ConverterScreen(greeting, openBrace, jsonTemplate) }
+                                }
+                            }
+                            fun ConverterScreen(a: String, b: Char, c: String) {}
+                            ===END_FILE===
+                            ===FILE: build.gradle.kts===
+                            plugins { id("com.android.application") }
+                            android { namespace = "com.gyama.generated.app" }
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    prompt.contains("AppStorage.kt") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: app/src/main/java/com/gyama/generated/app/AppStorage.kt===
+                            package com.gyama.generated.app
+                            import java.io.File
+                            object AppStorage {
+                                private val EMPTY_JSON = "{}"
+                                fun loadCalls(file: File): List<String> = try { file.readLines() } catch (_: Exception) { emptyList() }
+                                fun saveCalls(file: File, lines: List<String>) { try { file.writeText(lines.joinToString("\n")) } catch (_: Exception) {} }
+                            }
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    prompt.contains("AppLogic.kt") && prompt.contains("AndroidManifest.xml") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: app/src/main/java/com/gyama/generated/app/AppDomainLogic.kt===
+                            package com.gyama.generated.app
+                            object AppDomainLogic {
+                                fun recordAudioCall(source: String): Result<String> {
+                                    if (source.isBlank()) return Result.failure(IllegalArgumentException("Blank source"))
+                                    return Result.success("Recorded:${'$'}source")
+                                }
+                                fun listChannels(): List<String> = listOf("whatsapp", "normal", "application audio call")
+                            }
+                            ===END_FILE===
+                            ===FILE: app/src/main/AndroidManifest.xml===
+                            <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+                                <application android:label="CallRecorder">
+                                    <activity android:name=".MainActivity" />
+                                </application>
+                            </manifest>
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    prompt.contains("AppLogicTest.kt") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: app/src/test/java/com/gyama/generated/app/AppLogicTest.kt===
+                            package com.gyama.generated.app
+                            import org.junit.Assert.assertTrue
+                            import org.junit.Test
+                            class AppLogicTest {
+                                @Test fun testChannels() { assertTrue(AppDomainLogic.listChannels().isNotEmpty()) }
+                            }
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    else -> Result.success(aiTextResponse("1. WhatsApp call capture\n2. Normal voice call recording\n3. Application audio recording"))
+                }
+            }
+        }
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(
+                    name = "call recording",
+                    description = "recording of any call",
+                    requirements = "record whatsapp, normal, any application audio call"
+                )
+            )
+            val wsManager = FactoryWorkspaceManager(File(tempRoot, "kt_custom_pkg_ws"))
+            val runStore = FactoryRunStore(File(tempRoot, "kt_custom_pkg_runs"))
+            val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
+
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
+            assertEquals("Failed: ${run.lastErrorSummary}", FactoryRunStatus.COMPLETED, run.status)
+            assertTrue("Build diags: ${run.buildReport?.diagnostics}", run.buildReport!!.passed)
+            assertTrue("Test failures: ${run.testReport?.cases?.filter { !it.passed }}", run.testReport!!.passed)
+
+            // Also verify dynamic Stage 6 task count (> 6)
+            val tasks = db.taskDao().getTasksForProjectSnapshot(projectId)
+            assertTrue("Expected > 6 tasks for call recording, got ${tasks.size}", tasks.size > 6)
+            assertTrue(tasks.any { it.title.startsWith("[FEATURE]") })
+            assertTrue("All planned tasks should finish DONE", tasks.all { it.status == com.gyama.app.core.domain.TaskStatus.DONE })
+            exportedFilesToClean += File(run.zipDeliverablePath)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun stage13RecoversAfterFirstMalformedResponseViaFormatRetry() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        var brokenStorageReturned = false
+        var repairCalls = 0
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072},{"id":"openai/gpt-oss-120b","context_window":131072}]}"""
+                    )
+                )
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val prompt = extractUserPrompt(jsonBody)
+                return when {
+                    prompt.contains("Android Jetpack Compose UI") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: app/src/main/java/com/generated/app/MainActivity.kt===
+                            package com.generated.app
+                            import android.os.Bundle
+                            import androidx.activity.ComponentActivity
+                            import androidx.activity.compose.setContent
+                            class MainActivity : ComponentActivity() {
+                                override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); setContent { AppScreen() } }
+                            }
+                            fun AppScreen() {}
+                            ===END_FILE===
+                            ===FILE: app/build.gradle.kts===
+                            plugins { id("com.android.application") }
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    prompt.contains("Autonomous Bug-Fixing Engineer") -> {
+                        repairCalls++
+                        // First repair attempt returns non-structured prose; strict retry succeeds
+                        Result.success(aiTextResponse("To fix AppStorage.kt, add a closing brace at the end of saveData."))
+                    }
+                    prompt.contains("Return ONLY the complete repaired") -> {
+                        repairCalls++
+                        Result.success(
+                            aiTextResponse(
+                                """
+                                ===FILE: app/src/main/java/com/generated/app/AppStorage.kt===
+                                package com.generated.app
+                                import java.io.File
+                                object AppStorage {
+                                    fun load(file: File): List<String> = try { file.readLines() } catch (_: Exception) { emptyList() }
+                                }
+                                ===END_FILE===
+                                """.trimIndent()
+                            )
+                        )
+                    }
+                    prompt.contains("AppStorage.kt") -> {
+                        brokenStorageReturned = true
+                        // Deliberate real syntax error (unclosed `{`) on first generation
+                        Result.success(
+                            aiTextResponse(
+                                """
+                                ===FILE: app/src/main/java/com/generated/app/AppStorage.kt===
+                                package com.generated.app
+                                import java.io.File
+                                object AppStorage {
+                                    fun load(file: File): List<String> = try { file.readLines() } catch (_: Exception) { emptyList() }
+                                ===END_FILE===
+                                """.trimIndent()
+                            )
+                        )
+                    }
+                    prompt.contains("AppLogic.kt") && prompt.contains("AndroidManifest.xml") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: app/src/main/java/com/generated/app/AppLogic.kt===
+                            package com.generated.app
+                            object AppLogic {
+                                fun convertMetersToFeet(raw: String): Result<Double> {
+                                    val v = raw.trim().toDoubleOrNull() ?: return Result.failure(IllegalArgumentException("bad"))
+                                    return Result.success(v * 3.28084)
+                                }
+                                fun label(v: Double): String = "${'$'}v ft"
+                            }
+                            ===END_FILE===
+                            ===FILE: app/src/main/AndroidManifest.xml===
+                            <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+                                <application android:label="RetryKt"><activity android:name=".MainActivity" /></application>
+                            </manifest>
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    prompt.contains("AppLogicTest.kt") -> Result.success(
+                        aiTextResponse(
+                            """
+                            ===FILE: app/src/test/java/com/generated/app/AppLogicTest.kt===
+                            package com.generated.app
+                            import org.junit.Assert.assertTrue
+                            import org.junit.Test
+                            class AppLogicTest { @Test fun ok() { assertTrue(AppLogic.convertMetersToFeet("1").isSuccess) } }
+                            ===END_FILE===
+                            """.trimIndent()
+                        )
+                    )
+                    else -> Result.success(aiTextResponse("Kotlin converter specification"))
+                }
+            }
+        }
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(name = "RetryRepair", description = "unit tool", requirements = "convert meters to feet")
+            )
+            val wsManager = FactoryWorkspaceManager(File(tempRoot, "repair_retry_ws"))
+            val runStore = FactoryRunStore(File(tempRoot, "repair_retry_runs"))
+            val factoryRepo = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStore)
+
+            val run = factoryRepo.startOrResumeRun(projectId, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
+            assertTrue(brokenStorageReturned)
+            assertTrue("Expected Stage 13 format retry calls >= 2, got $repairCalls", repairCalls >= 2)
+            assertEquals("Run failed: ${run.lastErrorSummary}", FactoryRunStatus.COMPLETED, run.status)
+            assertEquals("VERIFIED_FIX", run.recoveryHistory.last().outcome)
+            exportedFilesToClean += File(run.zipDeliverablePath)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun ownerModelAcceptanceMovesModelOutOfRejectedAndPersistsThroughFailures() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"data":[{"id":"paid-custom-model","context_window":65536}]}"""
+                    )
+                )
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val model = JSONObject(jsonBody).optString("model")
+                return if (model == "paid-custom-model") {
+                    Result.success(aiTextResponse("Accepted by owner OK", tokens = 18))
+                } else {
+                    Result.failure(IllegalStateException("Unexpected model"))
+                }
+            }
+        }
+
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            aiRepo.seedBuiltInCatalogIfNeeded()
+            aiRepo.addApiKey("groq", "Groq Key", "gsk_owner_accept_test_123456", autoVerify = false).getOrThrow()
+            aiRepo.discoverModelsForProvider("groq").getOrThrow()
+
+            // Simulate the model previously failing with MODEL_ACCESS_DENIED (which puts it in Rejected)
+            val discovered = db.aiModelDao().findByProviderAndModelId("groq", "paid-custom-model")!!
+            db.aiModelDao().updateModel(
+                discovered.copy(
+                    isEnabled = false,
+                    retryEligible = false,
+                    accountAccessStatus = "UNAVAILABLE",
+                    lastErrorCategory = "MODEL_ACCESS_DENIED",
+                    statusReason = "Access denied earlier"
+                )
+            )
+
+            var bundle = aiRepo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            assertTrue("Expected model in rejected list initially", bundle.rejectedModels.any { it.modelId == "paid-custom-model" })
+            assertFalse(bundle.workingModels.any { it.modelId == "paid-custom-model" })
+
+            // Owner explicitly accepts the model -> must be marked Accepted by Kalpesh (Owner) and move out of Rejected
+            aiRepo.acceptModelByOwner("groq", discovered)
+            bundle = aiRepo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            assertFalse("Accepted model must NOT stay in rejectedModels", bundle.rejectedModels.any { it.modelId == "paid-custom-model" })
+            assertTrue("Accepted model must appear in workingModels", bundle.workingModels.any { it.modelId == "paid-custom-model" })
+            val eval = bundle.modelEvaluations["paid-custom-model"]!!
+            assertEquals("Kalpesh (Owner)", eval.ownerAcceptedBy)
+            assertTrue(eval.eligibleForAutoRouting)
+
+            // Routing executes smoothly on the owner-accepted model
+            val routeRes = aiRepo.executeAgentPrompt(
+                com.gyama.app.core.ai.AiRequest(prompt = "Hello owner test", allowBillableExecution = false)
+            )
+            assertTrue("Expected routing success: $routeRes", routeRes is com.gyama.app.core.ai.AiRoutingOutcome.Success)
+
+            // Even after subsequent transient discovery refresh, owner acceptance persists and never drops into rejectedModels
+            aiRepo.discoverModelsForProvider("groq").getOrThrow()
+            bundle = aiRepo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            assertFalse(bundle.rejectedModels.any { it.modelId == "paid-custom-model" })
+            assertTrue(bundle.workingModels.any { it.modelId == "paid-custom-model" })
+            assertEquals("Kalpesh (Owner)", bundle.modelEvaluations["paid-custom-model"]?.ownerAcceptedBy)
+        } finally {
+            db.close()
+        }
+    }
 }

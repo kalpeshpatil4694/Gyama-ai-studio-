@@ -203,6 +203,9 @@ object ModelRegistrationProfileCodec {
     private const val PREFIX = "GYAMA_PROFILE_V1"
     private const val KEY_CTX_PREFIX = "[KEYCTX:"
     private val KEY_CTX_REGEX = Regex("""\s*\[KEYCTX:([^\]]*)\]""")
+    const val DEFAULT_OWNER_NAME = "Kalpesh (Owner)"
+    private const val OWNER_ACCEPT_PREFIX = "[OWNER_ACCEPT:"
+    private val OWNER_ACCEPT_REGEX = Regex("""\s*\[OWNER_ACCEPT:([^\]]*)\]""")
 
     private fun sanitize(value: String, maxLen: Int): String =
         value.replace("|", "/")
@@ -210,6 +213,7 @@ object ModelRegistrationProfileCodec {
             .replace("\r", " ")
             .replace("=", ":")
             .replace("[KEYCTX:", "")
+            .replace("[OWNER_ACCEPT:", "")
             .trim()
             .take(maxLen)
 
@@ -223,7 +227,29 @@ object ModelRegistrationProfileCodec {
             .trim()
 
     fun stripKeyContext(summary: String): String =
-        summary.replace(KEY_CTX_REGEX, "").trim()
+        summary.replace(KEY_CTX_REGEX, "")
+            .replace(OWNER_ACCEPT_REGEX, "")
+            .trim()
+
+    fun ownerAcceptedBy(summary: String): String? {
+        val match = OWNER_ACCEPT_REGEX.find(summary) ?: return null
+        val owner = match.groupValues.getOrNull(1)?.trim().orEmpty()
+        return owner.ifBlank { DEFAULT_OWNER_NAME }
+    }
+
+    fun isOwnerAccepted(summary: String): Boolean = ownerAcceptedBy(summary) != null
+
+    fun withOwnerAcceptance(
+        existingSummary: String,
+        accepted: Boolean,
+        ownerName: String = DEFAULT_OWNER_NAME
+    ): String {
+        val withoutOwner = existingSummary.replace(OWNER_ACCEPT_REGEX, "").trim()
+        if (!accepted) return withoutOwner
+        val cleanOwner = ownerName.replace("[", "").replace("]", "").trim().ifBlank { DEFAULT_OWNER_NAME }
+        val tag = "${OWNER_ACCEPT_PREFIX}$cleanOwner]"
+        return if (withoutOwner.isEmpty()) tag else "$withoutOwner $tag"
+    }
 
     fun discoveredKeyIds(summary: String): Set<String> {
         val match = KEY_CTX_REGEX.find(summary) ?: return emptySet()
@@ -251,16 +277,25 @@ object ModelRegistrationProfileCodec {
         discoveredKeys: Set<String>,
         verifiedKey: String?
     ): String {
+        val existingOwner = ownerAcceptedBy(summary)
         val cleanBase = stripKeyContext(summary)
         val cleanD = discoveredKeys.map(::sanitizeKeyId).filter { it.isNotEmpty() }.toSortedSet()
         val cleanV = verifiedKey?.let(::sanitizeKeyId)?.takeIf { it.isNotEmpty() }
-        if (cleanD.isEmpty() && cleanV == null) return cleanBase
-        val ctxParts = buildList {
-            if (cleanD.isNotEmpty()) add("d=${cleanD.joinToString(",")}")
-            if (cleanV != null) add("v=$cleanV")
+        val baseWithKey = if (cleanD.isEmpty() && cleanV == null) {
+            cleanBase
+        } else {
+            val ctxParts = buildList {
+                if (cleanD.isNotEmpty()) add("d=${cleanD.joinToString(",")}")
+                if (cleanV != null) add("v=$cleanV")
+            }
+            val tag = "${KEY_CTX_PREFIX}${ctxParts.joinToString(";")}]"
+            if (cleanBase.isEmpty()) tag else "$cleanBase $tag"
         }
-        val tag = "${KEY_CTX_PREFIX}${ctxParts.joinToString(";")}]"
-        return if (cleanBase.isEmpty()) tag else "$cleanBase $tag"
+        return if (existingOwner != null) {
+            withOwnerAcceptance(baseWithKey, accepted = true, ownerName = existingOwner)
+        } else {
+            baseWithKey
+        }
     }
 
     fun withDiscoveredKey(existingSummary: String, keyId: String): String {
@@ -542,7 +577,8 @@ data class ModelPolicyEvaluation(
     val lastErrorCategory: String = "",
     val successCount: Int = 0,
     val failureCount: Int = 0,
-    val avgLatencyMs: Long? = null
+    val avgLatencyMs: Long? = null,
+    val ownerAcceptedBy: String? = null
 )
 
 data class ProviderIdentificationCandidate(
@@ -943,6 +979,7 @@ object ModelPolicyEngine {
         }
         val quotaExposed = hasLiveQuota || provider.providerReportedQuota.isNotBlank()
         val inferenceVerified = model.lastSuccessfulInferenceAt != null
+        val ownerAcceptedBy = ModelRegistrationProfileCodec.ownerAcceptedBy(model.capabilityTestSummary)
         val estimatedCost = estimateCostUsd(publicPricing, 1000)
 
         fun buildEval(
@@ -984,7 +1021,8 @@ object ModelPolicyEngine {
             lastErrorCategory = model.lastErrorCategory,
             successCount = model.successCount,
             failureCount = model.failureCount,
-            avgLatencyMs = model.avgLatencyMs
+            avgLatencyMs = model.avgLatencyMs,
+            ownerAcceptedBy = ownerAcceptedBy
         )
 
         // 0. Non-chat model guard (Whisper/TTS/Embeddings/Moderation cannot serve chat completions)
@@ -1022,6 +1060,29 @@ object ModelPolicyEngine {
                 explanation = "No valid encrypted API key is active for ${provider.displayName}.",
                 intelligenceState = ModelIntelligenceState.INVALID_CREDENTIALS,
                 retryEligible = false
+            )
+        }
+
+        // 1b. Explicitly Accepted by Owner (Kalpesh) -> never put on reject as long as key is valid & model is enabled
+        if (ownerAcceptedBy != null && model.isEnabled) {
+            return buildEval(
+                status = when {
+                    matchedSub != null -> ModelAvailabilityStatus.READY_SUBSCRIPTION
+                    hasUsableCredits -> ModelAvailabilityStatus.READY_CREDITS
+                    else -> ModelAvailabilityStatus.READY_FREE_QUOTA
+                },
+                legacyCost = mapLegacyCost(freeTierAvail, publicPricing),
+                eligible = true,
+                requiresPaid = false,
+                billable = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC,
+                freeAvail = freeTierAvail,
+                matchedEnt = matchedSub ?: matchedCredits ?: matchedFreePlan,
+                subCovered = matchedSub != null,
+                credCovered = hasUsableCredits,
+                estCost = estimatedCost,
+                explanation = "Accepted by $ownerAcceptedBy — authorized to run.",
+                intelligenceState = ModelIntelligenceState.ACTIVE,
+                retryEligible = true
             )
         }
 

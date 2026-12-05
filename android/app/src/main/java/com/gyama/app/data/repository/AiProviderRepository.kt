@@ -150,10 +150,12 @@ data class AiProviderBundle(
 
     val workingModels: List<AiModelEntity>
         get() = models.filter { m ->
+            val eval = modelEvaluations[m.modelId]
             m.isEnabled && m.isChatCapable &&
-                modelEvaluations[m.modelId]?.intelligenceState == ModelIntelligenceState.ACTIVE
+                (eval?.intelligenceState == ModelIntelligenceState.ACTIVE || eval?.ownerAcceptedBy != null)
         }.sortedWith(
             compareByDescending<AiModelEntity> { it.isDefault }
+                .thenByDescending { ModelRegistrationProfileCodec.isOwnerAccepted(it.capabilityTestSummary) }
                 .thenBy { it.avgLatencyMs ?: Long.MAX_VALUE }
                 .thenBy { it.displayName }
         )
@@ -915,6 +917,82 @@ class AiProviderRepository(
         reclassifyProviderModels(model.providerId)
     }
 
+    /**
+     * Explicitly accepts a chat model on behalf of the Founder / Owner ("Kalpesh (Owner)") so it runs cleanly
+     * without being placed into Rejected, even if previously failed/unverified/billable.
+     */
+    suspend fun acceptModelByOwner(
+        providerId: String,
+        model: AiModelEntity,
+        ownerName: String = ModelRegistrationProfileCodec.DEFAULT_OWNER_NAME
+    ) {
+        if (!model.isChatCapable) return
+        val now = System.currentTimeMillis()
+        providerDao.getProviderById(providerId)?.let { p ->
+            if (!p.isEnabled || p.isManuallyPaused) {
+                providerDao.updateProvider(p.copy(isEnabled = true, isManuallyPaused = false))
+            }
+        }
+        val cleanOwner = ownerName.trim().ifBlank { ModelRegistrationProfileCodec.DEFAULT_OWNER_NAME }
+        val updatedSummary = ModelRegistrationProfileCodec.withOwnerAcceptance(
+            existingSummary = model.capabilityTestSummary,
+            accepted = true,
+            ownerName = cleanOwner
+        )
+        modelDao.updateModel(
+            model.copy(
+                isEnabled = true,
+                retryEligible = true,
+                lastTestStatus = ProviderHealthStatus.CONNECTED,
+                lastCheckedAt = now,
+                lastErrorCategory = "",
+                accountAccessStatus = "OWNER_ACCEPTED",
+                statusReason = "Accepted by $cleanOwner — authorized to run.",
+                capabilityTestSummary = updatedSummary
+            )
+        )
+        // Clear any lingering cooldown on this specific model so the owner can run it immediately
+        val usages = quotaUsageDao.getQuotaUsageForProvider(providerId)
+        usages.filter { it.modelId == model.modelId && (it.cooldownUntilMillis != null || it.lastErrorCode != null) }
+            .forEach { usage ->
+                quotaUsageDao.upsertUsage(
+                    usage.copy(
+                        cooldownUntilMillis = null,
+                        lastErrorCode = null,
+                        updatedAt = now
+                    )
+                )
+            }
+        knowledgeDao.insert(
+            OperationalKnowledgeEntity(
+                providerId = providerId,
+                providerName = providerDao.getProviderById(providerId)?.displayName ?: providerId,
+                modelId = model.modelId,
+                taskType = AiTaskType.GENERAL_CHAT,
+                succeeded = true,
+                isUserVerified = true,
+                summary = "Accepted by $cleanOwner to run ${model.modelId}",
+                recoveryAction = "Owner override applied; removed from Rejected list",
+                recoverySucceeded = true
+            )
+        )
+        reclassifyProviderModels(providerId)
+    }
+
+    suspend fun revokeOwnerModelAcceptance(model: AiModelEntity) {
+        val stripped = ModelRegistrationProfileCodec.withOwnerAcceptance(
+            existingSummary = model.capabilityTestSummary,
+            accepted = false
+        )
+        modelDao.updateModel(
+            model.copy(
+                accountAccessStatus = if (model.isDiscovered) "UNKNOWN" else "MANUAL",
+                capabilityTestSummary = stripped
+            )
+        )
+        reclassifyProviderModels(model.providerId)
+    }
+
     suspend fun updateModelPricing(
         model: AiModelEntity,
         inputPricePerMillionUsd: Double?,
@@ -1378,8 +1456,9 @@ class AiProviderRepository(
             )
         )
 
+        val ownerAccepted = ModelRegistrationProfileCodec.isOwnerAccepted(freeModel.capabilityTestSummary)
         val errCategory = if (result.inferenceSucceeded) "" else AdapterCommon.classifyErrorCategory(result.status, result.httpCode, safeMsg)
-        val permanentlyRejected = !result.inferenceSucceeded && (
+        val permanentlyRejected = !ownerAccepted && !result.inferenceSucceeded && (
             result.status == ProviderHealthStatus.MODEL_UNAVAILABLE ||
                 errCategory == "MODEL_ACCESS_DENIED" ||
                 errCategory == "MODEL_RETIRED" ||
@@ -1406,18 +1485,19 @@ class AiProviderRepository(
 
         modelDao.updateModel(
             freeModel.copy(
-                isEnabled = if (permanentlyRejected) false else freeModel.isEnabled,
+                isEnabled = if (ownerAccepted) true else if (permanentlyRejected) false else freeModel.isEnabled,
                 lastTestStatus = if (result.inferenceSucceeded) ProviderHealthStatus.CONNECTED else result.status,
                 lastVerifiedAt = now,
                 lastCheckedAt = now,
                 lastSuccessfulInferenceAt = if (result.inferenceSucceeded) now else freeModel.lastSuccessfulInferenceAt,
                 lastErrorCategory = errCategory,
-                retryEligible = result.inferenceSucceeded || (!permanentlyRejected && result.status != ProviderHealthStatus.INVALID_KEY),
+                retryEligible = ownerAccepted || result.inferenceSucceeded || (!permanentlyRejected && result.status != ProviderHealthStatus.INVALID_KEY),
                 successCount = newSuccess,
                 failureCount = newFailure,
                 avgLatencyMs = newAvgLatency,
                 lastLatencyMs = if (result.inferenceSucceeded) elapsedMs else freeModel.lastLatencyMs,
                 accountAccessStatus = when {
+                    ownerAccepted -> "OWNER_ACCEPTED"
                     result.inferenceSucceeded -> "ACCESSIBLE"
                     permanentlyRejected -> "UNAVAILABLE"
                     else -> freeModel.accountAccessStatus
@@ -1503,14 +1583,17 @@ class AiProviderRepository(
                 safeMsg
             )
         }
-        val permanentlyRejected = !testRes.basicTextSucceeded && (
+        val ownerAccepted = ModelRegistrationProfileCodec.isOwnerAccepted(model.capabilityTestSummary)
+        val autoAcceptFromBillableConfirm = allowBillableExecution && testRes.basicTextSucceeded
+        val finalOwnerAccepted = ownerAccepted || autoAcceptFromBillableConfirm
+        val permanentlyRejected = !finalOwnerAccepted && !testRes.basicTextSucceeded && (
             testRes.healthResult.status == ProviderHealthStatus.MODEL_UNAVAILABLE ||
                 errCategory == "MODEL_ACCESS_DENIED" ||
                 errCategory == "MODEL_RETIRED" ||
                 errCategory == "MODEL_UNAVAILABLE" ||
                 errCategory == "UNSUPPORTED_FORMAT"
             )
-        val capSummary = if (testRes.basicTextSucceeded) {
+        val rawCapSummary = if (testRes.basicTextSucceeded) {
             val base = testRes.registrationProfile?.let { ModelRegistrationProfileCodec.encode(it) }
                 ?: buildString {
                     append("Text:OK (${elapsedMs}ms)")
@@ -1523,6 +1606,11 @@ class AiProviderRepository(
         } else {
             ModelRegistrationProfileCodec.preserveKeyContext("Text:FAIL ($errCategory)", model.capabilityTestSummary)
         }
+        val capSummary = if (autoAcceptFromBillableConfirm) {
+            ModelRegistrationProfileCodec.withOwnerAcceptance(rawCapSummary, accepted = true)
+        } else {
+            rawCapSummary
+        }
         if (testRes.healthResult.quotaHeader != null || testRes.healthResult.parsedQuota != null) {
             providerDao.updateProvider(
                 provider.copy(
@@ -1533,14 +1621,14 @@ class AiProviderRepository(
         }
         modelDao.updateModel(
             model.copy(
-                isEnabled = if (testRes.basicTextSucceeded) true else if (permanentlyRejected) false else model.isEnabled,
+                isEnabled = if (finalOwnerAccepted || testRes.basicTextSucceeded) true else if (permanentlyRejected) false else model.isEnabled,
                 supportsJsonMode = testRes.jsonModeSupported ?: model.supportsJsonMode,
                 lastTestStatus = if (testRes.basicTextSucceeded) ProviderHealthStatus.CONNECTED else testRes.healthResult.status,
                 lastVerifiedAt = now,
                 lastCheckedAt = now,
                 lastSuccessfulInferenceAt = if (testRes.basicTextSucceeded) now else model.lastSuccessfulInferenceAt,
                 lastErrorCategory = errCategory,
-                retryEligible = testRes.basicTextSucceeded ||
+                retryEligible = finalOwnerAccepted || testRes.basicTextSucceeded ||
                     (!permanentlyRejected && testRes.healthResult.status != ProviderHealthStatus.INVALID_KEY),
                 successCount = if (testRes.basicTextSucceeded) model.successCount + 1 else model.successCount,
                 failureCount = if (testRes.basicTextSucceeded) model.failureCount else model.failureCount + 1,
@@ -1553,6 +1641,7 @@ class AiProviderRepository(
                 capabilityTestSummary = capSummary,
                 statusReason = if (testRes.basicTextSucceeded) model.statusReason else safeMsg,
                 accountAccessStatus = when {
+                    finalOwnerAccepted -> "OWNER_ACCEPTED"
                     testRes.basicTextSucceeded -> "ACCESSIBLE"
                     permanentlyRejected -> "UNAVAILABLE"
                     else -> model.accountAccessStatus
@@ -1666,6 +1755,7 @@ class AiProviderRepository(
                             found.capabilityTestSummary,
                             key.id
                         )
+                        val isOwnerAccepted = ModelRegistrationProfileCodec.isOwnerAccepted(found.capabilityTestSummary)
                         modelDao.updateModel(
                             found.copy(
                                 displayName = item.displayName.ifBlank { found.displayName },
@@ -1675,7 +1765,11 @@ class AiProviderRepository(
                                 inputPricePerMillionUsd = item.inputPricePerMillionUsd ?: found.inputPricePerMillionUsd,
                                 outputPricePerMillionUsd = item.outputPricePerMillionUsd ?: found.outputPricePerMillionUsd,
                                 freeTierEligible = item.isFreeTierEligible ?: found.freeTierEligible,
-                                accountAccessStatus = if (keepVerifiedSuccess && item.isChatCapable) "ACCESSIBLE" else item.accountAccessStatus,
+                                accountAccessStatus = when {
+                                    isOwnerAccepted -> "OWNER_ACCEPTED"
+                                    keepVerifiedSuccess && item.isChatCapable -> "ACCESSIBLE"
+                                    else -> item.accountAccessStatus
+                                },
                                 supportedEndpoint = item.supportedEndpoint.ifBlank { found.supportedEndpoint },
                                 supportsJsonMode = item.supportsJsonMode && found.lastErrorCategory != "UNSUPPORTED_CAPABILITY",
                                 supportsVision = item.supportsVision || found.supportsVision,
@@ -2014,21 +2108,28 @@ class AiProviderRepository(
         escalateProviderHealth: Boolean
     ) {
         modelDao.findByProviderAndModelId(fail.providerId, fail.modelId)?.let { m ->
-            val permanentlyBlockedModel = fail.status == ProviderHealthStatus.MODEL_UNAVAILABLE ||
-                fail.errorCategory == "MODEL_UNAVAILABLE" ||
-                fail.errorCategory == "MODEL_ACCESS_DENIED" ||
-                fail.errorCategory == "MODEL_RETIRED" ||
-                fail.errorCategory == "UNSUPPORTED_FORMAT"
+            val ownerAccepted = ModelRegistrationProfileCodec.isOwnerAccepted(m.capabilityTestSummary)
+            val permanentlyBlockedModel = !ownerAccepted && (
+                fail.status == ProviderHealthStatus.MODEL_UNAVAILABLE ||
+                    fail.errorCategory == "MODEL_UNAVAILABLE" ||
+                    fail.errorCategory == "MODEL_ACCESS_DENIED" ||
+                    fail.errorCategory == "MODEL_RETIRED" ||
+                    fail.errorCategory == "UNSUPPORTED_FORMAT"
+                )
             modelDao.updateModel(
                 m.copy(
-                    isEnabled = if (permanentlyBlockedModel) false else m.isEnabled,
+                    isEnabled = if (ownerAccepted) true else if (permanentlyBlockedModel) false else m.isEnabled,
                     lastTestStatus = if (fail.errorCategory == "UNSUPPORTED_CAPABILITY") m.lastTestStatus else fail.status,
                     lastCheckedAt = now,
                     lastErrorCategory = fail.errorCategory,
-                    retryEligible = !permanentlyBlockedModel && fail.status != ProviderHealthStatus.INVALID_KEY,
+                    retryEligible = ownerAccepted || (!permanentlyBlockedModel && fail.status != ProviderHealthStatus.INVALID_KEY),
                     failureCount = m.failureCount + 1,
                     supportsJsonMode = if (fail.errorCategory == "UNSUPPORTED_CAPABILITY") false else m.supportsJsonMode,
-                    accountAccessStatus = if (permanentlyBlockedModel) "UNAVAILABLE" else m.accountAccessStatus,
+                    accountAccessStatus = when {
+                        ownerAccepted -> "OWNER_ACCEPTED"
+                        permanentlyBlockedModel -> "UNAVAILABLE"
+                        else -> m.accountAccessStatus
+                    },
                     statusReason = fail.reason
                 )
             )

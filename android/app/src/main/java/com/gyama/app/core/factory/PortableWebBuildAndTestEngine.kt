@@ -31,14 +31,30 @@ class PortableWebBuildAndTestEngine(
         val files = workspaceManager.listWorkspaceFiles(projectDir)
         val fileMap = files.associateBy { it.relativePath }
 
-        for (req in requiredFiles) {
-            if (!fileMap.containsKey(req)) {
-                diagnostics += BuildDiagnostic(
-                    filePath = req,
-                    lineNumber = 1,
-                    category = "MISSING_FILE",
-                    message = "Required project file '$req' is missing from workspace."
-                )
+        if (targetPlatform == TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN) {
+            val allPaths = files.map { it.relativePath }
+            if (findAndroidRoleFile(allPaths, AndroidFileRole.MAIN_ACTIVITY) == null) {
+                diagnostics += BuildDiagnostic("app/src/main/java/com/generated/app/MainActivity.kt", 1, "MISSING_FILE", "Required Android MainActivity.kt is missing from workspace.")
+            }
+            if (findAndroidRoleFile(allPaths, AndroidFileRole.STORAGE) == null) {
+                diagnostics += BuildDiagnostic("app/src/main/java/com/generated/app/AppStorage.kt", 1, "MISSING_FILE", "Required Android AppStorage.kt persistence module is missing from workspace.")
+            }
+            if (findAndroidRoleFile(allPaths, AndroidFileRole.LOGIC) == null) {
+                diagnostics += BuildDiagnostic("app/src/main/java/com/generated/app/AppLogic.kt", 1, "MISSING_FILE", "Required Android Kotlin domain logic module (*Logic*.kt) is missing from workspace.")
+            }
+            if (findAndroidRoleFile(allPaths, AndroidFileRole.MANIFEST) == null) {
+                diagnostics += BuildDiagnostic("app/src/main/AndroidManifest.xml", 1, "MISSING_FILE", "Required AndroidManifest.xml is missing from workspace.")
+            }
+        } else {
+            for (req in requiredFiles) {
+                if (!fileMap.containsKey(req)) {
+                    diagnostics += BuildDiagnostic(
+                        filePath = req,
+                        lineNumber = 1,
+                        category = "MISSING_FILE",
+                        message = "Required project file '$req' is missing from workspace."
+                    )
+                }
             }
         }
 
@@ -122,7 +138,7 @@ class PortableWebBuildAndTestEngine(
 
         // 5. Kotlin / Gradle build script static verification
         contents.filterKeys { it.endsWith(".kt", ignoreCase = true) || it.endsWith(".kts", ignoreCase = true) }.forEach { (path, kt) ->
-            diagnostics += inspectBalancedBracesSimple(path, kt, "KOTLIN_SYNTAX")
+            diagnostics += inspectKotlinDelimiters(path, kt)
             if (path.endsWith(".kt", ignoreCase = true) && !kt.contains("package ") && !kt.contains("fun ")) {
                 diagnostics += BuildDiagnostic(path, 1, "KOTLIN_STRUCTURE", "Kotlin source '$path' lacks package/function declarations.")
             }
@@ -360,17 +376,39 @@ class PortableWebBuildAndTestEngine(
             cases += TestCaseResult(id, name, ok, ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L), msg)
         }
 
-        val mainKt = workspaceManager.readWorkspaceFile(projectDir, "app/src/main/java/com/generated/app/MainActivity.kt").getOrNull().orEmpty()
-        val storageKt = workspaceManager.readWorkspaceFile(projectDir, "app/src/main/java/com/generated/app/AppStorage.kt").getOrNull().orEmpty()
-        val logicKt = workspaceManager.readWorkspaceFile(projectDir, "app/src/main/java/com/generated/app/AppLogic.kt").getOrNull().orEmpty()
-        val manifest = workspaceManager.readWorkspaceFile(projectDir, "app/src/main/AndroidManifest.xml").getOrNull().orEmpty()
-        val testKt = workspaceManager.readWorkspaceFile(projectDir, "app/src/test/java/com/generated/app/AppLogicTest.kt").getOrNull().orEmpty()
-        val combined = "$mainKt\n$logicKt\n$storageKt".lowercase()
+        val allFiles = workspaceManager.listWorkspaceFiles(projectDir).map { it.relativePath }
+        val mainPath = findAndroidRoleFile(allFiles, AndroidFileRole.MAIN_ACTIVITY) ?: "app/src/main/java/com/generated/app/MainActivity.kt"
+        val storagePath = findAndroidRoleFile(allFiles, AndroidFileRole.STORAGE) ?: "app/src/main/java/com/generated/app/AppStorage.kt"
+        val logicPath = findAndroidRoleFile(allFiles, AndroidFileRole.LOGIC) ?: "app/src/main/java/com/generated/app/AppLogic.kt"
+        val manifestPath = findAndroidRoleFile(allFiles, AndroidFileRole.MANIFEST) ?: "app/src/main/AndroidManifest.xml"
+        val testPath = findAndroidRoleFile(allFiles, AndroidFileRole.TEST) ?: "app/src/test/java/com/generated/app/AppLogicTest.kt"
+
+        val mainKt = workspaceManager.readWorkspaceFile(projectDir, mainPath).getOrNull().orEmpty()
+        val storageKt = workspaceManager.readWorkspaceFile(projectDir, storagePath).getOrNull().orEmpty()
+        val logicKt = workspaceManager.readWorkspaceFile(projectDir, logicPath).getOrNull().orEmpty()
+        val manifest = workspaceManager.readWorkspaceFile(projectDir, manifestPath).getOrNull().orEmpty()
+        val testKt = workspaceManager.readWorkspaceFile(projectDir, testPath).getOrNull().orEmpty()
+        val extraKtCombined = allFiles
+            .filter { it.endsWith(".kt", ignoreCase = true) && it != testPath }
+            .joinToString("\n") { p -> workspaceManager.readWorkspaceFile(projectDir, p).getOrNull().orEmpty() }
+        val combined = "$mainKt\n$logicKt\n$storageKt\n$extraKtCombined".lowercase()
 
         recordCase("T1_ANDROID_FILES_PRESENT", "Android Kotlin sources and AndroidManifest exist") {
-            val missing = TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN.requiredBuildFiles.filter { !File(projectDir, it).exists() }
-            if (missing.isEmpty()) true to "All core Android Kotlin & Manifest files present (zero web files)."
-            else false to "Missing Android file(s): ${missing.joinToString(", ")}"
+            val missingRoles = mutableListOf<String>()
+            if (findAndroidRoleFile(allFiles, AndroidFileRole.MAIN_ACTIVITY) == null) missingRoles += "MainActivity.kt"
+            if (findAndroidRoleFile(allFiles, AndroidFileRole.STORAGE) == null) missingRoles += "AppStorage.kt"
+            if (findAndroidRoleFile(allFiles, AndroidFileRole.LOGIC) == null) missingRoles += "AppLogic.kt"
+            if (findAndroidRoleFile(allFiles, AndroidFileRole.MANIFEST) == null) missingRoles += "AndroidManifest.xml"
+            val hasWebFiles = allFiles.any {
+                it.endsWith(".html", ignoreCase = true) ||
+                    it.endsWith(".css", ignoreCase = true) ||
+                    it.endsWith(".js", ignoreCase = true)
+            }
+            when {
+                hasWebFiles -> false to "Unexpected web HTML/CSS/JS file found in Android Native Kotlin target."
+                missingRoles.isEmpty() -> true to "All core Android Kotlin & Manifest files present (zero web files)."
+                else -> false to "Missing Android file(s): ${missingRoles.joinToString(", ")}"
+            }
         }
         recordCase("T2_KOTLIN_MANIFEST_SYNTAX", "Kotlin, Gradle KTS, and Manifest build checks pass") {
             val build = runBuildVerification(projectDir, TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN)
@@ -412,9 +450,16 @@ class PortableWebBuildAndTestEngine(
             else false to "AppStorage.kt must implement local persistence with try/catch error handling."
         }
         recordCase("T6_INPUT_VALIDATION_GUARD", "Kotlin input validation guard & error feedback verified") {
-            val hasGuard = logicKt.contains("isBlank") || logicKt.contains("trim()") || logicKt.contains("toDoubleOrNull") || logicKt.contains("toIntOrNull")
+            val ktSources = "$logicKt\n$mainKt"
+            val hasGuard = ktSources.contains("isBlank") ||
+                ktSources.contains("isNotBlank") ||
+                ktSources.contains("trim()") ||
+                ktSources.contains("toDoubleOrNull") ||
+                ktSources.contains("toIntOrNull") ||
+                ktSources.contains("IllegalArgumentException") ||
+                ktSources.contains("require(")
             if (hasGuard) true to "Kotlin input validation guard verified."
-            else false to "AppLogic.kt lacks input validation (isBlank/trim/toDoubleOrNull)."
+            else false to "$logicPath lacks input validation (isBlank/trim/toDoubleOrNull)."
         }
         recordCase("T7_FEATURE_REQUIREMENTS_MATCH", "Generated Kotlin app satisfies requirements checklist") {
             if (expectedFeatures.isEmpty()) true to "No custom constraints."
@@ -425,9 +470,10 @@ class PortableWebBuildAndTestEngine(
             }
         }
         recordCase("T8_TEST_RUNNER_SUITE", "Android unit test suite AppLogicTest.kt verified") {
-            val hasTests = testKt.contains("@Test") && (testKt.contains("assertEquals") || testKt.contains("assertTrue"))
-            if (hasTests) true to "AppLogicTest.kt JUnit assertions verified."
-            else false to "app/src/test/java/com/generated/app/AppLogicTest.kt missing @Test assertions."
+            val hasTests = testKt.contains("@Test") &&
+                (testKt.contains("assertEquals") || testKt.contains("assertTrue") || testKt.contains("assertFalse") || testKt.contains("assertNotNull"))
+            if (hasTests) true to "$testPath JUnit assertions verified."
+            else false to "$testPath missing @Test assertions."
         }
 
         val passedCount = cases.count { it.passed }
@@ -1114,22 +1160,197 @@ class PortableWebBuildAndTestEngine(
         return JsInspectionResult(diags, declared, domRefs)
     }
 
-    private fun inspectBalancedBracesSimple(path: String, text: String, category: String): List<BuildDiagnostic> {
-        var depth = 0
-        var line = 1
-        text.forEach { c ->
-            if (c == '\n') line++
-            if (c == '{') depth++
-            if (c == '}') depth--
-            if (depth < 0) {
-                return listOf(BuildDiagnostic(path, line, category, "Unexpected closing '}' in $path."))
+    private enum class AndroidFileRole {
+        MAIN_ACTIVITY,
+        STORAGE,
+        LOGIC,
+        MANIFEST,
+        TEST
+    }
+
+    private fun findAndroidRoleFile(paths: List<String>, role: AndroidFileRole): String? {
+        return when (role) {
+            AndroidFileRole.MAIN_ACTIVITY -> paths.firstOrNull {
+                it.endsWith("/MainActivity.kt", ignoreCase = true) || it.equals("MainActivity.kt", ignoreCase = true)
+            } ?: paths.firstOrNull {
+                it.endsWith("Activity.kt", ignoreCase = true) && !it.contains("/test/", ignoreCase = true)
+            }
+            AndroidFileRole.STORAGE -> paths.firstOrNull {
+                it.endsWith(".kt", ignoreCase = true) &&
+                    !it.contains("/test/", ignoreCase = true) &&
+                    it.substringAfterLast('/').contains("storage", ignoreCase = true)
+            }
+            AndroidFileRole.LOGIC -> paths.firstOrNull {
+                it.endsWith(".kt", ignoreCase = true) &&
+                    !it.contains("/test/", ignoreCase = true) &&
+                    it.substringAfterLast('/').contains("logic", ignoreCase = true)
+            } ?: paths.firstOrNull {
+                it.endsWith(".kt", ignoreCase = true) &&
+                    !it.contains("/test/", ignoreCase = true) &&
+                    !it.substringAfterLast('/').contains("activity", ignoreCase = true) &&
+                    !it.substringAfterLast('/').contains("storage", ignoreCase = true)
+            }
+            AndroidFileRole.MANIFEST -> paths.firstOrNull {
+                it.endsWith("AndroidManifest.xml", ignoreCase = true)
+            }
+            AndroidFileRole.TEST -> paths.firstOrNull {
+                it.endsWith(".kt", ignoreCase = true) &&
+                    (it.contains("/test/", ignoreCase = true) || it.substringAfterLast('/').endsWith("Test.kt", ignoreCase = true))
             }
         }
-        return if (depth != 0) {
-            listOf(BuildDiagnostic(path, line, category, "Unclosed '{' brace(s) in $path."))
-        } else {
-            emptyList()
+    }
+
+    /**
+     * Kotlin / Gradle KTS delimiter & string/comment lexer.
+     * Accurately ignores `//` comments, nested `/* ... */` block comments,
+     * raw `"""..."""` strings, `"..."` strings with `${...}` template interpolation,
+     * and `'{'` char literals so valid Kotlin never produces false-positive syntax failures.
+     */
+    private fun inspectKotlinDelimiters(path: String, kt: String): List<BuildDiagnostic> {
+        val diags = mutableListOf<BuildDiagnostic>()
+        data class KotlinFrame(val open: Char, val line: Int, val resumeQuote: String? = null)
+
+        val stack = ArrayDeque<KotlinFrame>()
+        var i = 0
+        var line = 1
+        var inLineComment = false
+        var blockCommentDepth = 0
+        var blockCommentLine = 1
+        var activeStringDelimiter: String? = null
+        var stringStartLine = 1
+
+        while (i < kt.length) {
+            val c = kt[i]
+            val next = if (i + 1 < kt.length) kt[i + 1] else '\u0000'
+            if (c == '\n') line++
+
+            if (inLineComment) {
+                if (c == '\n') inLineComment = false
+                i++
+                continue
+            }
+
+            if (blockCommentDepth > 0) {
+                if (c == '/' && next == '*') {
+                    blockCommentDepth++
+                    i += 2
+                    continue
+                }
+                if (c == '*' && next == '/') {
+                    blockCommentDepth--
+                    i += 2
+                    continue
+                }
+                i++
+                continue
+            }
+
+            if (activeStringDelimiter != null) {
+                val delim = activeStringDelimiter
+                if (delim == "\"\"\"") {
+                    if (c == '$' && next == '{') {
+                        stack.addLast(KotlinFrame('{', line, resumeQuote = delim))
+                        activeStringDelimiter = null
+                        i += 2
+                        continue
+                    }
+                    if (kt.startsWith("\"\"\"", i)) {
+                        // Consume runs of >3 quotes cleanly as closing `"""`
+                        var endIdx = i + 3
+                        while (endIdx < kt.length && kt[endIdx] == '"') endIdx++
+                        activeStringDelimiter = null
+                        i = endIdx
+                        continue
+                    }
+                    i++
+                    continue
+                } else {
+                    // Single-line "..." string literal
+                    if (c == '\n') {
+                        diags += BuildDiagnostic(path, stringStartLine, "KOTLIN_SYNTAX", "Unterminated string literal in $path.")
+                        activeStringDelimiter = null
+                        i++
+                        continue
+                    }
+                    if (c == '\\') {
+                        i += if (next != '\u0000') 2 else 1
+                        continue
+                    }
+                    if (c == '$' && next == '{') {
+                        stack.addLast(KotlinFrame('{', line, resumeQuote = delim))
+                        activeStringDelimiter = null
+                        i += 2
+                        continue
+                    }
+                    if (c == '"') {
+                        activeStringDelimiter = null
+                    }
+                    i++
+                    continue
+                }
+            }
+
+            if (c == '/' && next == '/') {
+                inLineComment = true
+                i += 2
+                continue
+            }
+            if (c == '/' && next == '*') {
+                blockCommentDepth = 1
+                blockCommentLine = line
+                i += 2
+                continue
+            }
+            if (kt.startsWith("\"\"\"", i)) {
+                activeStringDelimiter = "\"\"\""
+                stringStartLine = line
+                i += 3
+                continue
+            }
+            if (c == '"') {
+                activeStringDelimiter = "\""
+                stringStartLine = line
+                i++
+                continue
+            }
+            if (c == '\'') {
+                // Skip Kotlin char literal ('{', '}', '\n', '\u0000', etc.)
+                var j = i + 1
+                if (j < kt.length && kt[j] == '\\') j += 2 else if (j < kt.length) j++
+                if (j < kt.length && kt[j] == '\'') {
+                    i = j + 1
+                    continue
+                }
+            }
+
+            if (c == '(' || c == '{' || c == '[') {
+                stack.addLast(KotlinFrame(c, line))
+            } else if (c == ')' || c == '}' || c == ']') {
+                val expected = when (c) { ')' -> '('; '}' -> '{'; else -> '[' }
+                val top = stack.removeLastOrNull()
+                if (top == null) {
+                    diags += BuildDiagnostic(path, line, "KOTLIN_SYNTAX", "Unexpected closing '$c' in $path.")
+                } else if (top.open != expected) {
+                    diags += BuildDiagnostic(path, line, "KOTLIN_SYNTAX", "Mismatched '$c' (expected closing for '${top.open}' at line ${top.line}) in $path.")
+                } else if (top.resumeQuote != null) {
+                    activeStringDelimiter = top.resumeQuote
+                    stringStartLine = top.line
+                }
+            }
+            i++
         }
+
+        if (blockCommentDepth > 0) {
+            diags += BuildDiagnostic(path, blockCommentLine, "KOTLIN_SYNTAX", "Unclosed /* block comment in $path.")
+        }
+        if (activeStringDelimiter != null) {
+            diags += BuildDiagnostic(path, stringStartLine, "KOTLIN_SYNTAX", "Unterminated string literal in $path.")
+        }
+        while (stack.isNotEmpty()) {
+            val unclosed = stack.removeLast()
+            diags += BuildDiagnostic(path, unclosed.line, "KOTLIN_SYNTAX", "Unclosed '${unclosed.open}' brace(s) in $path.")
+        }
+        return diags
     }
 }
 
@@ -1221,6 +1442,7 @@ object FeatureRequirementExtractor {
         "specific", "extra", "other", "multiple", "single", "various", "all", "keep", "track",
         "tracking", "manage", "management", "organizing", "organize", "help", "work", "working",
         "works", "ready", "safe", "secure", "zero", "cost", "free", "internet", "network",
+        "any", "many", "few", "much", "very", "more", "most", "own", "via", "per", "set", "get", "run",
         "generate", "generator", "strong", "session", "sessions", "total", "totals", "summary",
         "seamless", "effortless", "polished", "vibrant", "robust", "versatile", "bespoke",
         "elegant", "instant", "dynamic", "awesome", "amazing", "better", "faster", "easier"
@@ -1359,6 +1581,7 @@ object FeatureRequirementExtractor {
             "clipboard", "copy" -> Regex("""\b(clipboard|copy|execcommand)\b""").containsMatchIn(combinedCodeLower)
             "export", "csv" -> Regex("""\b(export|download|blob|csv)\b""").containsMatchIn(combinedCodeLower)
             "search", "filter" -> Regex("""\b(search|filter|query|find)\b""").containsMatchIn(combinedCodeLower)
+            "recording" -> combinedCodeLower.contains("record")
             "history" -> Regex("""\b(history|recent|log|entries)\b""").containsMatchIn(combinedCodeLower)
             "chart", "charts", "graph" -> Regex("""\b(chart|charts|graph|canvas|svg|bar)\b""").containsMatchIn(combinedCodeLower)
             "category", "categories" -> Regex("""\b(category|categories|tag|group)\b""").containsMatchIn(combinedCodeLower)

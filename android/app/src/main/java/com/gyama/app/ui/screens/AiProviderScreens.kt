@@ -262,6 +262,8 @@ fun AiProvidersScreen(
                     }
                 },
                 onEditPricing = { pricingDialogModel = model },
+                onAcceptByOwner = { aiViewModel.acceptModelByOwner(bundle.provider.id, model) },
+                onRevokeOwnerAcceptance = { aiViewModel.revokeOwnerModelAcceptance(model) },
                 onDismiss = { detailsDialogTarget = null }
             )
         } else {
@@ -562,6 +564,7 @@ fun AiProvidersScreen(
                     },
                     onUpdateModelPricing = { pricingDialogModel = it },
                     onToggleModel = { model, enabled -> aiViewModel.toggleModelEnabled(model, enabled) },
+                    onAcceptModelByOwner = { model -> aiViewModel.acceptModelByOwner(bundle.provider.id, model) },
                     onSetDefaultModel = { aiViewModel.setDefaultModel(it) },
                     onDeleteModel = { aiViewModel.deleteModel(it) },
                     onOpenUrl = { url -> openExternalHttpsUrl(context, url) }
@@ -580,6 +583,7 @@ fun AiProvidersScreen(
                     busyProviderId = aiState.busyProviderId,
                     onToggleExpanded = { showRejectedDrawer = !showRejectedDrawer },
                     onOpenModelDetails = { bundle, model -> detailsDialogTarget = bundle.provider.id to model.modelId },
+                    onAcceptByOwner = { bundle, model -> aiViewModel.acceptModelByOwner(bundle.provider.id, model) },
                     onRetryModel = { bundle, model, eval ->
                         if (eval.isBillable || eval.status == ModelAvailabilityStatus.UNKNOWN_CHECKING) {
                             billableTestConfirmModel = bundle.provider.id to model
@@ -819,6 +823,7 @@ private fun ConnectedProviderCard(
     onTestModel: (AiModelEntity, ModelPolicyEvaluation) -> Unit,
     onUpdateModelPricing: (AiModelEntity) -> Unit,
     onToggleModel: (AiModelEntity, Boolean) -> Unit,
+    onAcceptModelByOwner: (AiModelEntity) -> Unit,
     onSetDefaultModel: (AiModelEntity) -> Unit,
     onDeleteModel: (AiModelEntity) -> Unit,
     onOpenUrl: (String) -> Unit
@@ -971,8 +976,13 @@ private fun ConnectedProviderCard(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    TextButton(onClick = { onTestModel(model, eval) }, enabled = !isBusy) {
-                                        Text(AppStrings.get(lang, "ai_test_now_short"))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        TextButton(onClick = { onAcceptModelByOwner(model) }, enabled = !isBusy) {
+                                            Text(AppStrings.get(lang, "ai_accept_model_owner_short"))
+                                        }
+                                        TextButton(onClick = { onTestModel(model, eval) }, enabled = !isBusy) {
+                                            Text(AppStrings.get(lang, "ai_test_now_short"))
+                                        }
                                     }
                                 }
                             }
@@ -1239,6 +1249,14 @@ private fun WorkingModelRow(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary
             )
+            eval.ownerAcceptedBy?.let { owner ->
+                Text(
+                    text = "✓ ${AppStrings.get(lang, "ai_owner_accepted_badge")} ($owner)",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
 
             // Layer 2: Model Self-Reported Registration Profile
             if (selfProfile != null) {
@@ -1283,6 +1301,7 @@ private fun RejectedModelsByErrorDrawer(
     busyProviderId: String?,
     onToggleExpanded: () -> Unit,
     onOpenModelDetails: (AiProviderBundle, AiModelEntity) -> Unit,
+    onAcceptByOwner: (AiProviderBundle, AiModelEntity) -> Unit,
     onRetryModel: (AiProviderBundle, AiModelEntity, ModelPolicyEvaluation) -> Unit
 ) {
     var expandedBucket by remember { mutableStateOf<ModelErrorBucket?>(null) }
@@ -1383,6 +1402,15 @@ private fun RejectedModelsByErrorDrawer(
                                                 }
                                                 if (bucket != ModelErrorBucket.NON_CHAT && entry.bundle.activeKeyCount > 0) {
                                                     TextButton(
+                                                        onClick = { onAcceptByOwner(entry.bundle, entry.model) },
+                                                        enabled = busyProviderId != entry.bundle.provider.id
+                                                    ) {
+                                                        Text(
+                                                            text = AppStrings.get(lang, "ai_accept_model_owner_short"),
+                                                            color = MaterialTheme.colorScheme.primary
+                                                        )
+                                                    }
+                                                    TextButton(
                                                         onClick = { onRetryModel(entry.bundle, entry.model, entry.evaluation) },
                                                         enabled = busyProviderId != entry.bundle.provider.id
                                                     ) {
@@ -1449,6 +1477,7 @@ private fun UnconfiguredProviderCompactRow(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ModelDetailsDialog(
     bundle: AiProviderBundle,
@@ -1458,6 +1487,8 @@ private fun ModelDetailsDialog(
     isBusy: Boolean,
     onAskModelNow: () -> Unit,
     onEditPricing: () -> Unit,
+    onAcceptByOwner: () -> Unit,
+    onRevokeOwnerAcceptance: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val profile = remember(model.capabilityTestSummary) {
@@ -1505,6 +1536,14 @@ private fun ModelDetailsDialog(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        if (eval.ownerAcceptedBy != null) {
+                            Text(
+                                text = "✓ ${AppStrings.get(lang, "ai_owner_accepted_badge")}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
                         if (eval.lastErrorCategory.isNotBlank()) {
                             Text(
                                 text = "Last Error: ${eval.lastErrorCategory} — ${model.statusReason.ifBlank { eval.explanation }}",
@@ -1566,9 +1605,23 @@ private fun ModelDetailsDialog(
             }
         },
         confirmButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 TextButton(onClick = onEditPricing) {
                     Text(AppStrings.get(lang, "ai_update_pricing"))
+                }
+                if (model.isChatCapable) {
+                    if (eval.ownerAcceptedBy != null) {
+                        TextButton(onClick = onRevokeOwnerAcceptance) {
+                            Text(AppStrings.get(lang, "ai_revoke_owner_accept_btn"), color = MaterialTheme.colorScheme.error)
+                        }
+                    } else {
+                        Button(onClick = onAcceptByOwner) {
+                            Text(AppStrings.get(lang, "ai_accept_model_owner_short"))
+                        }
+                    }
                 }
                 if (bundle.activeKeyCount > 0) {
                     Button(onClick = onAskModelNow, enabled = !isBusy) {

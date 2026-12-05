@@ -484,6 +484,28 @@ class AiProviderViewModel(
         }
     }
 
+    fun acceptModelByOwner(providerId: String, model: AiModelEntity) {
+        safeLaunch {
+            repository.acceptModelByOwner(providerId, model)
+            _banner.value = AiActionBanner(
+                isError = false,
+                messageKey = "ai_model_owner_accepted_banner",
+                detail = model.modelId
+            )
+        }
+    }
+
+    fun revokeOwnerModelAcceptance(model: AiModelEntity) {
+        safeLaunch {
+            repository.revokeOwnerModelAcceptance(model)
+            _banner.value = AiActionBanner(
+                isError = false,
+                messageKey = "ai_model_owner_revoked_banner",
+                detail = model.modelId
+            )
+        }
+    }
+
     fun updateModelPricing(
         model: AiModelEntity,
         inputPricePerMillionUsd: Double?,

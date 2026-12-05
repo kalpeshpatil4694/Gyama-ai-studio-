@@ -355,6 +355,12 @@ object AppStrings {
         "ai_err_bucket_outage" to "प्रदाता तात्पुरता अनुपलब्ध (5xx / Network)",
         "ai_err_bucket_paid_required" to "सशुल्क / अज्ञात किंमत (मंजुरी आवश्यक)",
         "ai_err_bucket_other" to "इतर त्रुटी",
+        "ai_accept_model_owner_btn" to "मॉडेल स्वीकारा (Kalpesh / Owner)",
+        "ai_accept_model_owner_short" to "स्वीकारा (Owner)",
+        "ai_owner_accepted_badge" to "स्वीकृत: Kalpesh (Owner)",
+        "ai_revoke_owner_accept_btn" to "मालक मान्यता काढा",
+        "ai_model_owner_accepted_banner" to "Kalpesh (Owner) कडून मॉडेल चालवण्यास स्वीकृत — Reject यादीतून काढले",
+        "ai_model_owner_revoked_banner" to "मालक मान्यता काढली",
 
         // Autonomous Software Product Factory (17-Stage Lifecycle & Multi-Agent System)
         "factory_section_title" to "स्वयंचलित सॉफ्टवेअर फॅक्टरी (१७ टप्पे)",
@@ -719,6 +725,12 @@ object AppStrings {
         "ai_err_bucket_outage" to "Provider Outage / Network (5xx)",
         "ai_err_bucket_paid_required" to "Paid / Unknown Cost (Approval Required)",
         "ai_err_bucket_other" to "Other Errors",
+        "ai_accept_model_owner_btn" to "Accept Model (Kalpesh / Owner)",
+        "ai_accept_model_owner_short" to "Accept (Owner)",
+        "ai_owner_accepted_badge" to "Accepted by Kalpesh (Owner)",
+        "ai_revoke_owner_accept_btn" to "Remove Owner Acceptance",
+        "ai_model_owner_accepted_banner" to "Model accepted by Kalpesh (Owner) for execution",
+        "ai_model_owner_revoked_banner" to "Owner acceptance removed",
 
         // Autonomous Software Product Factory (17-Stage Lifecycle & Multi-Agent System)
         "factory_section_title" to "Autonomous Product Factory (17 Stages)",

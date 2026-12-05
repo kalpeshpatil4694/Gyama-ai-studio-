@@ -120,14 +120,17 @@ class AiRoutingEngine(
             if (providerKeys.isEmpty()) continue
 
             val providerModels = models.filter {
+                val ownerAccepted = ModelRegistrationProfileCodec.isOwnerAccepted(it.capabilityTestSummary)
                 it.providerId == provider.id &&
                     it.isEnabled &&
                     it.isChatCapable &&
-                    (it.isDiscovered || it.accountAccessStatus.equals("MANUAL", ignoreCase = true)) &&
+                    (ownerAccepted || it.isDiscovered || it.accountAccessStatus.equals("MANUAL", ignoreCase = true)) &&
                     !it.accountAccessStatus.equals("NON_CHAT", ignoreCase = true) &&
-                    !it.accountAccessStatus.equals("UNAVAILABLE", ignoreCase = true) &&
-                    !it.accountAccessStatus.equals("NEEDS_REVALIDATION", ignoreCase = true) &&
-                    !it.accountAccessStatus.equals("SEEDED_REMOVED", ignoreCase = true)
+                    (ownerAccepted || (
+                        !it.accountAccessStatus.equals("UNAVAILABLE", ignoreCase = true) &&
+                            !it.accountAccessStatus.equals("NEEDS_REVALIDATION", ignoreCase = true) &&
+                            !it.accountAccessStatus.equals("SEEDED_REMOVED", ignoreCase = true)
+                        ))
             }
             for (model in providerModels) {
                 if (model.modelId in request.excludedModelIds) continue
@@ -159,7 +162,8 @@ class AiRoutingEngine(
 
                 val isZeroCostOrCovered = eval.status == ModelAvailabilityStatus.READY_FREE_QUOTA ||
                     eval.status == ModelAvailabilityStatus.READY_SUBSCRIPTION ||
-                    eval.status == ModelAvailabilityStatus.READY_CREDITS
+                    eval.status == ModelAvailabilityStatus.READY_CREDITS ||
+                    eval.ownerAcceptedBy != null
 
                 val isExplicitlyAuthorizedPaid = eval.status == ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED &&
                     eval.eligibleForAutoRouting &&
@@ -169,17 +173,18 @@ class AiRoutingEngine(
                 if (!isZeroCostOrCovered && !isExplicitlyAuthorizedPaid) continue
 
                 // Check per-task spending cap if billable
-                if (isExplicitlyAuthorizedPaid) {
+                if (isExplicitlyAuthorizedPaid && eval.ownerAcceptedBy == null) {
                     val perTaskCap = provider.paidPerTaskLimitUsd
                     val estCost = eval.estimatedRequestCostUsd ?: 0.0
                     if (perTaskCap > 0.0 && estCost > perTaskCap) continue
                 }
 
-                val rank = when (eval.status) {
-                    ModelAvailabilityStatus.READY_FREE_QUOTA -> 0
-                    ModelAvailabilityStatus.READY_SUBSCRIPTION -> 1
-                    ModelAvailabilityStatus.READY_CREDITS -> 2
-                    ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED -> 3
+                val rank = when {
+                    eval.ownerAcceptedBy != null -> 0
+                    eval.status == ModelAvailabilityStatus.READY_FREE_QUOTA -> 0
+                    eval.status == ModelAvailabilityStatus.READY_SUBSCRIPTION -> 1
+                    eval.status == ModelAvailabilityStatus.READY_CREDITS -> 2
+                    eval.status == ModelAvailabilityStatus.PAID_APPROVAL_REQUIRED -> 3
                     else -> 9
                 }
 
@@ -335,8 +340,8 @@ class AiRoutingEngine(
                 nowMillis = nowMillis
             )
             if (!eval.eligibleForAutoRouting) continue
-            if (eval.isBillable && eval.paidUsageAuthorization != PaidUsageAuthorizationState.ENABLED_WITH_CAP) continue
-            if (eval.isBillable && !allowPaidCandidates) continue
+            if (eval.isBillable && eval.paidUsageAuthorization != PaidUsageAuthorizationState.ENABLED_WITH_CAP && eval.ownerAcceptedBy == null) continue
+            if (eval.isBillable && !allowPaidCandidates && eval.ownerAcceptedBy == null) continue
 
             val secret = apiKeyManager.getSecretForTransport(candidate.key.id) ?: continue
             attemptedPairs += pairKey

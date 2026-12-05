@@ -330,7 +330,7 @@ class AutonomousProductFactoryTest {
             val updatedProject = db.projectDao().getProjectById(projectId)!!
             assertEquals(ProjectStatus.COMPLETED, updatedProject.status)
             val tasks = db.taskDao().getTasksForProjectSnapshot(projectId)
-            assertEquals(6, tasks.size)
+            assertTrue("Expected > 6 dynamic Room tasks, found ${tasks.size}", tasks.size > 6)
             assertTrue(tasks.all { it.status == TaskStatus.DONE })
             val deliverables = db.deliverableDao().observeDeliverables().first()
             assertTrue(deliverables.any { it.projectId == projectId && it.format == "ZIP" })

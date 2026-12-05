@@ -557,41 +557,15 @@ class ProductFactoryRepository(
                     }
 
                     FactoryStage.DEVELOPMENT_PLANNING -> {
-                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.PLANNING_AGENT, inputSummary = "Syncing Room development tasks")
+                        markStage(stage, StageStatus.RUNNING, FactoryAgentRole.PLANNING_AGENT, inputSummary = "Building dynamic Room development tasks from requirements")
                         val existingTitles = taskDao.getTasksForProjectSnapshot(project.id).map { it.title }.toSet()
-                        val plannedTasks = when (targetPlatform) {
-                            TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> listOf(
-                                "[FRONTEND] Build Compose MainActivity.kt & build.gradle.kts",
-                                "[DATABASE] Implement safe AppStorage.kt persistence",
-                                "[BACKEND] Implement Kotlin domain logic & AndroidManifest.xml",
-                                "[QA] Run Kotlin static verifier & AppLogicTest.kt",
-                                "[SECURITY] Audit secrets, unsafe exec & path safety",
-                                "[EXECUTIVE] Package verified docs & Android ZIP"
-                            )
-                            TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> listOf(
-                                "[FRONTEND] Build interactive main.py & requirements.txt",
-                                "[DATABASE] Implement safe JSON persistence (storage.py)",
-                                "[BACKEND] Implement Python domain logic & validation (app_logic.py)",
-                                "[QA] Run Python verifier & unittest suite (tests/test_app.py)",
-                                "[SECURITY] Audit secrets, eval/exec & path safety",
-                                "[EXECUTIVE] Package verified docs & Python ZIP"
-                            )
-                            else -> {
-                                val backendTaskTitle = if (isCrudDomain) {
-                                    "[BACKEND] Implement core CRUD, validation & error handling (app.js)"
-                                } else {
-                                    "[BACKEND] Implement domain logic, validation & calculations (app.js)"
-                                }
-                                listOf(
-                                    "[FRONTEND] Build responsive UI layout (index.html, styles.css)",
-                                    "[DATABASE] Implement safe localStorage persistence (storage.js)",
-                                    backendTaskTitle,
-                                    "[QA] Run build verifier & automated tests (tests/run_tests.html)",
-                                    "[SECURITY] Audit secrets, XSS & path safety",
-                                    "[EXECUTIVE] Package verified docs & deliverable ZIP"
-                                )
-                            }
-                        }
+                        val plannedTasks = buildDynamicDevelopmentTasks(
+                            project = project,
+                            targetPlatform = targetPlatform,
+                            requirementsSummary = requirementsSummary,
+                            featureKeywords = featureKeywords,
+                            isCrudDomain = isCrudDomain
+                        )
                         val createdNow = mutableListOf<String>()
                         val ts = System.currentTimeMillis()
                         for (title in plannedTasks) {
@@ -600,7 +574,7 @@ class ProductFactoryRepository(
                                     TaskEntity(
                                         projectId = project.id,
                                         title = title,
-                                        notes = "Assigned to GYAMA Specialist Team",
+                                        notes = "Assigned by GYAMA Planning Agent",
                                         status = TaskStatus.TODO,
                                         createdAt = ts,
                                         updatedAt = ts
@@ -613,7 +587,7 @@ class ProductFactoryRepository(
                             stage,
                             StageStatus.COMPLETED,
                             FactoryAgentRole.PLANNING_AGENT,
-                            outputSummary = "Planned ${plannedTasks.size} Room tasks (${createdNow.size} newly added)."
+                            outputSummary = "Planned ${plannedTasks.size} dynamic Room tasks (${createdNow.size} newly added)."
                         )
                         stageIdx++
                     }
@@ -762,9 +736,8 @@ class ProductFactoryRepository(
                             when (targetPlatform) {
                                 TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> {
                                     // Team 1: Frontend Kotlin Compose Activity + Gradle
-                                    if ("app/src/main/java/com/generated/app/MainActivity.kt" !in accumulatedFiles ||
-                                        "app/build.gradle.kts" !in accumulatedFiles
-                                    ) {
+                                    val hasMainKt = accumulatedFiles.keys.any { it.endsWith("MainActivity.kt", ignoreCase = true) || it.endsWith("Activity.kt", ignoreCase = true) }
+                                    if (!hasMainKt) {
                                         val ktFePrompt = """
                                             You are GYAMA's Frontend Specialist Team (Android Jetpack Compose UI).
                                             Generate a pure Android Kotlin app (DO NOT generate HTML, CSS, or JavaScript) for:
@@ -800,7 +773,10 @@ class ProductFactoryRepository(
                                         persistAndCheckpoint(feFiles)
                                     }
                                     // Team 2: Storage Kotlin
-                                    if ("app/src/main/java/com/generated/app/AppStorage.kt" !in accumulatedFiles) {
+                                    val hasStorageKt = accumulatedFiles.keys.any {
+                                        it.endsWith(".kt", ignoreCase = true) && it.substringAfterLast('/').contains("storage", ignoreCase = true)
+                                    }
+                                    if (!hasStorageKt) {
                                         val ktDbPrompt = """
                                             You are GYAMA's Database & Persistence Specialist Team.
                                             Generate ONLY `app/src/main/java/com/generated/app/AppStorage.kt` for "${project.name}" ($reqContext).
@@ -817,7 +793,7 @@ class ProductFactoryRepository(
                                         ).getOrElse { return run }
                                         lastProviderLabel = dbRes.first
                                         val dbFiles = dbRes.second
-                                        if ("app/src/main/java/com/generated/app/AppStorage.kt" !in dbFiles) {
+                                        if (dbFiles.keys.none { it.endsWith(".kt", ignoreCase = true) }) {
                                             val err = "Database Team did not return valid AppStorage.kt module."
                                             markStage(stage, StageStatus.FAILED, FactoryAgentRole.DATABASE_AGENT, errorDetail = err)
                                             updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
@@ -827,9 +803,13 @@ class ProductFactoryRepository(
                                         persistAndCheckpoint(dbFiles)
                                     }
                                     // Team 3: Backend Logic + Manifest
-                                    if ("app/src/main/java/com/generated/app/AppLogic.kt" !in accumulatedFiles ||
-                                        "app/src/main/AndroidManifest.xml" !in accumulatedFiles
-                                    ) {
+                                    val hasLogicKt = accumulatedFiles.keys.any {
+                                        it.endsWith(".kt", ignoreCase = true) &&
+                                            !it.contains("/test/", ignoreCase = true) &&
+                                            it.substringAfterLast('/').contains("logic", ignoreCase = true)
+                                    }
+                                    val hasManifest = accumulatedFiles.keys.any { it.endsWith("AndroidManifest.xml", ignoreCase = true) }
+                                    if (!hasLogicKt || !hasManifest) {
                                         val domainGuidance = if (isCrudDomain) {
                                             "Implement add/create, edit/update, toggle/complete, delete/remove Kotlin functions and .isBlank()/.trim() input validation."
                                         } else {
@@ -856,7 +836,7 @@ class ProductFactoryRepository(
                                         ).getOrElse { return run }
                                         lastProviderLabel = beRes.first
                                         val beFiles = beRes.second
-                                        if ("app/src/main/java/com/generated/app/AppLogic.kt" !in beFiles) {
+                                        if (beFiles.keys.none { it.endsWith(".kt", ignoreCase = true) }) {
                                             val err = "Backend Team did not return valid AppLogic.kt module."
                                             markStage(stage, StageStatus.FAILED, FactoryAgentRole.BACKEND_AGENT, errorDetail = err)
                                             updateRun { it.copy(status = FactoryRunStatus.FAILED, lastErrorSummary = err) }
@@ -866,7 +846,11 @@ class ProductFactoryRepository(
                                         persistAndCheckpoint(beFiles)
                                     }
                                     // Team 4: QA Unit Tests
-                                    if ("app/src/test/java/com/generated/app/AppLogicTest.kt" !in accumulatedFiles) {
+                                    val hasTestKt = accumulatedFiles.keys.any {
+                                        it.endsWith(".kt", ignoreCase = true) &&
+                                            (it.contains("/test/", ignoreCase = true) || it.substringAfterLast('/').endsWith("Test.kt", ignoreCase = true))
+                                    }
+                                    if (!hasTestKt) {
                                         val ktQaPrompt = """
                                             You are GYAMA's QA & Test Engineering Team.
                                             Generate JUnit 4 unit tests in `app/src/test/java/com/generated/app/AppLogicTest.kt` for "${project.name}" ($reqContext).
@@ -1272,7 +1256,7 @@ class ProductFactoryRepository(
                         updateRun { it.copy(testReport = testReport) }
                         executionLogs += "TESTS: ${testReport.passedTests}/${testReport.totalTests} passed in ${testReport.durationMs}ms."
                         if (testReport.passed) {
-                            advanceRoomTasks(project.id, listOf("[QA]"), TaskStatus.DONE)
+                            advanceRoomTasks(project.id, listOf("[QA]", "[FEATURE]"), TaskStatus.DONE)
                             markStage(
                                 stage,
                                 StageStatus.COMPLETED,
@@ -1380,6 +1364,11 @@ class ProductFactoryRepository(
                                 recoveryAction = repairOutcome.appliedFixSummary,
                                 recoverySucceeded = false
                             )
+                            if (attemptNum < MAX_FIX_ATTEMPTS) {
+                                // Try the next diagnostic/candidate or fallback model before failing the whole run
+                                stageIdx = FactoryStage.ERROR_DETECTION.order - 1
+                                continue
+                            }
                             updateRun { it.copy(status = FactoryRunStatus.FAILED, completedAtMillis = System.currentTimeMillis(), lastErrorSummary = repairOutcome.appliedFixSummary) }
                             projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, System.currentTimeMillis())
                             return run
@@ -1428,7 +1417,7 @@ class ProductFactoryRepository(
                             // Promote previously failed Build & Test stages cleanly now that disk files pass
                             markStage(FactoryStage.BUILD_AND_EXECUTION, StageStatus.COMPLETED, FactoryAgentRole.BACKEND_AGENT, outputSummary = "Passed after verified fix: ${newBuild.summary}")
                             markStage(FactoryStage.AUTOMATED_TESTING, StageStatus.COMPLETED, FactoryAgentRole.QA_AGENT, outputSummary = "Passed after verified fix: ${newTests!!.passedTests}/${newTests.totalTests} tests passed.")
-                            advanceRoomTasks(project.id, listOf("[QA]"), TaskStatus.DONE)
+                            advanceRoomTasks(project.id, listOf("[QA]", "[FEATURE]"), TaskStatus.DONE)
 
                             if (lastRec != null) {
                                 aiProviderRepository.recordFactoryKnowledge(
@@ -1505,6 +1494,7 @@ class ProductFactoryRepository(
                         val docPaths = generateProjectDocumentation(project, workspaceDir, run)
                         val inventory = workspaceManager.listWorkspaceFiles(workspaceDir)
                         updateRun { it.copy(artifacts = inventory) }
+                        advanceRoomTasks(project.id, listOf("[DOCS]"), TaskStatus.DONE)
                         markStage(
                             stage,
                             StageStatus.COMPLETED,
@@ -1531,7 +1521,7 @@ class ProductFactoryRepository(
                             projectDao.updateProjectStatusOnly(project.id, ProjectStatus.ON_HOLD, ts)
                             return run
                         }
-                        val requiredZipEntries = run.targetPlatform.requiredDeliveryZipEntries
+                        val requiredZipEntries = resolveRequiredDeliveryZipEntries(run.targetPlatform, workspaceDir)
                         val safeSlug = project.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { "project_${project.id}" }
                         val exportRes = runCatching {
                             exporter.exportZipBytes(
@@ -1652,6 +1642,129 @@ class ProductFactoryRepository(
                 taskDao.updateTask(t.copy(status = newStatus, updatedAt = now))
             }
         }
+    }
+
+    private fun buildDynamicDevelopmentTasks(
+        project: ProjectEntity,
+        targetPlatform: TargetRuntimePlatform,
+        requirementsSummary: String,
+        featureKeywords: List<String>,
+        isCrudDomain: Boolean
+    ): List<String> {
+        val coreTasks = when (targetPlatform) {
+            TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> listOf(
+                "[FRONTEND] Build Compose MainActivity.kt & build.gradle.kts",
+                "[DATABASE] Implement safe AppStorage.kt persistence",
+                "[BACKEND] Implement Kotlin domain logic & AndroidManifest.xml",
+                "[QA] Run Kotlin static verifier & AppLogicTest.kt",
+                "[SECURITY] Audit secrets, unsafe exec & path safety",
+                "[DOCS] Generate README, Architecture & User Guide docs",
+                "[EXECUTIVE] Package verified docs & Android ZIP"
+            )
+            TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> listOf(
+                "[FRONTEND] Build interactive main.py & requirements.txt",
+                "[DATABASE] Implement safe JSON persistence (storage.py)",
+                "[BACKEND] Implement Python domain logic & validation (app_logic.py)",
+                "[QA] Run Python verifier & unittest suite (tests/test_app.py)",
+                "[SECURITY] Audit secrets, eval/exec & path safety",
+                "[DOCS] Generate README, Architecture & User Guide docs",
+                "[EXECUTIVE] Package verified docs & Python ZIP"
+            )
+            else -> {
+                val backendTaskTitle = if (isCrudDomain) {
+                    "[BACKEND] Implement core CRUD, validation & error handling (app.js)"
+                } else {
+                    "[BACKEND] Implement domain logic, validation & calculations (app.js)"
+                }
+                listOf(
+                    "[FRONTEND] Build responsive UI layout (index.html, styles.css)",
+                    "[DATABASE] Implement safe localStorage persistence (storage.js)",
+                    backendTaskTitle,
+                    "[QA] Run build verifier & automated tests (tests/run_tests.html)",
+                    "[SECURITY] Audit secrets, XSS & path safety",
+                    "[DOCS] Generate README, Architecture & User Guide docs",
+                    "[EXECUTIVE] Package verified docs & deliverable ZIP"
+                )
+            }
+        }
+
+        val dynamicTasks = linkedSetOf<String>()
+        val clauseRegex = Regex("""[\n\r;•|,/]+|\s+\band\b\s+|\s+\bwith\b\s+""", RegexOption.IGNORE_CASE)
+        val rawClauses = "${project.requirements}\n${project.description}"
+            .split(clauseRegex)
+            .map { it.trim().trim('-', '*', '.', ':', ' ').replace(Regex("\\s+"), " ") }
+            .filter { it.length >= 4 }
+
+        for (clause in rawClauses) {
+            val clean = clause.take(64).trim()
+            if (clean.isNotBlank() && !clean.equals(project.name.trim(), ignoreCase = true)) {
+                val capped = clean.replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+                dynamicTasks += "[FEATURE] Implement $capped module"
+            }
+        }
+
+        for (kw in featureKeywords) {
+            val cleanKw = kw.removePrefix("domain:").trim()
+            if (cleanKw.length >= 3) {
+                val capped = cleanKw.replaceFirstChar { it.titlecase() }
+                dynamicTasks += "[FEATURE] Build & validate $capped capability"
+            }
+        }
+
+        // Also incorporate key numbered/bulleted AI requirement items from Stage 2 without duplicating
+        requirementsSummary.lines()
+            .map { it.trim() }
+            .filter { it.startsWith("- ") || it.startsWith("* ") || Regex("""^\d+[.)]\s+.+""").matches(it) }
+            .map {
+                it.removePrefix("- ").removePrefix("* ")
+                    .replace(Regex("""^\d+[.)]\s+"""), "")
+                    .replace("**", "")
+                    .trim()
+            }
+            .filter { it.length in 10..68 && !it.endsWith(":") }
+            .take(5)
+            .forEach { item ->
+                dynamicTasks += "[FEATURE] $item"
+            }
+
+        val merged = linkedSetOf<String>()
+        // Keep implementation/feature tasks cleanly organized between build tasks and QA/Security/Executive gates
+        coreTasks.take(3).forEach { merged += it }
+        dynamicTasks.take(7).forEach { merged += it }
+        coreTasks.drop(3).forEach { merged += it }
+        return merged.toList()
+    }
+
+    private fun resolveRequiredDeliveryZipEntries(
+        targetPlatform: TargetRuntimePlatform,
+        workspaceDir: File
+    ): Set<String> {
+        if (targetPlatform != TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN) {
+            return targetPlatform.requiredDeliveryZipEntries
+        }
+        val paths = workspaceManager.listWorkspaceFiles(workspaceDir).map { it.relativePath }
+        val mainEntry = paths.firstOrNull {
+            it.endsWith("/MainActivity.kt", ignoreCase = true) || it.endsWith("Activity.kt", ignoreCase = true)
+        } ?: "app/src/main/java/com/generated/app/MainActivity.kt"
+        val storageEntry = paths.firstOrNull {
+            it.endsWith(".kt", ignoreCase = true) && !it.contains("/test/", ignoreCase = true) && it.substringAfterLast('/').contains("storage", ignoreCase = true)
+        } ?: "app/src/main/java/com/generated/app/AppStorage.kt"
+        val logicEntry = paths.firstOrNull {
+            it.endsWith(".kt", ignoreCase = true) && !it.contains("/test/", ignoreCase = true) && it.substringAfterLast('/').contains("logic", ignoreCase = true)
+        } ?: paths.firstOrNull {
+            it.endsWith(".kt", ignoreCase = true) && !it.contains("/test/", ignoreCase = true) && it != mainEntry && it != storageEntry
+        } ?: "app/src/main/java/com/generated/app/AppLogic.kt"
+        val manifestEntry = paths.firstOrNull { it.endsWith("AndroidManifest.xml", ignoreCase = true) }
+            ?: "app/src/main/AndroidManifest.xml"
+        return setOf(
+            mainEntry,
+            storageEntry,
+            logicEntry,
+            manifestEntry,
+            "docs/README.md",
+            "docs/USER_GUIDE.md",
+            "docs/BUILD_TEST_REPORT.md"
+        )
     }
 
     private fun extractFeatureKeywords(project: ProjectEntity): List<String> =
