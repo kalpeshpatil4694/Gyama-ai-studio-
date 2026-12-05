@@ -780,7 +780,7 @@ class FactoryAcceptanceAndBackgroundTest {
             }
             // Expire the provider-level reset marker too; the test simulates a completed reset.
             db.aiProviderDao().getProviderById("groq")?.let { provider ->
-                db.aiProviderDao().updateProvider(provider.copy(quotaResetAt = 1L))
+                db.aiProviderDao().upsertProvider(provider.copy(quotaResetAt = 1L))
             }
             val repo2 = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStoreAfterDeath)
             val res2 = AutonomousFactoryWorker.executeFactoryWork(
