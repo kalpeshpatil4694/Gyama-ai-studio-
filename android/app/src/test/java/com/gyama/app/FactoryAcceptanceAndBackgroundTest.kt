@@ -780,7 +780,7 @@ class FactoryAcceptanceAndBackgroundTest {
             }
             // Expire the provider-level reset marker too; the test simulates a completed reset.
             db.aiProviderDao().getProviderById("groq")?.let { provider ->
-                db.aiProviderDao().upsertProvider(provider.copy(quotaResetAt = 1L))
+                db.aiProviderDao().updateProvider(provider.copy(quotaResetAt = 1L))
             }
             val repo2 = ProductFactoryRepository(db, aiRepo, BackupExporter(context), wsManager, runStoreAfterDeath)
             val res2 = AutonomousFactoryWorker.executeFactoryWork(
@@ -791,7 +791,7 @@ class FactoryAcceptanceAndBackgroundTest {
                 requireFounderApproval = false
             )
             assertEquals(
-                "Worker resume diagnostics: run=${repo2.getRunSnapshot(projectId)}; provider=${db.aiProviderDao().getProviderById("groq")}; models=${db.aiModelDao().getModelsForProvider("groq")}; usage=${db.aiQuotaUsageDao().getQuotaUsageForProvider("groq")}",
+                "Worker resume failed: run=${repo2.getRunSnapshot(projectId)?.status}; error=${repo2.getRunSnapshot(projectId)?.lastErrorSummary}; providerHealth=${db.aiProviderDao().getProviderById("groq")?.healthStatus}; models=${db.aiModelDao().getModelsForProvider("groq").map { it.modelId to it.isEnabled }}",
                 ListenableWorker.Result.success(),
                 res2
             )
@@ -2691,11 +2691,22 @@ class FactoryAcceptanceAndBackgroundTest {
                 appJs = """
                     function showError(m) { document.getElementById('errorBanner').textContent = m; }
                     let rows = loadRecords();
+                    function addRecord(title) {
+                      const clean = String(title || "").trim();
+                      if (clean.length === 0) { showError("Please enter a title"); return false; }
+                      rows.push({ title: clean });
+                      saveRecords(rows);
+                      renderRecords();
+                      return true;
+                    }
+                    function renderRecords() {
+                      document.getElementById('itemsList').innerHTML = rows.map(r => '<li>' + String(r.title) + '</li>').join('');
+                    }
                     document.getElementById('mainForm').addEventListener('submit', function(e) {
                       e.preventDefault();
-                      rows.push({ title: document.getElementById('primaryInput').value });
-                      saveRecords(rows);
+                      addRecord(document.getElementById('primaryInput').value);
                     });
+                    renderRecords();
                 """.trimIndent(),
                 testCasesJson = """[{"id":"1","name":"t1"},{"id":"2","name":"t2"},{"id":"3","name":"t3"}]""",
                 runTestsAssertJs = "assert(typeof loadRecords === 'function', 'load');"
@@ -2816,7 +2827,7 @@ class FactoryAcceptanceAndBackgroundTest {
                 nowMillisProvider = { System.currentTimeMillis() }
             )
             assertEquals(
-                "Delayed resume diagnostics: run=${factoryRepo.getRunSnapshot(projectId)}; provider=${db.aiProviderDao().getProviderById("groq")}; models=${db.aiModelDao().getModelsForProvider("groq")}; usage=${db.aiQuotaUsageDao().getQuotaUsageForProvider("groq")}",
+                "Delayed resume failed: status=${factoryRepo.getRunSnapshot(projectId)?.status}; error=${factoryRepo.getRunSnapshot(projectId)?.lastErrorSummary}; failedTests=${factoryRepo.getRunSnapshot(projectId)?.testReport?.cases?.filter { !it.passed }}",
                 ListenableWorker.Result.success(),
                 lateRes
             )
