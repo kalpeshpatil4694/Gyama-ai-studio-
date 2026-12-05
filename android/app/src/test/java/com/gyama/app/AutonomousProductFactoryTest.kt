@@ -554,12 +554,12 @@ class AutonomousProductFactoryTest {
             }
             // Expire the provider-level reset marker as well as the per-model cooldown.
             db.aiProviderDao().getProviderById("groq")?.let { provider ->
-                db.aiProviderDao().upsertProvider(provider.copy(quotaResetAt = 1L))
+                db.aiProviderDao().updateProvider(provider.copy(quotaResetAt = 1L))
             }
 
             val resumedRun = factoryRepo.startOrResumeRun(projectId, resumeIfPausedOrInterrupted = true, requireFounderApproval = false)
             assertEquals(
-                "Resume diagnostics: error=${resumedRun.lastErrorSummary}; failedStage=${resumedRun.stages.firstOrNull { it.status == StageStatus.FAILED }?.stage}; provider=${db.aiProviderDao().getProviderById("groq")}; models=${db.aiModelDao().getModelsForProvider("groq")}; usage=${db.aiQuotaUsageDao().getQuotaUsageForProvider("groq")}",
+                "Resume failed: ${resumedRun.lastErrorSummary}; failedStage=${resumedRun.stages.firstOrNull { it.status == StageStatus.FAILED }?.stage}; providerHealth=${db.aiProviderDao().getProviderById("groq")?.healthStatus}; models=${db.aiModelDao().getModelsForProvider("groq").map { it.modelId to it.isEnabled }}",
                 FactoryRunStatus.COMPLETED,
                 resumedRun.status
             )
