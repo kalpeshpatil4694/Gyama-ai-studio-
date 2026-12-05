@@ -323,6 +323,13 @@ class AiRoutingEngine(
                 val eval = ModelPolicyEngine.evaluateModel(p, m, entitlements, usageRecords, true, nowMillis)
                 hasKey && (eval.requiresExplicitPaidApproval || (eval.isBillable && !request.allowBillableExecution))
             }
+            // Match the same executable-provider filters used by buildCandidates().
+            // routeAndExecute() has the original providers list, not buildCandidates()' local variable.
+            val activeProviders = providers.filter {
+                it.isEnabled &&
+                    !it.isManuallyPaused &&
+                    ProviderSecurityValidator.isProtocolSupportedForExecution(it.apiFormat)
+            }
             val monthlyResetNeeded = activeProviders.any { p ->
                 val hasKey = keys.any { it.providerId == p.id && it.isEnabled && apiKeyManager.hasKey(it.id) }
                 if (!hasKey) false else {
