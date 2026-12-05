@@ -6,6 +6,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import androidx.room.Transaction
 import com.gyama.app.core.ai.AiTaskType
 import com.gyama.app.data.local.entity.AiApiKeyEntity
 import com.gyama.app.data.local.entity.AiChatMessageEntity
@@ -30,8 +31,18 @@ interface AiProviderDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insertIfAbsent(provider: AiProviderEntity): Long
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
-    suspend fun upsertProvider(provider: AiProviderEntity)
+    /**
+     * Upsert without SQLite REPLACE semantics. REPLACE deletes the parent row first,
+     * which can cascade-delete provider models, keys, entitlements, and related records.
+     */
+    @Transaction
+    suspend fun upsertProvider(provider: AiProviderEntity) {
+        if (getProviderById(provider.id) == null) {
+            insertIfAbsent(provider)
+        } else {
+            updateProvider(provider)
+        }
+    }
 
     @Update
     suspend fun updateProvider(provider: AiProviderEntity)
