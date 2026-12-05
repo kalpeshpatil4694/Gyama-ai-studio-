@@ -11,6 +11,9 @@ import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
 import com.gyama.app.core.export.BackupExporter
 import com.gyama.app.core.export.ExportedFileResult
+import com.gyama.app.core.factory.AgentRoleRegistry
+import com.gyama.app.core.factory.BuildDiagnostic
+import com.gyama.app.core.factory.FactoryAgentRole
 import com.gyama.app.core.factory.FactoryCodeRepairEngine
 import com.gyama.app.core.factory.FactoryJsonCodec
 import com.gyama.app.core.factory.FactoryProjectRun
@@ -20,13 +23,17 @@ import com.gyama.app.core.factory.FactoryStage
 import com.gyama.app.core.factory.FactoryWorkspaceManager
 import com.gyama.app.core.factory.PortableWebBuildAndTestEngine
 import com.gyama.app.core.factory.StageStatus
+import com.gyama.app.core.factory.StaticContractRuntimeSmokeVerifier
 import com.gyama.app.core.factory.TargetRuntimePlatform
+import com.gyama.app.core.future.FreeResourceCatalog
 import com.gyama.app.core.future.LiveCompanyAgentCatalog
 import com.gyama.app.core.future.ModuleConnectionState
 import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.core.security.SecretKeyStore
 import com.gyama.app.data.local.GyamaDatabase
+import com.gyama.app.data.local.entity.FounderApprovalStatus
 import com.gyama.app.data.local.entity.ProjectEntity
+import com.gyama.app.data.local.entity.ResourceRegisterCategory
 import com.gyama.app.data.repository.AiProviderRepository
 import com.gyama.app.data.repository.ProductFactoryRepository
 import kotlinx.coroutines.flow.first
@@ -335,9 +342,9 @@ class AutonomousProductFactoryTest {
             val deliverables = db.deliverableDao().observeDeliverables().first()
             assertTrue(deliverables.any { it.projectId == projectId && it.format == "ZIP" })
 
-            // Verify LiveCompanyAgentCatalog reflects connected AI
+            // Verify LiveCompanyAgentCatalog reflects connected AI across all 15 specialists
             val liveModules = LiveCompanyAgentCatalog.resolveModules(hasReadyAiProvider = true)
-            assertEquals(9, liveModules.size)
+            assertEquals(15, liveModules.size)
             assertEquals(ModuleConnectionState.CONNECTED, liveModules.first { it.id == "frontend_agent" }.state)
             assertEquals(ModuleConnectionState.LOCAL_ONLY, liveModules.first { it.id == "qa_agent" }.state)
         } finally {
@@ -1158,5 +1165,338 @@ class AutonomousProductFactoryTest {
             exportedZipToDelete?.delete()
             db.close()
         }
+    }
+
+    @Test
+    fun platformSwitchWipesStaleAndroidFilesAndFactoryTasksBeforePortableWebBuild() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val prompt = extractUserPrompt(jsonBody)
+                return when {
+                    prompt.contains("ONLY `index.html` and `styles.css`") ->
+                        Result.success(aiTextResponse(validGeneratedCodePayload().substringBefore("===FILE: storage.js==="), tokens = 50))
+                    prompt.contains("ONLY `storage.js`") ->
+                        Result.success(aiTextResponse("===FILE: storage.js===\n" + validGeneratedCodePayload().substringAfter("===FILE: storage.js===").substringBefore("===FILE: app.js==="), tokens = 40))
+                    prompt.contains("ONLY `app.js`") ->
+                        Result.success(aiTextResponse("===FILE: app.js===\n" + validGeneratedCodePayload().substringAfter("===FILE: app.js===").substringBefore("===FILE: tests/tests.json==="), tokens = 60))
+                    prompt.contains("QA & Test Engineering Team") ->
+                        Result.success(aiTextResponse("===FILE: tests/tests.json===\n" + validGeneratedCodePayload().substringAfter("===FILE: tests/tests.json==="), tokens = 40))
+                    else ->
+                        Result.success(aiTextResponse("DOM IDs: taskForm, taskInput, addTaskBtn, taskList, errorBanner.", tokens = 30))
+                }
+            }
+        }
+
+        val workspaceManager = FactoryWorkspaceManager(File(tempRoot, "switch_ws"))
+        var webZipToDelete: File? = null
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(
+                    name = "TaskSwitchApp",
+                    description = "Offline task manager",
+                    requirements = "Add, edit, toggle complete and delete tasks offline",
+                    priority = ProjectPriority.HIGH
+                )
+            )
+            // Seed stale Android Kotlin files inside the workspace & stale factory Room task from an earlier Android run
+            val staleDir = workspaceManager.workspaceDirForProject(projectId, "TaskSwitchApp")
+            workspaceManager.writeWorkspaceFile(staleDir, "app/src/main/java/com/generated/app/AppLogic.kt", "bad stale kotlin")
+            workspaceManager.writeWorkspaceFile(staleDir, "settings.gradle.kts", "rootProject.name = \"stale\"")
+            db.taskDao().insertTask(
+                com.gyama.app.data.local.entity.TaskEntity(
+                    projectId = projectId,
+                    title = "[BACKEND] Stale Android task",
+                    notes = "Assigned by GYAMA Planning Agent",
+                    status = TaskStatus.TODO
+                )
+            )
+
+            val factoryRepo = ProductFactoryRepository(
+                db,
+                aiRepo,
+                BackupExporter(context),
+                workspaceManager,
+                FactoryRunStore(File(tempRoot, "switch_runs"))
+            )
+            val webRun = factoryRepo.startOrResumeRun(
+                projectId = projectId,
+                targetPlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resumeIfPausedOrInterrupted = false
+            )
+            webZipToDelete = File(webRun.zipDeliverablePath)
+
+            assertEquals(FactoryRunStatus.COMPLETED, webRun.status)
+            assertTrue(webRun.buildReport?.passed == true)
+            val finalFiles = workspaceManager.listWorkspaceFiles(staleDir).map { it.relativePath }
+            assertFalse("Stale Kotlin files must be wiped on fresh Web run", finalFiles.any { it.endsWith(".kt") || it.endsWith(".kts") })
+            assertTrue(finalFiles.contains("index.html"))
+            assertTrue(finalFiles.contains("app.js"))
+            val remainingTasks = db.taskDao().getTasksForProjectSnapshot(projectId)
+            assertFalse(remainingTasks.any { it.title == "[BACKEND] Stale Android task" })
+        } finally {
+            webZipToDelete?.delete()
+            db.close()
+        }
+    }
+
+    @Test
+    fun groqSingleModel429IsolatesHealthySiblingModelDuringAutonomousFactoryRun() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val groqTpm429 = """{"error":{"message":"Rate limit reached for model `openai/gpt-oss-20b` in organization `org_test` service tier `on_demand` on tokens per minute (TPM): Limit 8000, Used 6176, Requested 3420. Please try again in 11.97s. Need more tokens? Upgrade at https://console.groq.com/settings/billing"}}"""
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"data":[
+                            {"id":"openai/gpt-oss-20b","context_window":131072},
+                            {"id":"openai/gpt-oss-120b","context_window":131072}
+                        ]}""",
+                        headers = mapOf("x-ratelimit-limit-requests" to "1000", "x-ratelimit-remaining-requests" to "997")
+                    )
+                )
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val model = JSONObject(jsonBody).optString("model")
+                if (model == "openai/gpt-oss-20b") {
+                    return Result.success(AiHttpResponse(429, groqTpm429))
+                }
+                val prompt = extractUserPrompt(jsonBody)
+                return when {
+                    prompt.contains("ONLY `index.html` and `styles.css`") ->
+                        Result.success(aiTextResponse(validGeneratedCodePayload().substringBefore("===FILE: storage.js==="), tokens = 50))
+                    prompt.contains("ONLY `storage.js`") ->
+                        Result.success(aiTextResponse("===FILE: storage.js===\n" + validGeneratedCodePayload().substringAfter("===FILE: storage.js===").substringBefore("===FILE: app.js==="), tokens = 40))
+                    prompt.contains("ONLY `app.js`") ->
+                        Result.success(aiTextResponse("===FILE: app.js===\n" + validGeneratedCodePayload().substringAfter("===FILE: app.js===").substringBefore("===FILE: tests/tests.json==="), tokens = 60))
+                    prompt.contains("QA & Test Engineering Team") ->
+                        Result.success(aiTextResponse("===FILE: tests/tests.json===\n" + validGeneratedCodePayload().substringAfter("===FILE: tests/tests.json==="), tokens = 40))
+                    else ->
+                        Result.success(aiTextResponse("Architecture & specs ready.", tokens = 25))
+                }
+            }
+        }
+
+        var zipToDelete: File? = null
+        try {
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val m20 = db.aiModelDao().findByProviderAndModelId("groq", "openai/gpt-oss-20b")!!
+            aiRepo.setDefaultModel(m20)
+
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(
+                    name = "SiblingSafeApp",
+                    description = "Task tracker",
+                    requirements = "Add, edit and delete tasks offline",
+                    priority = ProjectPriority.HIGH
+                )
+            )
+            val factoryRepo = ProductFactoryRepository(
+                db,
+                aiRepo,
+                BackupExporter(context),
+                FactoryWorkspaceManager(File(tempRoot, "sibling_ws")),
+                FactoryRunStore(File(tempRoot, "sibling_runs"))
+            )
+            val run = factoryRepo.startOrResumeRun(projectId)
+            zipToDelete = File(run.zipDeliverablePath)
+
+            assertEquals(FactoryRunStatus.COMPLETED, run.status)
+            assertEquals("openai/gpt-oss-120b", run.usedAiModelId)
+            val groqBundle = aiRepo.observeProviderBundles().first().first { it.provider.id == "groq" }
+            assertTrue("Healthy sibling 120b must keep Groq CONNECTED & ready", groqBundle.readyModelCount >= 1)
+        } finally {
+            zipToDelete?.delete()
+            db.close()
+        }
+    }
+
+    @Test
+    fun founderApprovalGatePausesResumesAndRecordsMemoryAndSelfAuditAndRuntimeSmoke() = runTest {
+        val db = buildInMemoryDb()
+        val keyManager = ApiKeyManager(MemorySecretStore())
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> =
+                Result.success(AiHttpResponse(200, """{"data":[{"id":"llama-3.3-70b-versatile","context_window":131072}]}"""))
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                val prompt = extractUserPrompt(jsonBody)
+                return when {
+                    prompt.contains("ONLY `index.html` and `styles.css`") ->
+                        Result.success(aiTextResponse(validGeneratedCodePayload().substringBefore("===FILE: storage.js==="), tokens = 50))
+                    prompt.contains("ONLY `storage.js`") ->
+                        Result.success(aiTextResponse("===FILE: storage.js===\n" + validGeneratedCodePayload().substringAfter("===FILE: storage.js===").substringBefore("===FILE: app.js==="), tokens = 40))
+                    prompt.contains("ONLY `app.js`") ->
+                        Result.success(aiTextResponse("===FILE: app.js===\n" + validGeneratedCodePayload().substringAfter("===FILE: app.js===").substringBefore("===FILE: tests/tests.json==="), tokens = 60))
+                    prompt.contains("QA & Test Engineering Team") ->
+                        Result.success(aiTextResponse("===FILE: tests/tests.json===\n" + validGeneratedCodePayload().substringAfter("===FILE: tests/tests.json==="), tokens = 40))
+                    else ->
+                        Result.success(aiTextResponse("Specs & blueprint verified.", tokens = 25))
+                }
+            }
+        }
+
+        var zipToDelete: File? = null
+        try {
+            // 1. Verify 15 agent contracts & 5 resource register categories
+            assertEquals(15, FactoryAgentRole.entries.size)
+            assertEquals(15, AgentRoleRegistry.contracts.size)
+            FreeResourceCatalog.seedIfNeeded(db.resourceRegisterDao(), keyManager)
+            val registers = db.resourceRegisterDao().getAllResourcesSnapshot()
+            ResourceRegisterCategory.entries.forEach { cat ->
+                assertTrue("Expected seeded resource for $cat", registers.any { it.category == cat.name })
+            }
+
+            val aiRepo = AiProviderRepository(db, keyManager, ProviderAdapterRegistry.default(mockHttp))
+            setupVerifiedFreeGroq(aiRepo)
+            val projectId = db.projectDao().insertProject(
+                ProjectEntity(
+                    name = "EnterpriseTask",
+                    description = "Task workflow",
+                    requirements = "Create, complete and delete tasks",
+                    priority = ProjectPriority.HIGH
+                )
+            )
+            val wsManager = FactoryWorkspaceManager(File(tempRoot, "gate_ws"))
+            val factoryRepo = ProductFactoryRepository(
+                database = db,
+                aiProviderRepository = aiRepo,
+                exporter = BackupExporter(context),
+                workspaceManager = wsManager,
+                runStore = FactoryRunStore(File(tempRoot, "gate_runs")),
+                runtimeSmokeVerifier = StaticContractRuntimeSmokeVerifier()
+            )
+
+            // 2. First run with requireFounderApproval = true must pause cleanly at Stage 5
+            val pausedRun = factoryRepo.startOrResumeRun(
+                projectId = projectId,
+                targetPlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resumeIfPausedOrInterrupted = false,
+                requireFounderApproval = true
+            )
+            assertEquals(FactoryRunStatus.AWAITING_FOUNDER_APPROVAL, pausedRun.status)
+            val pendingApproval = db.founderApprovalDao().getPendingApprovalForProject(projectId)
+            assertNotNull(pendingApproval)
+
+            // 3. Approve in Room + resume -> must complete all 17 stages
+            factoryRepo.submitFounderApprovalDecision(projectId, FounderApprovalStatus.APPROVED, "Looks good, ship it")
+            val completedRun = factoryRepo.startOrResumeRun(
+                projectId = projectId,
+                targetPlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+                resumeIfPausedOrInterrupted = true,
+                requireFounderApproval = true
+            )
+            zipToDelete = File(completedRun.zipDeliverablePath)
+            assertEquals(FactoryRunStatus.COMPLETED, completedRun.status)
+            assertEquals(15, completedRun.agentExecutions.size)
+
+            // 4. Verify ProjectMemoryEntity snapshot + Lifecycle Health Check + SelfAuditReportEntity
+            val memory = db.projectMemoryDao().getMemoryForProject(projectId)
+            assertNotNull(memory)
+            assertEquals("v1.0", memory!!.versionTag)
+
+            val health = factoryRepo.checkProjectLifecycleHealth(projectId)
+            assertEquals("HEALTHY", health.status)
+            assertTrue(health.zipExists)
+
+            val audit = factoryRepo.runSelfAudit("GLOBAL_COMPANY")
+            assertEquals(1, audit.totalRunsAnalyzed)
+            assertEquals(100, audit.completionRatePercent)
+            assertNotNull(db.selfAuditReportDao().getLatestReport())
+        } finally {
+            zipToDelete?.delete()
+            db.close()
+        }
+    }
+
+    @Test
+    fun destructiveStubRepairResponseIsRejectedWithoutOverwritingValidFile() = runTest {
+        val wsManager = FactoryWorkspaceManager(File(tempRoot, "stub_guard_ws"))
+        val repairEngine = FactoryCodeRepairEngine(wsManager)
+        val projectDir = wsManager.workspaceDirForProject(99L, "StubGuard")
+        val substantialJs = """
+            // Existing substantial production module exceeding 300 chars
+            const STORAGE_KEY = 'stub_guard_items';
+            function loadItems() {
+              try {
+                const raw = localStorage.getItem(STORAGE_KEY);
+                return raw ? JSON.parse(raw) : [];
+              } catch (e) {
+                return [];
+              }
+            }
+            function saveItems(items) {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(items));
+            }
+        """.trimIndent()
+        wsManager.writeWorkspaceFile(projectDir, "app.js", substantialJs)
+
+        val stubOutcome = repairEngine.attemptTargetedFix(
+            projectDir = projectDir,
+            projectName = "StubGuard",
+            requirements = "Preserve storage functions",
+            diagnostics = listOf(
+                BuildDiagnostic(
+                    category = "JS_TEST",
+                    filePath = "app.js",
+                    lineNumber = 1,
+                    message = "Simulated check",
+                    severity = "ERROR"
+                )
+            ),
+            failedTests = emptyList(),
+            previousRecoveryAttempts = emptyList(),
+            knownAvoidanceNotes = emptyList(),
+            targetPlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
+            executeAi = { _ ->
+                com.gyama.app.core.ai.AiRoutingOutcome.Success(
+                    response = com.gyama.app.core.ai.AiResponse(
+                        providerId = "groq",
+                        providerName = "Groq",
+                        modelId = "test-model",
+                        text = "===FILE: app.js===\n// todo\n===END_FILE===",
+                        promptTokens = 5,
+                        completionTokens = 5,
+                        totalTokens = 10
+                    ),
+                    usedProvider = com.gyama.app.data.local.entity.AiProviderEntity(
+                        id = "groq",
+                        displayName = "Groq",
+                        isBuiltIn = true,
+                        officialWebsiteUrl = "https://groq.com",
+                        officialDocsUrl = "https://console.groq.com/docs",
+                        apiKeyPageUrl = "https://console.groq.com/keys",
+                        baseUrl = "https://api.groq.com/openai/v1",
+                        modelsEndpoint = "/models",
+                        apiFormat = com.gyama.app.core.ai.ApiFormat.OPENAI_COMPATIBLE,
+                        authType = com.gyama.app.core.ai.AuthType.BEARER_TOKEN
+                    ),
+                    usedKey = com.gyama.app.data.local.entity.AiApiKeyEntity(
+                        id = "k1",
+                        providerId = "groq",
+                        nickname = "k",
+                        maskedHint = "••••1234"
+                    ),
+                    usedModel = com.gyama.app.data.local.entity.AiModelEntity(
+                        providerId = "groq",
+                        modelId = "test-model",
+                        displayName = "Test"
+                    ),
+                    costClassification = com.gyama.app.core.ai.CostClassification.FREE_VERIFIED
+                )
+            }
+        )
+
+        assertTrue("Destructive <40 char stub must be rejected", stubOutcome.modifiedFiles.isEmpty())
+        assertEquals(substantialJs, wsManager.readWorkspaceFile(projectDir, "app.js").getOrThrow())
     }
 }

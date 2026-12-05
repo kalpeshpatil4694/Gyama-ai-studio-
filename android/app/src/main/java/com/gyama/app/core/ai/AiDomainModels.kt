@@ -946,27 +946,34 @@ object ModelPolicyEngine {
             (matchedCredits != null && matchedCredits.creditsRemainingUsd == null)
 
         // Check live quota cooldowns or exhaustion (model-scoped first; provider-wide only when modelId == "")
-        val modelUsage = usageRecords.filter { it.providerId == provider.id && (it.modelId == model.modelId || it.modelId.isBlank()) }
-        val activeCooldown = modelUsage.maxOfOrNull { it.cooldownUntilMillis ?: 0L } ?: 0L
-        val trackedRateLimit = modelUsage.any {
+        val modelOnlyUsage = usageRecords.filter { it.providerId == provider.id && it.modelId == model.modelId }
+        val accountWideUsage = usageRecords.filter { it.providerId == provider.id && it.modelId.isBlank() }
+        val modelUsage = modelOnlyUsage + accountWideUsage
+        val activeModelCooldown = modelOnlyUsage.maxOfOrNull { it.cooldownUntilMillis ?: 0L } ?: 0L
+        val activeAccountCooldown = accountWideUsage.maxOfOrNull { it.cooldownUntilMillis ?: 0L } ?: 0L
+        val activeCooldown = maxOf(activeModelCooldown, activeAccountCooldown)
+        val trackedModelRateLimit = modelOnlyUsage.any {
             it.cooldownUntilMillis != null ||
                 it.lastErrorCode?.contains("429") == true ||
                 it.lastErrorCode?.contains("RATE_LIMITED") == true ||
                 it.lastErrorCode?.contains("QUOTA_EXHAUSTED") == true
         }
-        val isRateLimited = activeCooldown > nowMillis ||
-            (!trackedRateLimit && model.lastTestStatus == ProviderHealthStatus.RATE_LIMITED) ||
-            (provider.healthStatus == ProviderHealthStatus.RATE_LIMITED && modelUsage.any { (it.cooldownUntilMillis ?: 0L) > nowMillis })
-
-        val providerQuotaUsage = usageRecords.filter { it.providerId == provider.id }
-        val trackedProviderQuota = providerQuotaUsage.any {
+        val trackedAccountRateLimit = accountWideUsage.any {
             it.cooldownUntilMillis != null ||
                 it.lastErrorCode?.contains("429") == true ||
+                it.lastErrorCode?.contains("RATE_LIMITED") == true ||
                 it.lastErrorCode?.contains("QUOTA_EXHAUSTED") == true
         }
-        val providerActiveCooldown = providerQuotaUsage.maxOfOrNull { it.cooldownUntilMillis ?: 0L } ?: 0L
+        val trackedRateLimit = trackedModelRateLimit || trackedAccountRateLimit
+        val isRateLimited = activeCooldown > nowMillis ||
+            (!trackedModelRateLimit && model.lastTestStatus == ProviderHealthStatus.RATE_LIMITED) ||
+            (provider.healthStatus == ProviderHealthStatus.RATE_LIMITED &&
+                (activeAccountCooldown > nowMillis || (!trackedAccountRateLimit && !trackedModelRateLimit && model.lastSuccessfulInferenceAt == null)))
+
+        // Provider-wide exhaustion must come from account-wide usage records (modelId blank), never from a sibling model's per-model TPM limit.
+        val providerActiveCooldown = activeAccountCooldown
         val isQuotaExhausted = (provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED &&
-            (!trackedProviderQuota || providerActiveCooldown > nowMillis)) ||
+            (!trackedAccountRateLimit || providerActiveCooldown > nowMillis)) ||
             (model.lastTestStatus == ProviderHealthStatus.QUOTA_EXHAUSTED &&
                 (!trackedRateLimit || activeCooldown > nowMillis))
 
@@ -1063,8 +1070,32 @@ object ModelPolicyEngine {
             )
         }
 
-        // 1b. Explicitly Accepted by Owner (Kalpesh) -> never put on reject as long as key is valid & model is enabled
+        // 1b. Rate-limited or quota exhausted always blocks retries until cooldown resets (including owner-accepted models)
+        if (isRateLimited || isQuotaExhausted) {
+            return buildEval(
+                status = ModelAvailabilityStatus.RATE_LIMITED,
+                legacyCost = mapLegacyCost(freeTierAvail, publicPricing),
+                eligible = false,
+                requiresPaid = false,
+                billable = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC,
+                freeAvail = freeTierAvail,
+                matchedEnt = matchedSub ?: matchedCredits ?: matchedFreePlan,
+                subCovered = matchedSub != null,
+                credCovered = hasUsableCredits,
+                estCost = estimatedCost,
+                explanation = "Rate limit or quota temporarily exhausted for ${provider.displayName}/${model.modelId}.",
+                intelligenceState = ModelIntelligenceState.RATE_LIMITED,
+                retryEligible = true
+            )
+        }
+
+        // 1c. Explicitly Accepted by Owner (Kalpesh) -> bypasses catalog/access-denied rejections when key is valid,
+        // model is enabled, and not rate-limited/exhausted.
         if (ownerAcceptedBy != null && model.isEnabled) {
+            val isCoveredFreeOrEntitled = matchedSub != null || hasUsableCredits ||
+                freeTierAvail == FreeTierAvailability.VERIFIED_FREE ||
+                freeTierAvail == FreeTierAvailability.LIMITED_FREE_QUOTA
+            val isBillableOwnerModel = !isCoveredFreeOrEntitled && freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC
             return buildEval(
                 status = when {
                     matchedSub != null -> ModelAvailabilityStatus.READY_SUBSCRIPTION
@@ -1074,7 +1105,7 @@ object ModelPolicyEngine {
                 legacyCost = mapLegacyCost(freeTierAvail, publicPricing),
                 eligible = true,
                 requiresPaid = false,
-                billable = freeTierAvail == FreeTierAvailability.PAID_ONLY_PUBLIC,
+                billable = isBillableOwnerModel,
                 freeAvail = freeTierAvail,
                 matchedEnt = matchedSub ?: matchedCredits ?: matchedFreePlan,
                 subCovered = matchedSub != null,

@@ -134,11 +134,17 @@ enum class FactoryAgentRole(
     PLANNING_AGENT("Planning Agent", "नियोजन एजंट"),
     RESEARCH_AGENT("Research Agent", "संशोधन एजंट"),
     PRODUCT_AGENT("Product & Docs Agent", "उत्पादन व दस्तऐवज एजंट"),
+    UI_UX_DESIGNER_AGENT("UI / UX Designer Agent", "UI / UX डिझायनर एजंट"),
     FRONTEND_AGENT("Frontend Agent", "फ्रंटएंड एजंट"),
     BACKEND_AGENT("Backend / Logic Agent", "बॅकएंड / लॉजिक एजंट"),
     DATABASE_AGENT("Database / Persistence Agent", "डेटाबेस / स्टोरेज एजंट"),
     SECURITY_AGENT("Security Agent", "सुरक्षा एजंट"),
-    QA_AGENT("QA & Testing Agent", "गुणवत्ता व चाचणी एजंट")
+    QA_AGENT("QA & Testing Agent", "गुणवत्ता व चाचणी एजंट"),
+    DEVOPS_CI_AGENT("DevOps / CI Build Agent", "DevOps / CI बिल्ड एजंट"),
+    RELEASE_DEPLOY_AGENT("Release & Deploy Agent", "रिलीझ व डिप्लॉय एजंट"),
+    LIFECYCLE_MAINTENANCE_AGENT("Lifecycle Maintenance Agent", "देखभाल व अद्ययावत एजंट"),
+    COMPLIANCE_FINANCE_AGENT("Compliance & Cost Policy Agent", "अनुपालन व शून्य-खर्च धोरण एजंट"),
+    SELF_AUDIT_AGENT("Self-Audit & Optimization Agent", "स्व-ऑडिट व सुधारणा एजंट")
 }
 
 data class AgentRoleContract(
@@ -184,18 +190,26 @@ object AgentRoleRegistry {
             dependsOn = listOf(FactoryAgentRole.RESEARCH_AGENT, FactoryAgentRole.EXECUTIVE_AI),
             completionCondition = "Actionable Room tasks created and mapped to specialist agents."
         ),
+        FactoryAgentRole.UI_UX_DESIGNER_AGENT to AgentRoleContract(
+            role = FactoryAgentRole.UI_UX_DESIGNER_AGENT,
+            inputs = listOf("RequirementsSpec", "TargetRuntimePlatform"),
+            outputs = listOf("Design System Tokens", "Responsive Layout Contracts"),
+            allowedPermissions = setOf("WRITE_DESIGN_GUIDANCE"),
+            dependsOn = listOf(FactoryAgentRole.PRODUCT_AGENT),
+            completionCondition = "Accessible contrast, control IDs, and layout hierarchy verified."
+        ),
         FactoryAgentRole.FRONTEND_AGENT to AgentRoleContract(
             role = FactoryAgentRole.FRONTEND_AGENT,
             inputs = listOf("ProjectBlueprint", "UI Contracts", "Frontend Diagnostics"),
-            outputs = listOf("index.html", "styles.css", "UI event bindings"),
+            outputs = listOf("index.html", "styles.css", "MainActivity.kt", "UI event bindings"),
             allowedPermissions = setOf("WRITE_FRONTEND_FILES"),
-            dependsOn = listOf(FactoryAgentRole.PLANNING_AGENT),
-            completionCondition = "HTML/CSS structure valid with matching DOM IDs and zero syntax errors."
+            dependsOn = listOf(FactoryAgentRole.PLANNING_AGENT, FactoryAgentRole.UI_UX_DESIGNER_AGENT),
+            completionCondition = "UI structure valid with matching IDs/Compose state and zero syntax errors."
         ),
         FactoryAgentRole.BACKEND_AGENT to AgentRoleContract(
             role = FactoryAgentRole.BACKEND_AGENT,
             inputs = listOf("ProjectBlueprint", "UI DOM IDs", "Storage Schema", "Build Diagnostics"),
-            outputs = listOf("app.js", "Build Verification Execution"),
+            outputs = listOf("app.js", "AppLogic.kt", "app_logic.py", "Build Verification Execution"),
             allowedPermissions = setOf("WRITE_LOGIC_FILES", "RUN_BUILD_VERIFIER"),
             dependsOn = listOf(FactoryAgentRole.PLANNING_AGENT, FactoryAgentRole.DATABASE_AGENT),
             completionCondition = "Application business logic passes syntax, validation, and error checks."
@@ -203,7 +217,7 @@ object AgentRoleRegistry {
         FactoryAgentRole.DATABASE_AGENT to AgentRoleContract(
             role = FactoryAgentRole.DATABASE_AGENT,
             inputs = listOf("TechnicalArchitecture", "Persistence Contracts"),
-            outputs = listOf("storage.js", "Workspace Directory Layout"),
+            outputs = listOf("storage.js", "AppStorage.kt", "storage.py", "Workspace Directory Layout"),
             allowedPermissions = setOf("WRITE_STORAGE_FILES", "WRITE_WORKSPACE_TREE"),
             dependsOn = listOf(FactoryAgentRole.PLANNING_AGENT),
             completionCondition = "Persistence layer safely handles load/save/parse recovery cleanly."
@@ -223,6 +237,46 @@ object AgentRoleRegistry {
             allowedPermissions = setOf("READ_WORKSPACE", "SCAN_SECRETS", "VETO_DELIVERY"),
             dependsOn = listOf(FactoryAgentRole.QA_AGENT),
             completionCondition = "Zero leaked secrets, zero path traversal, zero unsafe XSS/eval findings."
+        ),
+        FactoryAgentRole.DEVOPS_CI_AGENT to AgentRoleContract(
+            role = FactoryAgentRole.DEVOPS_CI_AGENT,
+            inputs = listOf("Android/Gradle Workspace", "GitHub Actions Config"),
+            outputs = listOf("Gradle Build Verdict", "Cloud CI Workflow Dispatch"),
+            allowedPermissions = setOf("RUN_LOCAL_GRADLE", "DISPATCH_GITHUB_CI"),
+            dependsOn = listOf(FactoryAgentRole.BACKEND_AGENT, FactoryAgentRole.QA_AGENT),
+            completionCondition = "Local Gradle or configured GitHub Actions CI workflow completes cleanly."
+        ),
+        FactoryAgentRole.RELEASE_DEPLOY_AGENT to AgentRoleContract(
+            role = FactoryAgentRole.RELEASE_DEPLOY_AGENT,
+            inputs = listOf("Verified ZIP Package", "Deployment Targets"),
+            outputs = listOf("Physical ZIP Export", "Release Metadata", "Deploy Readiness Record"),
+            allowedPermissions = setOf("EXPORT_DELIVERABLE", "RECORD_RELEASE"),
+            dependsOn = listOf(FactoryAgentRole.SECURITY_AGENT),
+            completionCondition = "Verified deliverable ZIP saved physically and release metadata logged."
+        ),
+        FactoryAgentRole.LIFECYCLE_MAINTENANCE_AGENT to AgentRoleContract(
+            role = FactoryAgentRole.LIFECYCLE_MAINTENANCE_AGENT,
+            inputs = listOf("Completed Delivery", "ProjectMemoryEntity"),
+            outputs = listOf("Project Memory Snapshot", "Post-Delivery Health Check"),
+            allowedPermissions = setOf("WRITE_PROJECT_MEMORY", "CHECK_ARTIFACT_INTEGRITY"),
+            dependsOn = listOf(FactoryAgentRole.RELEASE_DEPLOY_AGENT),
+            completionCondition = "Project version snapshot persisted in Project Memory with active status."
+        ),
+        FactoryAgentRole.COMPLIANCE_FINANCE_AGENT to AgentRoleContract(
+            role = FactoryAgentRole.COMPLIANCE_FINANCE_AGENT,
+            inputs = listOf("ModelPolicyEvaluation", "ResourceRegisterEntity", "Spend Caps"),
+            outputs = listOf("Zero-Cost Compliance Guard", "Resource Tier Audit"),
+            allowedPermissions = setOf("ENFORCE_ZERO_COST", "AUDIT_RESOURCE_TIERS"),
+            dependsOn = emptyList(),
+            completionCondition = "Zero unauthorized paid AI calls or unapproved paid cloud tiers."
+        ),
+        FactoryAgentRole.SELF_AUDIT_AGENT to AgentRoleContract(
+            role = FactoryAgentRole.SELF_AUDIT_AGENT,
+            inputs = listOf("FactoryProjectRun history", "OperationalKnowledgeEntity"),
+            outputs = listOf("SelfAuditReportEntity", "Failure Pattern Recommendations"),
+            allowedPermissions = setOf("ANALYZE_RUNS", "WRITE_AUDIT_REPORT"),
+            dependsOn = listOf(FactoryAgentRole.QA_AGENT),
+            completionCondition = "Factual telemetry report persisted without fabricated metrics."
         )
     )
 }
@@ -230,6 +284,7 @@ object AgentRoleRegistry {
 enum class StageStatus {
     PENDING,
     RUNNING,
+    AWAITING_APPROVAL,
     COMPLETED,
     SKIPPED,
     FAILED,
@@ -239,6 +294,7 @@ enum class StageStatus {
 enum class FactoryRunStatus {
     QUEUED,
     RUNNING,
+    AWAITING_FOUNDER_APPROVAL,
     PAUSED_QUOTA,
     INTERRUPTED,
     COMPLETED,
@@ -434,7 +490,9 @@ data class FactoryProjectRun(
     val zipFileName: String = "",
     val zipDeliverablePath: String = "",
     val zipSizeBytes: Long = 0L,
-    val zipSavedToDownloads: Boolean = false
+    val zipSavedToDownloads: Boolean = false,
+    val requireFounderApproval: Boolean = false,
+    val pendingApprovalSummary: String = ""
 ) {
     companion object {
         fun defaultStages(): List<FactoryStageRecord> =
@@ -494,6 +552,8 @@ object FactoryJsonCodec {
         put("zipDeliverablePath", run.zipDeliverablePath)
         put("zipSizeBytes", run.zipSizeBytes)
         put("zipSavedToDownloads", run.zipSavedToDownloads)
+        put("requireFounderApproval", run.requireFounderApproval)
+        put("pendingApprovalSummary", run.pendingApprovalSummary)
         run.deliveryStatus?.let { put("deliveryStatus", it.name) }
 
         run.gradleBuildReport?.let { g ->
@@ -891,7 +951,9 @@ object FactoryJsonCodec {
             zipFileName = obj.optString("zipFileName"),
             zipDeliverablePath = obj.optString("zipDeliverablePath"),
             zipSizeBytes = obj.optLong("zipSizeBytes", 0L),
-            zipSavedToDownloads = obj.optBoolean("zipSavedToDownloads", false)
+            zipSavedToDownloads = obj.optBoolean("zipSavedToDownloads", false),
+            requireFounderApproval = obj.optBoolean("requireFounderApproval", false),
+            pendingApprovalSummary = obj.optString("pendingApprovalSummary", "")
         )
     }.getOrNull()
 }

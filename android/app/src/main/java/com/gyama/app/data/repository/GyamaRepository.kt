@@ -6,10 +6,16 @@ import com.gyama.app.core.domain.ProjectProgressCalculator
 import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
 import com.gyama.app.core.export.BackupExporter
+import com.gyama.app.core.future.FreeResourceCatalog
+import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.data.local.GyamaDatabase
 import com.gyama.app.data.local.entity.DeliverableFileEntity
+import com.gyama.app.data.local.entity.FounderApprovalEntity
 import com.gyama.app.data.local.entity.NotificationEntity
 import com.gyama.app.data.local.entity.ProjectEntity
+import com.gyama.app.data.local.entity.ProjectMemoryEntity
+import com.gyama.app.data.local.entity.ResourceRegisterEntity
+import com.gyama.app.data.local.entity.SelfAuditReportEntity
 import com.gyama.app.data.local.entity.TaskEntity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -30,6 +36,10 @@ class GyamaRepository(
     private val taskDao = database.taskDao()
     private val notificationDao = database.notificationDao()
     private val deliverableDao = database.deliverableDao()
+    private val resourceRegisterDao = database.resourceRegisterDao()
+    private val projectMemoryDao = database.projectMemoryDao()
+    private val founderApprovalDao = database.founderApprovalDao()
+    private val selfAuditReportDao = database.selfAuditReportDao()
 
     fun observeProjectsWithStats(): Flow<List<ProjectWithStats>> =
         combine(
@@ -58,6 +68,30 @@ class GyamaRepository(
 
     fun observeDeliverables(): Flow<List<DeliverableFileEntity>> =
         deliverableDao.observeDeliverables()
+
+    fun observeResourceRegisters(): Flow<List<ResourceRegisterEntity>> =
+        resourceRegisterDao.observeAllResources()
+
+    fun observeProjectMemories(): Flow<List<ProjectMemoryEntity>> =
+        projectMemoryDao.observeAllMemories()
+
+    fun observeFounderApprovals(): Flow<List<FounderApprovalEntity>> =
+        founderApprovalDao.observeAllApprovals()
+
+    fun observeSelfAuditReports(): Flow<List<SelfAuditReportEntity>> =
+        selfAuditReportDao.observeReports()
+
+    suspend fun seedResourceCatalogIfNeeded(apiKeyManager: ApiKeyManager? = null) {
+        FreeResourceCatalog.seedIfNeeded(resourceRegisterDao, apiKeyManager)
+    }
+
+    suspend fun refreshResourceCatalog(apiKeyManager: ApiKeyManager, probeRemote: Boolean = false) {
+        FreeResourceCatalog.refreshCatalogStatuses(
+            dao = resourceRegisterDao,
+            apiKeyManager = apiKeyManager,
+            probeRemoteReachability = probeRemote
+        )
+    }
 
     suspend fun createProject(
         name: String,

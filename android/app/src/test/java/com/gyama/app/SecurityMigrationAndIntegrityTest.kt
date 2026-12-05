@@ -7,17 +7,38 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.gyama.app.core.ai.AiHttpClient
 import com.gyama.app.core.ai.AiHttpResponse
+import com.gyama.app.core.ai.AiRequest
+import com.gyama.app.core.ai.AiRoutingEngine
+import com.gyama.app.core.ai.AiTaskType
+import com.gyama.app.core.ai.ApiFormat
+import com.gyama.app.core.ai.AuthType
+import com.gyama.app.core.ai.FreeTierStatus
+import com.gyama.app.core.ai.ModelAvailabilityStatus
+import com.gyama.app.core.ai.ModelPolicyEngine
+import com.gyama.app.core.ai.ModelRegistrationProfileCodec
 import com.gyama.app.core.ai.ProviderAdapterRegistry
+import com.gyama.app.core.ai.ProviderHealthStatus
 import com.gyama.app.core.domain.ProjectPriority
 import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
 import com.gyama.app.core.export.BackupExporter
 import com.gyama.app.core.export.BackupJsonBuilder
 import com.gyama.app.core.export.MarkdownSpecBuilder
+import com.gyama.app.core.factory.CloudBuildDelegationEngine
+import com.gyama.app.core.factory.CloudBuildState
+import com.gyama.app.core.future.FreeResourceCatalog
 import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.core.security.SecretKeyStore
 import com.gyama.app.data.local.GyamaDatabase
+import com.gyama.app.data.local.entity.AiApiKeyEntity
+import com.gyama.app.data.local.entity.AiModelEntity
+import com.gyama.app.data.local.entity.AiProviderEntity
+import com.gyama.app.data.local.entity.AiQuotaUsageEntity
+import com.gyama.app.data.local.entity.FounderApprovalEntity
+import com.gyama.app.data.local.entity.FounderApprovalStatus
 import com.gyama.app.data.local.entity.ProjectEntity
+import com.gyama.app.data.local.entity.ProjectMemoryEntity
+import com.gyama.app.data.local.entity.SelfAuditReportEntity
 import com.gyama.app.data.local.entity.TaskEntity
 import com.gyama.app.data.repository.AiProviderRepository
 import com.gyama.app.data.repository.GyamaRepository
@@ -162,12 +183,13 @@ class SecurityMigrationAndIntegrityTest {
         v1Helper.writableDatabase.close()
         v1Helper.close()
 
-        // Step 2: Open with Room v4 + MIGRATION_1_2 + MIGRATION_2_3 + MIGRATION_3_4
+        // Step 2: Open with Room v5 + MIGRATION_1_2 + MIGRATION_2_3 + MIGRATION_3_4 + MIGRATION_4_5
         val migratedDb = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
             .addMigrations(
                 GyamaDatabase.MIGRATION_1_2,
                 GyamaDatabase.MIGRATION_2_3,
-                GyamaDatabase.MIGRATION_3_4
+                GyamaDatabase.MIGRATION_3_4,
+                GyamaDatabase.MIGRATION_4_5
             )
             .allowMainThreadQueries()
             .build()
@@ -536,7 +558,11 @@ class SecurityMigrationAndIntegrityTest {
         v2Helper.close()
 
         val migratedDb = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
-            .addMigrations(GyamaDatabase.MIGRATION_2_3, GyamaDatabase.MIGRATION_3_4)
+            .addMigrations(
+                GyamaDatabase.MIGRATION_2_3,
+                GyamaDatabase.MIGRATION_3_4,
+                GyamaDatabase.MIGRATION_4_5
+            )
             .allowMainThreadQueries()
             .build()
 
@@ -851,7 +877,7 @@ class SecurityMigrationAndIntegrityTest {
         v3Helper.close()
 
         val migratedDb = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
-            .addMigrations(GyamaDatabase.MIGRATION_3_4)
+            .addMigrations(GyamaDatabase.MIGRATION_3_4, GyamaDatabase.MIGRATION_4_5)
             .allowMainThreadQueries()
             .build()
 
@@ -927,5 +953,280 @@ class SecurityMigrationAndIntegrityTest {
             threw = true
         }
         assertTrue("Expected AEAD tamper detection to throw SecureStorageUnavailableException", threw)
+    }
+
+    @Test
+    fun roomMigrationFromV1ToV5PreservesExistingDataAndCreatesEnterpriseTables() = runTest {
+        val dbName = "m15_${System.currentTimeMillis() % 100000}.db"
+        context.deleteDatabase(dbName)
+
+        val v1Helper = object : SQLiteOpenHelper(context, dbName, null, 1) {
+            override fun onCreate(db: SQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS `projects` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `description` TEXT NOT NULL, `requirements` TEXT NOT NULL, `status` TEXT NOT NULL, `priority` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `tasks` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `projectId` INTEGER NOT NULL, `title` TEXT NOT NULL, `notes` TEXT NOT NULL, `status` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, FOREIGN KEY(`projectId`) REFERENCES `projects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_tasks_projectId` ON `tasks` (`projectId`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `notifications` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `titleEn` TEXT NOT NULL, `titleMr` TEXT NOT NULL, `messageEn` TEXT NOT NULL, `messageMr` TEXT NOT NULL, `isRead` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `deliverable_files` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `projectId` INTEGER, `fileName` TEXT NOT NULL, `filePath` TEXT NOT NULL, `format` TEXT NOT NULL, `sizeBytes` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)")
+                db.execSQL("INSERT INTO projects VALUES (1, 'v1 App', 'Desc', 'Req', 'IN_PROGRESS', 'HIGH', 1000, 1000)")
+                db.execSQL("INSERT INTO tasks VALUES (1, 1, 'v1 Task', 'Note', 'TODO', 1000, 1000)")
+            }
+
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        v1Helper.writableDatabase.close()
+        v1Helper.close()
+
+        val migratedDb = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
+            .addMigrations(
+                GyamaDatabase.MIGRATION_1_2,
+                GyamaDatabase.MIGRATION_2_3,
+                GyamaDatabase.MIGRATION_3_4,
+                GyamaDatabase.MIGRATION_4_5
+            )
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            assertEquals(1, migratedDb.projectDao().getAllProjectsSnapshot().size)
+            assertEquals("v1 App", migratedDb.projectDao().getProjectById(1L)?.name)
+            assertEquals(1, migratedDb.taskDao().getTasksForProjectSnapshot(1L).size)
+
+            // Verify all four v5 enterprise tables exist and are read/write functional
+            val approvalId = migratedDb.founderApprovalDao().insert(
+                FounderApprovalEntity(
+                    projectId = 1L,
+                    runId = "run_v5",
+                    stageName = "PROJECT_BLUEPRINT",
+                    gateTitle = "Blueprint Sign-off",
+                    summary = "Approve plan",
+                    status = FounderApprovalStatus.PENDING.name
+                )
+            )
+            assertTrue(approvalId > 0L)
+
+            FreeResourceCatalog.seedIfNeeded(migratedDb.resourceRegisterDao())
+            assertTrue(migratedDb.resourceRegisterDao().getAllResourcesSnapshot().size >= 10)
+
+            migratedDb.projectMemoryDao().upsert(
+                ProjectMemoryEntity(
+                    projectId = 1L,
+                    versionTag = "v1.0",
+                    summary = "Delivered v1.0",
+                    architectureDecisions = "Portable Web",
+                    deliveredArtifactsJson = "[]"
+                )
+            )
+            assertEquals("v1.0", migratedDb.projectMemoryDao().getMemoryForProject(1L)?.versionTag)
+
+            migratedDb.selfAuditReportDao().insert(
+                SelfAuditReportEntity(
+                    scope = "GLOBAL_COMPANY",
+                    totalRunsAnalyzed = 1,
+                    completionRatePercent = 100,
+                    avgFixAttempts = 0.0,
+                    verifiedFixRatePercent = 100,
+                    topFailureCategories = "None",
+                    recommendations = "Healthy"
+                )
+            )
+            assertNotNull(migratedDb.selfAuditReportDao().getLatestReport())
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun roomMigrationFromV4ToV5PreservesAllV4DataAndSeedsEnterpriseTables() = runTest {
+        val dbName = "m45_${System.currentTimeMillis() % 100000}.db"
+        context.deleteDatabase(dbName)
+
+        // Create a real v4 SQLite schema (v3 + 9 ai_models v4 telemetry columns)
+        val v4Helper = object : SQLiteOpenHelper(context, dbName, null, 4) {
+            override fun onCreate(db: SQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS `projects` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `description` TEXT NOT NULL, `requirements` TEXT NOT NULL, `status` TEXT NOT NULL, `priority` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `tasks` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `projectId` INTEGER NOT NULL, `title` TEXT NOT NULL, `notes` TEXT NOT NULL, `status` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, FOREIGN KEY(`projectId`) REFERENCES `projects`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_tasks_projectId` ON `tasks` (`projectId`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `notifications` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `titleEn` TEXT NOT NULL, `titleMr` TEXT NOT NULL, `messageEn` TEXT NOT NULL, `messageMr` TEXT NOT NULL, `isRead` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `deliverable_files` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `projectId` INTEGER, `fileName` TEXT NOT NULL, `filePath` TEXT NOT NULL, `format` TEXT NOT NULL, `sizeBytes` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `ai_providers` (`id` TEXT NOT NULL, `displayName` TEXT NOT NULL, `isBuiltIn` INTEGER NOT NULL, `officialWebsiteUrl` TEXT NOT NULL, `officialDocsUrl` TEXT NOT NULL, `apiKeyPageUrl` TEXT NOT NULL, `baseUrl` TEXT NOT NULL, `modelsEndpoint` TEXT NOT NULL, `apiFormat` TEXT NOT NULL, `authType` TEXT NOT NULL, `customAuthHeaderName` TEXT NOT NULL, `nonSecretHeadersJson` TEXT NOT NULL, `supportsModelDiscovery` INTEGER NOT NULL, `freeTierStatus` TEXT NOT NULL, `freeQuotaDocs` TEXT NOT NULL, `rateLimitDocs` TEXT NOT NULL, `lastVerifiedDate` TEXT NOT NULL, `isEnabled` INTEGER NOT NULL, `isManuallyPaused` INTEGER NOT NULL, `allowUnknownCostApproval` INTEGER NOT NULL, `priorityOrder` INTEGER NOT NULL, `healthStatus` TEXT NOT NULL, `requestCountEstimate` INTEGER NOT NULL, `totalTokensReported` INTEGER NOT NULL, `providerReportedQuota` TEXT NOT NULL, `lastSuccessAt` INTEGER, `lastError` TEXT, `createdAt` INTEGER NOT NULL, `lastCatalogRefreshAt` INTEGER, `lastCatalogFailedAt` INTEGER, `catalogDataSource` TEXT NOT NULL DEFAULT '', `catalogVersionTag` TEXT NOT NULL DEFAULT '', `nextScheduledRefreshAt` INTEGER, `accountPlanName` TEXT NOT NULL DEFAULT '', `accountCreditsRemainingUsd` REAL, `paidUsageEnabled` INTEGER NOT NULL DEFAULT 0, `paidMaxSpendUsd` REAL NOT NULL DEFAULT 0.0, `paidSpentUsd` REAL NOT NULL DEFAULT 0.0, `paidPeriod` TEXT NOT NULL DEFAULT 'MONTHLY', `paidPerTaskLimitUsd` REAL NOT NULL DEFAULT 0.0, `paidHardCapSupportedByProvider` INTEGER NOT NULL DEFAULT 0, `rpmLimit` INTEGER, `rpdLimit` INTEGER, `tpmLimit` INTEGER, `tpdLimit` INTEGER, `monthlyRequestLimit` INTEGER, `monthlyTokenLimit` INTEGER, `quotaResetAt` INTEGER, PRIMARY KEY(`id`))")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `ai_api_keys` (`id` TEXT NOT NULL, `providerId` TEXT NOT NULL, `nickname` TEXT NOT NULL, `maskedHint` TEXT NOT NULL, `isEnabled` INTEGER NOT NULL, `healthStatus` TEXT NOT NULL, `lastSuccessAt` INTEGER, `lastError` TEXT, `createdAt` INTEGER NOT NULL, PRIMARY KEY(`id`), FOREIGN KEY(`providerId`) REFERENCES `ai_providers`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_api_keys_providerId` ON `ai_api_keys` (`providerId`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `ai_models` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `providerId` TEXT NOT NULL, `modelId` TEXT NOT NULL, `displayName` TEXT NOT NULL, `contextWindow` INTEGER, `supportsJsonMode` INTEGER NOT NULL, `supportsVision` INTEGER NOT NULL, `supportsTools` INTEGER NOT NULL, `supportsStreaming` INTEGER NOT NULL, `isFreeVerified` INTEGER NOT NULL, `isEnabled` INTEGER NOT NULL, `isDefault` INTEGER NOT NULL, `isDiscovered` INTEGER NOT NULL, `lastTestStatus` TEXT NOT NULL, `createdAt` INTEGER NOT NULL, `modelFamily` TEXT NOT NULL DEFAULT '', `maxOutputTokens` INTEGER, `inputPricePerMillionUsd` REAL, `outputPricePerMillionUsd` REAL, `freeTierEligible` INTEGER, `accountAccessStatus` TEXT NOT NULL DEFAULT 'UNKNOWN', `supportedEndpoint` TEXT NOT NULL DEFAULT '', `supportsAudio` INTEGER NOT NULL DEFAULT 0, `supportsEmbeddings` INTEGER NOT NULL DEFAULT 0, `supportsReasoning` INTEGER NOT NULL DEFAULT 0, `availabilityStatus` TEXT NOT NULL DEFAULT 'UNKNOWN_CHECKING', `statusReason` TEXT NOT NULL DEFAULT '', `paidUsageApproved` INTEGER NOT NULL DEFAULT 0, `paidMaxSpendUsd` REAL NOT NULL DEFAULT 0.0, `paidSpentUsd` REAL NOT NULL DEFAULT 0.0, `lastVerifiedAt` INTEGER, `capabilityTestSummary` TEXT NOT NULL DEFAULT '', `lastCheckedAt` INTEGER, `lastSuccessfulInferenceAt` INTEGER, `lastErrorCategory` TEXT NOT NULL DEFAULT '', `retryEligible` INTEGER NOT NULL DEFAULT 1, `successCount` INTEGER NOT NULL DEFAULT 0, `failureCount` INTEGER NOT NULL DEFAULT 0, `avgLatencyMs` INTEGER, `lastLatencyMs` INTEGER, `isChatCapable` INTEGER NOT NULL DEFAULT 1, FOREIGN KEY(`providerId`) REFERENCES `ai_providers`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_models_providerId` ON `ai_models` (`providerId`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_ai_models_providerId_modelId` ON `ai_models` (`providerId`, `modelId`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `ai_chat_messages` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `role` TEXT NOT NULL, `content` TEXT NOT NULL, `providerId` TEXT, `providerName` TEXT, `modelId` TEXT, `taskType` TEXT NOT NULL, `totalTokens` INTEGER, `createdAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `operational_knowledge` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `providerId` TEXT NOT NULL, `providerName` TEXT NOT NULL, `modelId` TEXT NOT NULL, `taskType` TEXT NOT NULL, `succeeded` INTEGER NOT NULL, `summary` TEXT NOT NULL, `failureReason` TEXT, `isUserVerified` INTEGER NOT NULL, `createdAt` INTEGER NOT NULL, `errorCategory` TEXT NOT NULL DEFAULT '', `httpStatus` INTEGER, `safeErrorCode` TEXT NOT NULL DEFAULT '', `recoveryAction` TEXT NOT NULL DEFAULT '', `recoverySucceeded` INTEGER)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `ai_entitlements` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `providerId` TEXT NOT NULL, `planType` TEXT NOT NULL, `planName` TEXT NOT NULL, `verificationSource` TEXT NOT NULL, `verificationStatus` TEXT NOT NULL, `validFrom` INTEGER, `validUntil` INTEGER, `includedModelsCsv` TEXT NOT NULL, `includedUsageSummary` TEXT NOT NULL, `restrictionsNote` TEXT NOT NULL, `resetPeriod` TEXT NOT NULL, `creditsRemainingUsd` REAL, `spendLimitUsd` REAL, `createdAt` INTEGER NOT NULL, `updatedAt` INTEGER NOT NULL, FOREIGN KEY(`providerId`) REFERENCES `ai_providers`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_entitlements_providerId` ON `ai_entitlements` (`providerId`)")
+                db.execSQL("CREATE TABLE IF NOT EXISTS `ai_quota_usage` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `providerId` TEXT NOT NULL, `keyId` TEXT NOT NULL, `modelId` TEXT NOT NULL, `periodKey` TEXT NOT NULL, `taskType` TEXT NOT NULL, `requestCount` INTEGER NOT NULL, `promptTokens` INTEGER NOT NULL, `completionTokens` INTEGER NOT NULL, `totalTokens` INTEGER NOT NULL, `estimatedCostUsd` REAL NOT NULL, `providerRemainingRequests` INTEGER, `providerLimitRequests` INTEGER, `providerRemainingTokens` INTEGER, `providerLimitTokens` INTEGER, `resetAtMillis` INTEGER, `lastErrorCode` TEXT, `cooldownUntilMillis` INTEGER, `updatedAt` INTEGER NOT NULL)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_ai_quota_usage_providerId_keyId_modelId_periodKey_taskType` ON `ai_quota_usage` (`providerId`, `keyId`, `modelId`, `periodKey`, `taskType`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_ai_quota_usage_providerId` ON `ai_quota_usage` (`providerId`)")
+                db.execSQL("INSERT INTO projects VALUES (5, 'Legacy v4 App', 'Kept safely', 'SQLite v4', 'IN_PROGRESS', 'MEDIUM', 1500, 1500)")
+            }
+
+            override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+        }
+        v4Helper.writableDatabase.close()
+        v4Helper.close()
+
+        val migratedDb = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
+            .addMigrations(GyamaDatabase.MIGRATION_4_5)
+            .allowMainThreadQueries()
+            .build()
+
+        try {
+            assertEquals("Legacy v4 App", migratedDb.projectDao().getProjectById(5L)?.name)
+            FreeResourceCatalog.seedIfNeeded(migratedDb.resourceRegisterDao())
+            val registers = migratedDb.resourceRegisterDao().getAllResourcesSnapshot()
+            assertTrue(registers.any { it.id == "ci_github_actions" })
+            assertTrue(registers.any { it.id == "db_android_room" })
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun cloudBuildDelegationEnforcesHttpsSsrfAndRedactsPat() = runTest {
+        val secretPat = "github_pat_TEST_SECRET_1234567890ABCDEF"
+        val store = object : SecretKeyStore {
+            private val m = mutableMapOf<String, String>()
+            override fun isAvailable(): Boolean = true
+            override fun putSecret(keyId: String, secret: String) { m[keyId] = secret }
+            override fun getSecret(keyId: String): String? = m[keyId]
+            override fun removeSecret(keyId: String) { m.remove(keyId) }
+        }
+        val keyManager = ApiKeyManager(store)
+        val capturedUrls = mutableListOf<String>()
+
+        val mockHttp = object : AiHttpClient {
+            override suspend fun get(url: String, headers: Map<String, String>): Result<AiHttpResponse> {
+                capturedUrls += url
+                return Result.success(
+                    AiHttpResponse(
+                        200,
+                        """{"workflow_runs":[{"id":99123,"status":"queued","conclusion":"","html_url":"https://github.com/myorg/myapp/actions/runs/99123"}]}"""
+                    )
+                )
+            }
+
+            override suspend fun postJson(url: String, headers: Map<String, String>, jsonBody: String): Result<AiHttpResponse> {
+                capturedUrls += url
+                return Result.success(AiHttpResponse(401, "Bad credentials $secretPat"))
+            }
+        }
+
+        val engine = CloudBuildDelegationEngine(keyManager, mockHttp)
+        // Missing PAT must report CONFIG_REQUIRED cleanly
+        val unconfigured = engine.dispatchAndroidBuildWorkflow("myorg/myapp")
+        assertEquals(CloudBuildState.CONFIG_REQUIRED, unconfigured.state)
+
+        keyManager.saveKey(FreeResourceCatalog.GITHUB_ACTIONS_PAT_KEY_ID, secretPat).getOrThrow()
+
+        // Malicious traversal / non-matching repo or branch or workflow must be blocked before any network call
+        val badRepo = engine.dispatchAndroidBuildWorkflow("http://169.254.169.254/latest/meta-data")
+        assertEquals(CloudBuildState.CONFIG_REQUIRED, badRepo.state)
+        val badBranch = engine.dispatchAndroidBuildWorkflow("myorg/myapp", branchRef = "main/../../evil")
+        assertEquals(CloudBuildState.CONFIG_REQUIRED, badBranch.state)
+        val badWorkflow = engine.dispatchAndroidBuildWorkflow("myorg/myapp", workflowFile = "../../secret.sh")
+        assertEquals(CloudBuildState.CONFIG_REQUIRED, badWorkflow.state)
+        assertTrue(capturedUrls.isEmpty())
+
+        // Error response echoing the PAT must be strictly redacted in summary
+        val authErr = engine.dispatchAndroidBuildWorkflow("https://github.com/myorg/myapp.git")
+        assertEquals(CloudBuildState.NETWORK_OR_AUTH_ERROR, authErr.state)
+        assertFalse(authErr.summary.contains(secretPat))
+        assertTrue(capturedUrls.all { it.startsWith("https://api.github.com/") })
+    }
+
+    @Test
+    fun ownerAcceptCannotBypassRateLimitCooldownOrPaidSpendCap() {
+        val now = 2_000_000_000L
+        val store = object : SecretKeyStore {
+            private val m = mutableMapOf("key_owner_test" to "sk_owner_test_value_123456")
+            override fun isAvailable(): Boolean = true
+            override fun putSecret(keyId: String, secret: String) { m[keyId] = secret }
+            override fun getSecret(keyId: String): String? = m[keyId]
+            override fun removeSecret(keyId: String) { m.remove(keyId) }
+        }
+        val keyManager = ApiKeyManager(store)
+        val routingEngine = AiRoutingEngine(ProviderAdapterRegistry.default(), keyManager)
+
+        val provider = AiProviderEntity(
+            id = "openai",
+            displayName = "OpenAI",
+            isBuiltIn = true,
+            officialWebsiteUrl = "https://openai.com",
+            officialDocsUrl = "https://platform.openai.com/docs",
+            apiKeyPageUrl = "https://platform.openai.com/api-keys",
+            baseUrl = "https://api.openai.com/v1",
+            modelsEndpoint = "/models",
+            apiFormat = ApiFormat.OPENAI_COMPATIBLE,
+            authType = AuthType.BEARER_TOKEN,
+            freeTierStatus = FreeTierStatus.PAID_ONLY,
+            isEnabled = true,
+            priorityOrder = 10,
+            paidUsageEnabled = true,
+            paidMaxSpendUsd = 1.0,
+            paidSpentUsd = 0.99,
+            paidPerTaskLimitUsd = 0.001
+        )
+        val key = AiApiKeyEntity(
+            id = "key_owner_test",
+            providerId = "openai",
+            nickname = "Test",
+            maskedHint = "••••3456",
+            isEnabled = true,
+            healthStatus = ProviderHealthStatus.CONNECTED
+        )
+        val ownerMeta = ModelRegistrationProfileCodec.withOwnerAcceptance("", "Kalpesh (Owner)")
+        val ownerModel = AiModelEntity(
+            id = 1L,
+            providerId = "openai",
+            modelId = "gpt-4o",
+            displayName = "GPT-4o",
+            isEnabled = true,
+            isDiscovered = true,
+            inputPricePerMillionUsd = 5.0,
+            outputPricePerMillionUsd = 15.0,
+            capabilityTestSummary = ownerMeta,
+            paidUsageApproved = true,
+            paidMaxSpendUsd = 1.0,
+            paidSpentUsd = 0.99
+        )
+
+        // 1) Active cooldown on owner-accepted model must block auto-routing (never bypass 429 cooldown)
+        val cooledEval = ModelPolicyEngine.evaluateModel(
+            provider = provider,
+            model = ownerModel,
+            usageRecords = listOf(
+                AiQuotaUsageEntity(
+                    providerId = "openai",
+                    keyId = "key_owner_test",
+                    modelId = "gpt-4o",
+                    periodKey = "2026-12-05",
+                    lastErrorCode = "429 RATE_LIMITED",
+                    cooldownUntilMillis = now + 60_000L,
+                    updatedAt = now
+                )
+            ),
+            nowMillis = now
+        )
+        assertEquals(ModelAvailabilityStatus.RATE_LIMITED, cooledEval.status)
+        assertFalse(cooledEval.eligibleForAutoRouting)
+
+        // 2) Even with no cooldown, exhausted spend cap on a billable owner-accepted model must block routing
+        val candidatesAfterCap = routingEngine.buildCandidates(
+            providers = listOf(provider),
+            keys = listOf(key),
+            models = listOf(ownerModel),
+            request = AiRequest(prompt = "Build app", taskType = AiTaskType.PROJECT_PLANNING, allowBillableExecution = true),
+            nowMillis = now
+        )
+        assertTrue(
+            "Owner-accepted billable model over spend cap must be excluded from auto-routing",
+            candidatesAfterCap.isEmpty()
+        )
     }
 }

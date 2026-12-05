@@ -149,9 +149,6 @@ class QuotaManager(
         val latestWithHeaders = providerUsage
             .filter { it.providerRemainingRequests != null || it.providerRemainingTokens != null || it.providerLimitRequests != null }
             .maxByOrNull { it.updatedAt }
-        val latestCooldown = providerUsage
-            .mapNotNull { it.cooldownUntilMillis }
-            .maxOrNull()
 
         val rpmMetric = when {
             latestWithHeaders?.providerLimitRequests != null -> QuotaMetricValue(
@@ -225,12 +222,23 @@ class QuotaManager(
             QuotaMetricValue("Remaining Tokens", "NOT EXPOSED", QuotaSourceType.NOT_EXPOSED)
         }
 
+        val accountScopedUsage = providerUsage.filter { it.modelId.isBlank() }
+        val latestAccountCooldown = accountScopedUsage
+            .mapNotNull { it.cooldownUntilMillis }
+            .maxOrNull()
+        val latestAnyCooldown = providerUsage
+            .mapNotNull { it.cooldownUntilMillis }
+            .maxOrNull()
+        val latestAccountWithHeaders = accountScopedUsage
+            .filter { it.providerRemainingRequests != null || it.providerRemainingTokens != null || it.providerLimitRequests != null }
+            .maxByOrNull { it.updatedAt }
+
         val resetAt = providerUsage.mapNotNull { it.resetAtMillis }.maxOrNull() ?: provider.quotaResetAt
-        val isRateLimited = latestCooldown != null && latestCooldown > nowMillis
+        val isRateLimited = latestAnyCooldown != null && latestAnyCooldown > nowMillis
         val isExhausted = (provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED &&
-            (latestCooldown == null || latestCooldown > nowMillis)) ||
-            (latestWithHeaders?.providerRemainingRequests == 0 &&
-                (latestCooldown == null || latestCooldown > nowMillis))
+            (latestAccountCooldown == null || latestAccountCooldown > nowMillis)) ||
+            (latestAccountWithHeaders?.providerRemainingRequests == 0 &&
+                (latestAccountCooldown == null || latestAccountCooldown > nowMillis))
 
         return QuotaSnapshot(
             rpmLimit = rpmMetric,

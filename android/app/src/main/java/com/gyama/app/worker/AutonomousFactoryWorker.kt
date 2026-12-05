@@ -143,7 +143,8 @@ class AutonomousFactoryWorker(
                 )
                 when (run.status) {
                     FactoryRunStatus.COMPLETED,
-                    FactoryRunStatus.BUILD_BLOCKED_TOOLCHAIN -> Result.success()
+                    FactoryRunStatus.BUILD_BLOCKED_TOOLCHAIN,
+                    FactoryRunStatus.AWAITING_FOUNDER_APPROVAL -> Result.success()
                     FactoryRunStatus.PAUSED_QUOTA,
                     FactoryRunStatus.INTERRUPTED,
                     FactoryRunStatus.QUEUED -> Result.retry()

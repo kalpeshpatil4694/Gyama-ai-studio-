@@ -339,6 +339,7 @@ fun GyamaAppShell(
                     FreeResourcesScreen(
                         state = state,
                         aiState = aiState,
+                        viewModel = viewModel,
                         onOpenAiProviders = { navigateTop(GyamaRoutes.AI_PROVIDERS) }
                     )
                 }

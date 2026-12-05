@@ -26,9 +26,13 @@ import com.gyama.app.data.local.dao.AiModelDao
 import com.gyama.app.data.local.dao.AiProviderDao
 import com.gyama.app.data.local.dao.AiQuotaUsageDao
 import com.gyama.app.data.local.dao.DeliverableDao
+import com.gyama.app.data.local.dao.FounderApprovalDao
 import com.gyama.app.data.local.dao.NotificationDao
 import com.gyama.app.data.local.dao.OperationalKnowledgeDao
 import com.gyama.app.data.local.dao.ProjectDao
+import com.gyama.app.data.local.dao.ProjectMemoryDao
+import com.gyama.app.data.local.dao.ResourceRegisterDao
+import com.gyama.app.data.local.dao.SelfAuditReportDao
 import com.gyama.app.data.local.dao.TaskDao
 import com.gyama.app.data.local.entity.AiApiKeyEntity
 import com.gyama.app.data.local.entity.AiChatMessageEntity
@@ -37,9 +41,13 @@ import com.gyama.app.data.local.entity.AiModelEntity
 import com.gyama.app.data.local.entity.AiProviderEntity
 import com.gyama.app.data.local.entity.AiQuotaUsageEntity
 import com.gyama.app.data.local.entity.DeliverableFileEntity
+import com.gyama.app.data.local.entity.FounderApprovalEntity
 import com.gyama.app.data.local.entity.NotificationEntity
 import com.gyama.app.data.local.entity.OperationalKnowledgeEntity
 import com.gyama.app.data.local.entity.ProjectEntity
+import com.gyama.app.data.local.entity.ProjectMemoryEntity
+import com.gyama.app.data.local.entity.ResourceRegisterEntity
+import com.gyama.app.data.local.entity.SelfAuditReportEntity
 import com.gyama.app.data.local.entity.TaskEntity
 
 class GyamaConverters {
@@ -100,9 +108,13 @@ class GyamaConverters {
         AiEntitlementEntity::class,
         AiQuotaUsageEntity::class,
         AiChatMessageEntity::class,
-        OperationalKnowledgeEntity::class
+        OperationalKnowledgeEntity::class,
+        FounderApprovalEntity::class,
+        ResourceRegisterEntity::class,
+        ProjectMemoryEntity::class,
+        SelfAuditReportEntity::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 @TypeConverters(GyamaConverters::class)
@@ -120,6 +132,12 @@ abstract class GyamaDatabase : RoomDatabase() {
     abstract fun aiQuotaUsageDao(): AiQuotaUsageDao
     abstract fun aiChatDao(): AiChatDao
     abstract fun operationalKnowledgeDao(): OperationalKnowledgeDao
+
+    // v5 Autonomous Company Registers, Approvals, Project Memory & Self-Audit DAOs
+    abstract fun founderApprovalDao(): FounderApprovalDao
+    abstract fun resourceRegisterDao(): ResourceRegisterDao
+    abstract fun projectMemoryDao(): ProjectMemoryDao
+    abstract fun selfAuditReportDao(): SelfAuditReportDao
 
     companion object {
         @Volatile
@@ -374,6 +392,84 @@ abstract class GyamaDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Non-destructive migration from v4 to v5 adding founder approval gates,
+         * five zero-cost resource registers, project memory lifecycle tracking, and self-audit reports.
+         */
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `founder_approvals` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `projectId` INTEGER NOT NULL,
+                        `runId` TEXT NOT NULL,
+                        `stageName` TEXT NOT NULL,
+                        `gateTitle` TEXT NOT NULL,
+                        `summary` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `founderNote` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `decidedAt` INTEGER
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_founder_approvals_projectId` ON `founder_approvals` (`projectId`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_founder_approvals_runId` ON `founder_approvals` (`runId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `resource_registers` (
+                        `id` TEXT NOT NULL,
+                        `category` TEXT NOT NULL,
+                        `providerName` TEXT NOT NULL,
+                        `serviceType` TEXT NOT NULL,
+                        `tierPolicy` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `endpointUrl` TEXT NOT NULL,
+                        `freeLimitSummary` TEXT NOT NULL,
+                        `lastCheckedAt` INTEGER,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_resource_registers_category` ON `resource_registers` (`category`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `project_memories` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `projectId` INTEGER NOT NULL,
+                        `versionTag` TEXT NOT NULL,
+                        `summary` TEXT NOT NULL,
+                        `architectureDecisions` TEXT NOT NULL,
+                        `deliveredArtifactsJson` TEXT NOT NULL,
+                        `maintenanceStatus` TEXT NOT NULL,
+                        `lastHealthCheckAt` INTEGER,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_project_memories_projectId` ON `project_memories` (`projectId`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `self_audit_reports` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `scope` TEXT NOT NULL,
+                        `totalRunsAnalyzed` INTEGER NOT NULL,
+                        `completionRatePercent` INTEGER NOT NULL,
+                        `avgFixAttempts` REAL NOT NULL,
+                        `verifiedFixRatePercent` INTEGER NOT NULL,
+                        `topFailureCategories` TEXT NOT NULL,
+                        `recommendations` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): GyamaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -381,7 +477,7 @@ abstract class GyamaDatabase : RoomDatabase() {
                     GyamaDatabase::class.java,
                     "gyama_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
                     .build()
                     .also { INSTANCE = it }
             }

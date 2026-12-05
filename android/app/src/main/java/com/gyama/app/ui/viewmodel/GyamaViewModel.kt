@@ -10,22 +10,32 @@ import com.gyama.app.core.domain.InputValidator
 import com.gyama.app.core.domain.ProjectPriority
 import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
+import com.gyama.app.core.factory.CloudBuildDelegationEngine
+import com.gyama.app.core.factory.CloudBuildDispatchResult
 import com.gyama.app.core.factory.FactoryDashboardSummary
 import com.gyama.app.core.factory.FactoryProjectRun
 import com.gyama.app.core.factory.FactoryRunStatus
+import com.gyama.app.core.factory.LifecycleHealthCheckResult
 import com.gyama.app.core.factory.TargetRuntimePlatform
-import com.gyama.app.worker.FactoryWorkScheduler
 import com.gyama.app.core.future.ExpansionModuleInfo
+import com.gyama.app.core.future.FreeResourceCatalog
 import com.gyama.app.core.future.OfflineExpansionRegistry
+import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.data.local.entity.DeliverableFileEntity
+import com.gyama.app.data.local.entity.FounderApprovalEntity
+import com.gyama.app.data.local.entity.FounderApprovalStatus
 import com.gyama.app.data.local.entity.NotificationEntity
 import com.gyama.app.data.local.entity.ProjectEntity
+import com.gyama.app.data.local.entity.ProjectMemoryEntity
+import com.gyama.app.data.local.entity.ResourceRegisterEntity
+import com.gyama.app.data.local.entity.SelfAuditReportEntity
 import com.gyama.app.data.local.entity.TaskEntity
 import com.gyama.app.data.repository.GyamaRepository
 import com.gyama.app.data.repository.ProductFactoryRepository
 import com.gyama.app.data.repository.ProjectWithStats
 import com.gyama.app.data.repository.SettingsRepository
 import com.gyama.app.data.repository.UserSettings
+import com.gyama.app.worker.FactoryWorkScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -68,6 +78,13 @@ data class GyamaUiState(
     val factoryRuns: Map<Long, FactoryProjectRun> = emptyMap(),
     val factoryDashboard: FactoryDashboardSummary = FactoryDashboardSummary(),
     val activeFactoryProjectIds: Set<Long> = emptySet(),
+    val resourceRegisters: List<ResourceRegisterEntity> = emptyList(),
+    val projectMemories: List<ProjectMemoryEntity> = emptyList(),
+    val founderApprovals: List<FounderApprovalEntity> = emptyList(),
+    val selfAuditReports: List<SelfAuditReportEntity> = emptyList(),
+    val hasGitHubActionsPat: Boolean = false,
+    val lastCloudBuildResult: CloudBuildDispatchResult? = null,
+    val lastLifecycleHealthResult: LifecycleHealthCheckResult? = null,
     val searchQuery: String = "",
     val statusFilter: ProjectStatus? = null,
     val feedbackMessageKey: String? = null,
@@ -80,7 +97,8 @@ class GyamaViewModel(
     private val expansionRegistry: OfflineExpansionRegistry,
     private val productFactoryRepository: ProductFactoryRepository? = null,
     private val factoryWorkScheduler: FactoryWorkScheduler? = null,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val apiKeyManager: ApiKeyManager? = null
 ) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
@@ -89,8 +107,19 @@ class GyamaViewModel(
     private val _feedback = MutableStateFlow<String?>(null)
     private val _error = MutableStateFlow<String?>(null)
     private val _activeFactoryProjects = MutableStateFlow<Set<Long>>(emptySet())
+    private val _cloudBuildResult = MutableStateFlow<CloudBuildDispatchResult?>(null)
+    private val _healthCheckResult = MutableStateFlow<LifecycleHealthCheckResult?>(null)
+    private val _patConfiguredVersion = MutableStateFlow(0)
     private val _exportState = MutableStateFlow<ExportFeedbackState>(ExportFeedbackState.Idle)
     val exportState: StateFlow<ExportFeedbackState> = _exportState.asStateFlow()
+
+    private val cloudBuildEngine: CloudBuildDelegationEngine? = apiKeyManager?.let { CloudBuildDelegationEngine(it) }
+
+    init {
+        viewModelScope.launch(ioDispatcher) {
+            runCatching { repository.seedResourceCatalogIfNeeded(apiKeyManager) }
+        }
+    }
 
     private val filterFlow = combine(_searchQuery, _statusFilter, _localNotes, _feedback, _error) { q, f, notes, fb, err ->
         FilterAndTransient(q, f, notes, fb, err)
@@ -110,6 +139,23 @@ class GyamaViewModel(
         Triple(runs, summary, activeIds)
     }
 
+    private val enterpriseRoomFlow = combine(
+        repository.observeResourceRegisters(),
+        repository.observeProjectMemories(),
+        repository.observeFounderApprovals(),
+        repository.observeSelfAuditReports()
+    ) { resources, memories, approvals, audits ->
+        EnterpriseQuad(resources, memories, approvals, audits)
+    }
+
+    private val enterpriseOpsFlow = combine(
+        _cloudBuildResult,
+        _healthCheckResult,
+        _patConfiguredVersion
+    ) { cloud, health, patVer ->
+        Triple(cloud, health, patVer)
+    }
+
     val uiState: StateFlow<GyamaUiState> = combine(
         combine(
             settingsRepository.settingsFlow,
@@ -118,8 +164,10 @@ class GyamaViewModel(
             repository.observeDeliverables()
         ) { s, p, n, d -> Quad(s, p, n, d) },
         filterFlow,
-        factoryCompositeFlow
-    ) { core, transient, factoryData ->
+        factoryCompositeFlow,
+        enterpriseRoomFlow,
+        enterpriseOpsFlow
+    ) { core, transient, factoryData, entRoom, entOps ->
         val filtered = core.projects.filter { item ->
             val matchesQuery = transient.query.isBlank() ||
                 item.project.name.contains(transient.query, ignoreCase = true) ||
@@ -132,6 +180,7 @@ class GyamaViewModel(
         val persistentActiveIds = factoryData.first
             .filterValues { it.status == FactoryRunStatus.RUNNING || it.status == FactoryRunStatus.QUEUED }
             .keys
+        val hasGhPat = (entOps.third >= 0) && (cloudBuildEngine?.hasConfiguredToken() == true)
         GyamaUiState(
             isLoading = false,
             settings = core.settings,
@@ -144,6 +193,13 @@ class GyamaViewModel(
             factoryRuns = factoryData.first,
             factoryDashboard = factoryData.second,
             activeFactoryProjectIds = factoryData.third + persistentActiveIds,
+            resourceRegisters = entRoom.resources,
+            projectMemories = entRoom.memories,
+            founderApprovals = entRoom.approvals,
+            selfAuditReports = entRoom.audits,
+            hasGitHubActionsPat = hasGhPat,
+            lastCloudBuildResult = entOps.first,
+            lastLifecycleHealthResult = entOps.second,
             searchQuery = transient.query,
             statusFilter = transient.statusFilter,
             feedbackMessageKey = transient.feedback,
@@ -340,7 +396,8 @@ class GyamaViewModel(
     fun startAutonomousFactory(
         projectId: Long,
         targetPlatform: TargetRuntimePlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
-        resume: Boolean = true
+        resume: Boolean = true,
+        requireFounderApproval: Boolean = false
     ) {
         val factoryRepo = productFactoryRepository ?: return
         val existingStatus = factoryRepo.getRunSnapshot(projectId)?.status
@@ -352,7 +409,7 @@ class GyamaViewModel(
         }
 
         val scheduler = factoryWorkScheduler
-        if (scheduler != null) {
+        if (scheduler != null && !requireFounderApproval) {
             viewModelScope.launch {
                 _activeFactoryProjects.value = _activeFactoryProjects.value + projectId
                 try {
@@ -389,7 +446,8 @@ class GyamaViewModel(
                     factoryRepo.startOrResumeRun(
                         projectId = projectId,
                         targetPlatform = targetPlatform,
-                        resumeIfPausedOrInterrupted = resume
+                        resumeIfPausedOrInterrupted = resume,
+                        requireFounderApproval = requireFounderApproval
                     )
                 }
             } catch (ce: CancellationException) {
@@ -406,6 +464,85 @@ class GyamaViewModel(
         val existingPlatform = productFactoryRepository?.getRunSnapshot(projectId)?.targetPlatform
             ?: TargetRuntimePlatform.PORTABLE_WEB_APP
         startAutonomousFactory(projectId = projectId, targetPlatform = existingPlatform, resume = true)
+    }
+
+    fun submitFounderApproval(
+        projectId: Long,
+        decision: FounderApprovalStatus,
+        note: String = ""
+    ) {
+        val factoryRepo = productFactoryRepository ?: return
+        safeLaunch {
+            val updated = withContext(ioDispatcher) {
+                factoryRepo.submitFounderApprovalDecision(projectId, decision, note)
+            } ?: return@safeLaunch
+            if (decision == FounderApprovalStatus.APPROVED || decision == FounderApprovalStatus.REVISION_REQUESTED) {
+                startAutonomousFactory(
+                    projectId = projectId,
+                    targetPlatform = updated.targetPlatform,
+                    resume = true,
+                    requireFounderApproval = false
+                )
+            }
+        }
+    }
+
+    fun runSelfAudit() {
+        val factoryRepo = productFactoryRepository ?: return
+        safeLaunch {
+            withContext(ioDispatcher) {
+                factoryRepo.runSelfAudit()
+            }
+        }
+    }
+
+    fun checkProjectHealth(projectId: Long) {
+        val factoryRepo = productFactoryRepository ?: return
+        safeLaunch {
+            _healthCheckResult.value = withContext(ioDispatcher) {
+                factoryRepo.checkProjectLifecycleHealth(projectId)
+            }
+        }
+    }
+
+    fun refreshFreeResources(probeRemote: Boolean = false) {
+        val keys = apiKeyManager ?: return
+        safeLaunch {
+            withContext(ioDispatcher) {
+                repository.refreshResourceCatalog(keys, probeRemote)
+            }
+        }
+    }
+
+    fun saveGitHubActionsPat(rawPat: String) {
+        val keys = apiKeyManager ?: return
+        safeLaunch(errorKey = "err_api_key_invalid") {
+            keys.saveKey(FreeResourceCatalog.GITHUB_ACTIONS_PAT_KEY_ID, rawPat).getOrThrow()
+            withContext(ioDispatcher) {
+                repository.refreshResourceCatalog(keys, probeRemote = true)
+            }
+            _patConfiguredVersion.value = _patConfiguredVersion.value + 1
+        }
+    }
+
+    fun removeGitHubActionsPat() {
+        val keys = apiKeyManager ?: return
+        safeLaunch {
+            keys.deleteKey(FreeResourceCatalog.GITHUB_ACTIONS_PAT_KEY_ID)
+            withContext(ioDispatcher) {
+                repository.refreshResourceCatalog(keys, probeRemote = false)
+            }
+            _patConfiguredVersion.value = _patConfiguredVersion.value + 1
+        }
+    }
+
+    fun dispatchGitHubCloudBuild(ownerRepo: String, workflowFile: String = "build-android-apk.yml", branchRef: String = "main") {
+        val engine = cloudBuildEngine ?: return
+        safeLaunch {
+            _cloudBuildResult.value = withContext(ioDispatcher) {
+                engine.dispatchAndroidBuildWorkflow(ownerRepo, workflowFile, branchRef)
+            }
+        }
     }
 
     fun cancelAutonomousFactory(projectId: Long) {
@@ -425,6 +562,13 @@ class GyamaViewModel(
         val deliverables: List<DeliverableFileEntity>
     )
 
+    private data class EnterpriseQuad(
+        val resources: List<ResourceRegisterEntity>,
+        val memories: List<ProjectMemoryEntity>,
+        val approvals: List<FounderApprovalEntity>,
+        val audits: List<SelfAuditReportEntity>
+    )
+
     private data class FilterAndTransient(
         val query: String,
         val statusFilter: ProjectStatus?,
@@ -439,7 +583,8 @@ class GyamaViewModel(
             settingsRepository: SettingsRepository,
             expansionRegistry: OfflineExpansionRegistry,
             productFactoryRepository: ProductFactoryRepository? = null,
-            factoryWorkScheduler: FactoryWorkScheduler? = null
+            factoryWorkScheduler: FactoryWorkScheduler? = null,
+            apiKeyManager: ApiKeyManager? = null
         ): ViewModelProvider.Factory = viewModelFactory {
             initializer {
                 GyamaViewModel(
@@ -447,7 +592,8 @@ class GyamaViewModel(
                     settingsRepository = settingsRepository,
                     expansionRegistry = expansionRegistry,
                     productFactoryRepository = productFactoryRepository,
-                    factoryWorkScheduler = factoryWorkScheduler
+                    factoryWorkScheduler = factoryWorkScheduler,
+                    apiKeyManager = apiKeyManager
                 )
             }
         }

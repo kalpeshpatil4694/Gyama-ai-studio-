@@ -24,11 +24,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -42,9 +46,11 @@ import com.gyama.app.core.factory.AgentRoleRegistry
 import com.gyama.app.core.factory.FactoryAgentRole
 import com.gyama.app.core.factory.FactoryRunStatus
 import com.gyama.app.core.factory.StageStatus
+import com.gyama.app.core.future.FreeResourceCatalog
 import com.gyama.app.core.future.LiveCompanyAgentCatalog
 import com.gyama.app.core.future.ModuleConnectionState
 import com.gyama.app.core.localization.AppStrings
+import com.gyama.app.data.local.entity.ResourceConnectionState
 import com.gyama.app.ui.viewmodel.AiProviderUiState
 import com.gyama.app.ui.viewmodel.ExportFeedbackState
 import com.gyama.app.ui.viewmodel.GyamaUiState
@@ -68,11 +74,17 @@ fun AgentMonitorScreen(
         FactoryAgentRole.PRODUCT_AGENT -> "product_agent"
         FactoryAgentRole.RESEARCH_AGENT -> "research_agent"
         FactoryAgentRole.PLANNING_AGENT -> "planning_agent"
+        FactoryAgentRole.UI_UX_DESIGNER_AGENT -> "ui_ux_designer_agent"
         FactoryAgentRole.FRONTEND_AGENT -> "frontend_agent"
         FactoryAgentRole.BACKEND_AGENT -> "backend_agent"
         FactoryAgentRole.DATABASE_AGENT -> "database_agent"
         FactoryAgentRole.QA_AGENT -> "qa_agent"
         FactoryAgentRole.SECURITY_AGENT -> "security_agent"
+        FactoryAgentRole.DEVOPS_CI_AGENT -> "devops_ci_agent"
+        FactoryAgentRole.RELEASE_DEPLOY_AGENT -> "release_deploy_agent"
+        FactoryAgentRole.LIFECYCLE_MAINTENANCE_AGENT -> "lifecycle_maintenance_agent"
+        FactoryAgentRole.COMPLIANCE_FINANCE_AGENT -> "compliance_finance_agent"
+        FactoryAgentRole.SELF_AUDIT_AGENT -> "self_audit_agent"
     }
 
     LazyColumn(
@@ -250,31 +262,122 @@ fun AgentMonitorScreen(
                 }
             }
         }
+        item {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = AppStrings.get(lang, "agents_self_audit_header"),
+                    style = MaterialTheme.typography.titleMedium
+                )
+                if (viewModel != null) {
+                    OutlinedButton(onClick = { viewModel.runSelfAudit() }) {
+                        Text(AppStrings.get(lang, "agents_run_self_audit_btn"))
+                    }
+                }
+            }
+        }
+
+        val latestAudit = state.selfAuditReports.firstOrNull()
+        if (latestAudit != null) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text(
+                            text = "Runs: ${latestAudit.totalRunsAnalyzed} · Completion: ${latestAudit.completionRatePercent}% · Verified Fix Rate: ${latestAudit.verifiedFixRatePercent}% · Avg Fixes: ${latestAudit.avgFixAttempts}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = "Top Failures: ${latestAudit.topFailureCategories}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = latestAudit.recommendations,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            }
+        }
+
+        if (state.projectMemories.isNotEmpty()) {
+            item {
+                Text(
+                    text = AppStrings.get(lang, "agents_project_memory_header"),
+                    style = MaterialTheme.typography.titleMedium
+                )
+            }
+            items(state.projectMemories, key = { it.id }) { mem ->
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${mem.versionTag} · ${mem.maintenanceStatus}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            if (viewModel != null) {
+                                OutlinedButton(onClick = { viewModel.checkProjectHealth(mem.projectId) }) {
+                                    Text(AppStrings.get(lang, "agents_health_check_btn"))
+                                }
+                            }
+                        }
+                        Text(text = mem.summary, style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            text = mem.architectureDecisions,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        val hc = state.lastLifecycleHealthResult
+                        if (hc != null && hc.projectId == mem.projectId) {
+                            Text(
+                                text = hc.summary,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
-// 8. FREE RESOURCES SCREEN
-private data class FreeResourceEntry(
-    val name: String,
-    val categoryEn: String,
-    val categoryMr: String,
-    val statusKey: String,
-    val cost: String
-)
-
+// 8. FREE RESOURCES SCREEN (FIVE ZERO-COST REGISTERS, DEPLOYMENT TARGETS & CLOUD CI)
 @Composable
 fun FreeResourcesScreen(
     state: GyamaUiState,
     aiState: AiProviderUiState,
+    viewModel: GyamaViewModel? = null,
     onOpenAiProviders: () -> Unit
 ) {
     val lang = state.settings.language
-    val coreResources = listOf(
-        FreeResourceEntry("Kotlin + Jetpack Compose", "Native UI Stack", "नेटिव्ह UI स्टॅक", "label_included", "Free / Open Source"),
-        FreeResourceEntry("Android Room SQLite", "Local Database", "लोकल डेटाबेस", "label_included", "Free / Apache 2.0"),
-        FreeResourceEntry("Jetpack DataStore & EncryptedPrefs", "Encrypted Key Vault", "एन्क्रिप्टेड की स्टोरेज", "label_included", "Free / Apache 2.0"),
-        FreeResourceEntry("GitHub Actions (Free Tier)", "Automated APK Builds", "मोफत APK बिल्ड", "label_included", "Free CI")
-    )
+    var patInput by remember { mutableStateOf("") }
+    var repoSlug by remember { mutableStateOf("kalpeshpatil4694/Gyama-ai-studio-") }
+    var workflowFile by remember { mutableStateOf("build-android-apk.yml") }
+    var branchRef by remember { mutableStateOf("main") }
+    val latestRun = state.factoryRuns.values.maxByOrNull { it.updatedAtMillis }
+    val deployTargets = remember(latestRun, state.hasGitHubActionsPat) {
+        FreeResourceCatalog.resolveDeploymentTargets(latestRun, state.hasGitHubActionsPat)
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -289,13 +392,173 @@ fun FreeResourcesScreen(
             )
         }
         item {
-            Button(
-                onClick = onOpenAiProviders,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(AppStrings.get(lang, "ai_manage_providers"))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onOpenAiProviders,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(AppStrings.get(lang, "ai_manage_providers"))
+                }
+                if (viewModel != null) {
+                    OutlinedButton(onClick = { viewModel.refreshFreeResources(probeRemote = true) }) {
+                        Text(AppStrings.get(lang, "resources_refresh_btn"))
+                    }
+                }
             }
         }
+
+        // Cloud APK Build Delegation (GitHub Actions)
+        if (viewModel != null) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = AppStrings.get(lang, "resources_cloud_ci_header"),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = if (state.hasGitHubActionsPat) "PAT: CONFIGURED (Encrypted)" else "PAT: CONFIG_REQUIRED",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (state.hasGitHubActionsPat) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary
+                        )
+                        OutlinedTextField(
+                            value = patInput,
+                            onValueChange = { patInput = it },
+                            placeholder = { Text("GitHub Fine-Grained PAT (github_pat_...)") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = {
+                                    viewModel.saveGitHubActionsPat(patInput)
+                                    patInput = ""
+                                },
+                                enabled = patInput.trim().length >= 8
+                            ) {
+                                Text(AppStrings.get(lang, "resources_save_pat_btn"))
+                            }
+                            if (state.hasGitHubActionsPat) {
+                                OutlinedButton(onClick = { viewModel.removeGitHubActionsPat() }) {
+                                    Text(AppStrings.get(lang, "resources_clear_pat_btn"))
+                                }
+                            }
+                        }
+                        OutlinedTextField(
+                            value = repoSlug,
+                            onValueChange = { repoSlug = it },
+                            label = { Text("owner/repo") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = workflowFile,
+                                onValueChange = { workflowFile = it },
+                                label = { Text("Workflow") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            OutlinedTextField(
+                                value = branchRef,
+                                onValueChange = { branchRef = it },
+                                label = { Text("Branch") },
+                                singleLine = true,
+                                modifier = Modifier.weight(0.7f)
+                            )
+                        }
+                        Button(
+                            onClick = { viewModel.dispatchGitHubCloudBuild(repoSlug, workflowFile, branchRef) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(AppStrings.get(lang, "resources_dispatch_ci_btn"))
+                        }
+                        state.lastCloudBuildResult?.let { res ->
+                            Text(
+                                text = "[${res.state.name}] ${res.summary}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Five Zero-Cost Resource Registers
+        item {
+            Text(
+                text = AppStrings.get(lang, "resources_registers_header"),
+                style = MaterialTheme.typography.titleMedium
+            )
+        }
+        items(state.resourceRegisters, key = { it.id }) { res ->
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(
+                    1.dp,
+                    if (res.status == ResourceConnectionState.VERIFIED_FREE.name) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                )
+            ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(res.providerName, style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = "${res.category}  ·  ${res.tierPolicy}  ·  ${res.status}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (res.status == ResourceConnectionState.VERIFIED_FREE.name) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = "${res.serviceType}: ${res.freeLimitSummary}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        // Deployment Targets Readiness
+        item {
+            Text(
+                text = AppStrings.get(lang, "resources_deploy_targets_header"),
+                style = MaterialTheme.typography.titleMedium
+            )
+        }
+        items(deployTargets, key = { it.id }) { dt ->
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+            ) {
+                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = if (lang == AppLanguage.MARATHI) dt.titleMr else dt.titleEn,
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Text(
+                        text = dt.readinessState,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = if (lang == AppLanguage.MARATHI) dt.summaryMr else dt.summaryEn,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        // Connected Free AI Providers
         items(aiState.providers, key = { it.provider.id }) { bundle ->
             val p = bundle.provider
             Surface(
@@ -317,22 +580,6 @@ fun FreeResourcesScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                }
-            }
-        }
-        items(coreResources) { res ->
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
-            ) {
-                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(res.name, style = MaterialTheme.typography.titleMedium)
-                    Text(
-                        text = "${if (lang == AppLanguage.MARATHI) res.categoryMr else res.categoryEn}  ·  ${AppStrings.get(lang, res.statusKey)}  ·  ${res.cost}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                 }
             }
         }

@@ -232,6 +232,60 @@ object LiveCompanyAgentCatalog {
                 roleMr = "गोपनीय की, XSS धोके तपासून सुरक्षित ZIP पॅकेज तयार करतो.",
                 state = ModuleConnectionState.LOCAL_ONLY,
                 requiresExternalService = false
+            ),
+            ExpansionModuleInfo(
+                id = "ui_ux_designer_agent",
+                nameEn = "UI / UX Designer Agent",
+                nameMr = "UI / UX डिझायनर एजंट",
+                roleEn = "Defines visual layout, accessible contrast, and control interaction contracts.",
+                roleMr = "सुंदर UI मांडणी, रंगसंगती व सुलभ वापरकर्ता अनुभव नियोजन करतो.",
+                state = aiState,
+                requiresExternalService = true
+            ),
+            ExpansionModuleInfo(
+                id = "devops_ci_agent",
+                nameEn = "DevOps / CI Build Agent",
+                nameMr = "DevOps / CI बिल्ड एजंट",
+                roleEn = "Runs local Gradle APK builds or delegates cloud CI builds to GitHub Actions.",
+                roleMr = "लोकल Gradle किंवा GitHub Actions द्वारे APK बिल्ड चालवतो.",
+                state = ModuleConnectionState.LOCAL_ONLY,
+                requiresExternalService = false
+            ),
+            ExpansionModuleInfo(
+                id = "release_deploy_agent",
+                nameEn = "Release & Deploy Agent",
+                nameMr = "रिलीझ व डिप्लॉय एजंट",
+                roleEn = "Exports verified ZIP deliverables, SHA-256 checksums, and deployment targets.",
+                roleMr = "पडताळलेले ZIP पॅकेज आणि डिप्लॉयमेंट टार्गेट नोंदवतो.",
+                state = ModuleConnectionState.LOCAL_ONLY,
+                requiresExternalService = false
+            ),
+            ExpansionModuleInfo(
+                id = "lifecycle_maintenance_agent",
+                nameEn = "Lifecycle Maintenance Agent",
+                nameMr = "देखभाल व अद्ययावत एजंट",
+                roleEn = "Persists Project Memory snapshots and verifies delivered product health over time.",
+                roleMr = "प्रोजेक्ट स्मृती जतन करून वितरणानंतरची आरोग्य तपासणी करतो.",
+                state = ModuleConnectionState.LOCAL_ONLY,
+                requiresExternalService = false
+            ),
+            ExpansionModuleInfo(
+                id = "compliance_finance_agent",
+                nameEn = "Compliance & Cost Policy Agent",
+                nameMr = "अनुपालन व शून्य-खर्च धोरण एजंट",
+                roleEn = "Enforces strict zero-unauthorized-billing across AI models and free infrastructure.",
+                roleMr = "AI मॉडेल्स व मोफत संसाधनांमध्ये शून्य-अनधिकृत खर्च धोरण लागू करतो.",
+                state = ModuleConnectionState.LOCAL_ONLY,
+                requiresExternalService = false
+            ),
+            ExpansionModuleInfo(
+                id = "self_audit_agent",
+                nameEn = "Self-Audit & Optimization Agent",
+                nameMr = "स्व-ऑडिट व सुधारणा एजंट",
+                roleEn = "Analyzes persisted factory runs to compute completion rates and failure prevention rules.",
+                roleMr = "पूर्ण झालेल्या रन्सचे विश्लेषण करून गुणवत्ता व यशाचा दर मोजतो.",
+                state = ModuleConnectionState.LOCAL_ONLY,
+                requiresExternalService = false
             )
         )
     }

@@ -112,88 +112,108 @@ class PortableWebBuildAndTestEngine(
         val htmlIds = mutableSetOf<String>()
         val inlineHandlers = mutableListOf<Pair<String, Int>>()
 
-        // 1. Validate HTML files (tags, duplicate IDs, asset references)
-        contents.filterKeys { it.endsWith(".html", ignoreCase = true) }.forEach { (path, html) ->
-            val htmlResult = inspectHtml(path, html, projectDir)
-            diagnostics += htmlResult.diagnostics
-            if (path == "index.html") {
-                htmlIds += htmlResult.ids
-                inlineHandlers += htmlResult.inlineHandlers
+        if (targetPlatform.isWebBased) {
+            // 1. Validate HTML files (tags, duplicate IDs, asset references)
+            contents.filterKeys { it.endsWith(".html", ignoreCase = true) }.forEach { (path, html) ->
+                val htmlResult = inspectHtml(path, html, projectDir)
+                diagnostics += htmlResult.diagnostics
+                if (path == "index.html") {
+                    htmlIds += htmlResult.ids
+                    inlineHandlers += htmlResult.inlineHandlers
+                }
             }
-        }
 
-        // 2. Validate CSS files (balanced braces, comments, quotes)
-        contents.filterKeys { it.endsWith(".css", ignoreCase = true) }.forEach { (path, css) ->
-            diagnostics += inspectCss(path, css)
-        }
+            // 2. Validate CSS files (balanced braces, comments, quotes)
+            contents.filterKeys { it.endsWith(".css", ignoreCase = true) }.forEach { (path, css) ->
+                diagnostics += inspectCss(path, css)
+            }
 
-        // 3. Validate JSON files
-        contents.filterKeys { it.endsWith(".json", ignoreCase = true) }.forEach { (path, json) ->
-            diagnostics += inspectJson(path, json)
-        }
+            // 3. Validate JSON files
+            contents.filterKeys { it.endsWith(".json", ignoreCase = true) }.forEach { (path, json) ->
+                diagnostics += inspectJson(path, json)
+            }
 
-        // 4. Validate JS files (lexical strings/comments, balanced delimiters, DOM IDs)
-        val declaredJsFunctions = mutableSetOf<String>()
-        contents.filterKeys { it.endsWith(".js", ignoreCase = true) }.forEach { (path, js) ->
-            val jsRes = inspectJs(path, js)
-            diagnostics += jsRes.diagnostics
-            declaredJsFunctions += jsRes.declaredFunctions
+            // 4. Validate JS files (lexical strings/comments, balanced delimiters, DOM IDs)
+            val declaredJsFunctions = mutableSetOf<String>()
+            contents.filterKeys { it.endsWith(".js", ignoreCase = true) }.forEach { (path, js) ->
+                val jsRes = inspectJs(path, js)
+                diagnostics += jsRes.diagnostics
+                declaredJsFunctions += jsRes.declaredFunctions
 
-            if (path == "app.js" && htmlIds.isNotEmpty()) {
-                for ((domId, line) in jsRes.referencedDomIds) {
-                    if (domId !in htmlIds) {
-                        diagnostics += BuildDiagnostic(
-                            filePath = path,
-                            lineNumber = line,
-                            category = "DOM_ID_MISSING",
-                            message = "JS references DOM element '#$domId' which is not defined in index.html."
-                        )
+                if (path == "app.js" && htmlIds.isNotEmpty()) {
+                    for ((domId, line) in jsRes.referencedDomIds) {
+                        if (domId !in htmlIds) {
+                            diagnostics += BuildDiagnostic(
+                                filePath = path,
+                                lineNumber = line,
+                                category = "DOM_ID_MISSING",
+                                message = "JS references DOM element '#$domId' which is not defined in index.html."
+                            )
+                        }
                     }
+                }
+            }
+
+            // Verify any inline HTML onclick="fn()" handlers resolve to real JS functions
+            for ((fnName, line) in inlineHandlers) {
+                if (fnName !in declaredJsFunctions) {
+                    diagnostics += BuildDiagnostic(
+                        filePath = "index.html",
+                        lineNumber = line,
+                        category = "UNDEFINED_HANDLER",
+                        message = "HTML handler '$fnName()' is not declared in loaded JS modules."
+                    )
                 }
             }
         }
 
-        // Verify any inline HTML onclick="fn()" handlers resolve to real JS functions
-        for ((fnName, line) in inlineHandlers) {
-            if (fnName !in declaredJsFunctions) {
-                diagnostics += BuildDiagnostic(
-                    filePath = "index.html",
-                    lineNumber = line,
-                    category = "UNDEFINED_HANDLER",
-                    message = "HTML handler '$fnName()' is not declared in loaded JS modules."
-                )
-            }
-        }
-
-        // 5. Kotlin / Gradle build script static verification
-        contents.filterKeys { it.endsWith(".kt", ignoreCase = true) || it.endsWith(".kts", ignoreCase = true) }.forEach { (path, kt) ->
-            diagnostics += inspectKotlinDelimiters(path, kt)
-            if (path.endsWith(".kt", ignoreCase = true) && !kt.contains("package ") && !kt.contains("fun ")) {
-                diagnostics += BuildDiagnostic(path, 1, "KOTLIN_STRUCTURE", "Kotlin source '$path' lacks package/function declarations.")
-            }
-        }
-
-        // 6. XML / AndroidManifest / Vector & AdaptiveIcon verification
-        val validXmlRoots = listOf(
-            "<manifest", "<resources", "<paths", "<vector", "<adaptive-icon",
-            "<shape", "<selector", "<layer-list", "<inset", "<ripple", "<set"
-        )
-        contents.filterKeys { it.endsWith(".xml", ignoreCase = true) }.forEach { (path, xml) ->
-            if (validXmlRoots.none { xml.contains(it, ignoreCase = true) }) {
-                diagnostics += BuildDiagnostic(path, 1, "XML_STRUCTURE", "Android XML '$path' is missing valid Android root element.")
-            } else if (path.endsWith("AndroidManifest.xml", ignoreCase = true) && (!xml.contains("<application", true) || !xml.contains("</manifest>", true))) {
-                diagnostics += BuildDiagnostic(path, 1, "MANIFEST_STRUCTURE", "AndroidManifest.xml must declare <application> and closing </manifest>.")
-            }
-        }
-
-        // 6b. Full Android Studio Gradle, Resource & Manifest consistency checks
         if (targetPlatform == TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN) {
+            // 3b. Validate JSON files
+            contents.filterKeys { it.endsWith(".json", ignoreCase = true) }.forEach { (path, json) ->
+                diagnostics += inspectJson(path, json)
+            }
+
+            // 5. Kotlin / Gradle build script static verification
+            contents.filterKeys { it.endsWith(".kt", ignoreCase = true) || it.endsWith(".kts", ignoreCase = true) }.forEach { (path, kt) ->
+                diagnostics += inspectKotlinDelimiters(path, kt)
+                if (path.endsWith(".kt", ignoreCase = true) && !kt.contains("package ") && !kt.contains("fun ")) {
+                    diagnostics += BuildDiagnostic(path, 1, "KOTLIN_STRUCTURE", "Kotlin source '$path' lacks package/function declarations.")
+                }
+            }
+
+            // 6. XML / AndroidManifest / Vector & AdaptiveIcon verification
+            val validXmlRoots = listOf(
+                "<manifest", "<resources", "<paths", "<vector", "<adaptive-icon",
+                "<shape", "<selector", "<layer-list", "<inset", "<ripple", "<set"
+            )
+            contents.filterKeys { it.endsWith(".xml", ignoreCase = true) }.forEach { (path, xml) ->
+                if (validXmlRoots.none { xml.contains(it, ignoreCase = true) }) {
+                    diagnostics += BuildDiagnostic(path, 1, "XML_STRUCTURE", "Android XML '$path' is missing valid Android root element.")
+                } else if (path.endsWith("AndroidManifest.xml", ignoreCase = true) && (!xml.contains("<application", true) || !xml.contains("</manifest>", true))) {
+                    diagnostics += BuildDiagnostic(path, 1, "MANIFEST_STRUCTURE", "AndroidManifest.xml must declare <application> and closing </manifest>.")
+                }
+            }
+
+            // 6b. Full Android Studio Gradle, Resource & Manifest consistency checks
             diagnostics += inspectAndroidProjectConsistency(contents)
         }
 
-        // 7. Python syntax / delimiter static verification
-        contents.filterKeys { it.endsWith(".py", ignoreCase = true) }.forEach { (path, py) ->
-            diagnostics += inspectPythonDelimiters(path, py)
+        if (targetPlatform == TargetRuntimePlatform.PYTHON_CLI_DESKTOP) {
+            contents.filterKeys { it.endsWith(".json", ignoreCase = true) }.forEach { (path, json) ->
+                diagnostics += inspectJson(path, json)
+            }
+            contents.keys.filter {
+                it.endsWith(".html", ignoreCase = true) ||
+                    it.endsWith(".css", ignoreCase = true) ||
+                    it.endsWith(".js", ignoreCase = true) ||
+                    it.endsWith(".kt", ignoreCase = true)
+            }.forEach { foreignFile ->
+                diagnostics += BuildDiagnostic(foreignFile, 1, "DISALLOWED_FOREIGN_FILE", "File '$foreignFile' does not belong in pure Python target.")
+            }
+            // 7. Python syntax / delimiter static verification
+            contents.filterKeys { it.endsWith(".py", ignoreCase = true) }.forEach { (path, py) ->
+                diagnostics += inspectPythonDelimiters(path, py)
+            }
         }
 
         val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(1L)

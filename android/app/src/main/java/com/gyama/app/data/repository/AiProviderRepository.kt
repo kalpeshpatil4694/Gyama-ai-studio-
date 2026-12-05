@@ -73,11 +73,10 @@ data class AiProviderBundle(
         get() = when {
             !isSecureStorageAvailable -> ProviderHealthStatus.UNKNOWN_STATUS
             activeKeyCount == 0 -> ProviderHealthStatus.NOT_CONNECTED
+            readyModelCount > 0 &&
+                (provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED ||
+                    provider.healthStatus == ProviderHealthStatus.RATE_LIMITED) -> ProviderHealthStatus.CONNECTED
             quotaSnapshot?.isExhausted == true && readyModelCount == 0 -> ProviderHealthStatus.QUOTA_EXHAUSTED
-            (provider.healthStatus == ProviderHealthStatus.QUOTA_EXHAUSTED ||
-                provider.healthStatus == ProviderHealthStatus.RATE_LIMITED) &&
-                quotaSnapshot?.isExhausted != true &&
-                readyModelCount > 0 -> ProviderHealthStatus.CONNECTED
             readyModelCount == 0 &&
                 rateLimitedModelCount > 0 &&
                 quotaSnapshot?.isExhausted != true -> ProviderHealthStatus.RATE_LIMITED

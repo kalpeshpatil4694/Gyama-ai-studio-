@@ -172,11 +172,19 @@ class AiRoutingEngine(
 
                 if (!isZeroCostOrCovered && !isExplicitlyAuthorizedPaid) continue
 
-                // Check per-task spending cap if billable
-                if (isExplicitlyAuthorizedPaid && eval.ownerAcceptedBy == null) {
+                // Check per-task spending cap and period cap whenever the model is billable (even if owner-accepted)
+                if (eval.isBillable && !eval.subscriptionCovered && !eval.creditCovered) {
                     val perTaskCap = provider.paidPerTaskLimitUsd
                     val estCost = eval.estimatedRequestCostUsd ?: 0.0
                     if (perTaskCap > 0.0 && estCost > perTaskCap) continue
+                    val providerMax = provider.paidMaxSpendUsd
+                    if (provider.paidUsageEnabled && providerMax > 0.0 && provider.paidSpentUsd + estCost > providerMax) {
+                        continue
+                    }
+                    val modelMax = model.paidMaxSpendUsd
+                    if (model.paidUsageApproved && modelMax > 0.0 && model.paidSpentUsd + estCost > modelMax) {
+                        continue
+                    }
                 }
 
                 val rank = when {
@@ -232,8 +240,18 @@ class AiRoutingEngine(
         if (taskType == AiTaskType.PROJECT_PLANNING || taskType == AiTaskType.REQUIREMENTS_DRAFTING) {
             if (model.supportsReasoning) score += 2
             if ((model.contextWindow ?: 0) >= 100_000) score += 1
-            if (idLower.contains("allam") || (idLower.contains("7b") && !idLower.contains("coder"))) {
-                score -= 3
+            when {
+                idLower.contains("120b") ||
+                    idLower.contains("llama-3.3-70b") ||
+                    idLower.contains("gemini-2.5-pro") ||
+                    (idLower.contains("gemini-2.5-flash") && !idLower.contains("lite")) ||
+                    idLower.contains("qwen-3-32b") ||
+                    idLower.contains("qwen3-32b") ||
+                    idLower.contains("deepseek") -> score += 4
+                idLower.contains("gpt-oss-20b") ||
+                    idLower.contains("8b-instant") ||
+                    idLower.contains("flash-lite") -> score -= 1
+                idLower.contains("allam") || (idLower.contains("7b") && !idLower.contains("coder")) -> score -= 4
             }
         }
         if (model.isFreeVerified || model.freeTierEligible == true) score += 1
@@ -342,6 +360,16 @@ class AiRoutingEngine(
             if (!eval.eligibleForAutoRouting) continue
             if (eval.isBillable && eval.paidUsageAuthorization != PaidUsageAuthorizationState.ENABLED_WITH_CAP && eval.ownerAcceptedBy == null) continue
             if (eval.isBillable && !allowPaidCandidates && eval.ownerAcceptedBy == null) continue
+            if (eval.isBillable && !eval.subscriptionCovered && !eval.creditCovered) {
+                val estCost = eval.estimatedRequestCostUsd ?: 0.0
+                if (candidate.provider.paidPerTaskLimitUsd > 0.0 && estCost > candidate.provider.paidPerTaskLimitUsd) continue
+                if (candidate.provider.paidUsageEnabled && candidate.provider.paidMaxSpendUsd > 0.0 &&
+                    candidate.provider.paidSpentUsd + estCost > candidate.provider.paidMaxSpendUsd
+                ) continue
+                if (candidate.model.paidUsageApproved && candidate.model.paidMaxSpendUsd > 0.0 &&
+                    candidate.model.paidSpentUsd + estCost > candidate.model.paidMaxSpendUsd
+                ) continue
+            }
 
             val secret = apiKeyManager.getSecretForTransport(candidate.key.id) ?: continue
             attemptedPairs += pairKey

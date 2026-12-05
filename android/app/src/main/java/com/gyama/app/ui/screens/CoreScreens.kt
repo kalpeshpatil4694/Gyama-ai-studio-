@@ -48,6 +48,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -77,6 +78,7 @@ import com.gyama.app.core.factory.StageStatus
 import com.gyama.app.core.factory.TargetRuntimePlatform
 import com.gyama.app.core.localization.AppStrings
 import com.gyama.app.data.local.entity.DeliverableFileEntity
+import com.gyama.app.data.local.entity.FounderApprovalStatus
 import com.gyama.app.data.local.entity.ProjectEntity
 import com.gyama.app.data.repository.ProjectWithStats
 import com.gyama.app.ui.viewmodel.AiProviderUiState
@@ -1117,12 +1119,20 @@ fun ProjectDetailsScreen(
                 selectedPlatform = selectedTargetPlatform,
                 onSelectPlatform = { selectedTargetPlatform = it },
                 run = factoryRun,
-                onStart = { chosenPlatform ->
+                onStart = { chosenPlatform, requireApproval ->
                     selectedTargetPlatform = chosenPlatform
-                    viewModel.startAutonomousFactory(projectId, chosenPlatform, resume = false)
+                    viewModel.startAutonomousFactory(
+                        projectId = projectId,
+                        targetPlatform = chosenPlatform,
+                        resume = false,
+                        requireFounderApproval = requireApproval
+                    )
                 },
                 onResume = { viewModel.resumeAutonomousFactory(projectId) },
                 onCancel = { viewModel.cancelAutonomousFactory(projectId) },
+                onFounderApproval = { decision, note ->
+                    viewModel.submitFounderApproval(projectId, decision, note)
+                },
                 onOpenZip = { zipDeliverable ->
                     val res = FileShareHelper.openFile(context, zipDeliverable, AppStrings.get(lang, "open_chooser_title"))
                     if (res.isFailure) {
@@ -1322,6 +1332,7 @@ internal fun ProjectListCard(
 internal fun factoryRunStatusLabel(lang: AppLanguage, status: FactoryRunStatus): String = when (status) {
     FactoryRunStatus.QUEUED -> AppStrings.get(lang, "factory_status_queued")
     FactoryRunStatus.RUNNING -> AppStrings.get(lang, "factory_status_running")
+    FactoryRunStatus.AWAITING_FOUNDER_APPROVAL -> AppStrings.get(lang, "factory_status_awaiting_approval")
     FactoryRunStatus.PAUSED_QUOTA -> AppStrings.get(lang, "factory_status_paused_quota")
     FactoryRunStatus.INTERRUPTED -> AppStrings.get(lang, "factory_status_interrupted")
     FactoryRunStatus.COMPLETED -> AppStrings.get(lang, "factory_status_completed")
@@ -1340,17 +1351,21 @@ private fun AutonomousFactoryProjectCard(
     selectedPlatform: TargetRuntimePlatform,
     onSelectPlatform: (TargetRuntimePlatform) -> Unit,
     run: FactoryProjectRun?,
-    onStart: (TargetRuntimePlatform) -> Unit,
+    onStart: (TargetRuntimePlatform, Boolean) -> Unit,
     onResume: () -> Unit,
     onCancel: () -> Unit,
+    onFounderApproval: (FounderApprovalStatus, String) -> Unit,
     onOpenZip: (DeliverableFileEntity) -> Unit,
     onShareZip: (DeliverableFileEntity) -> Unit
 ) {
     var showAllStages by remember(projectId) { mutableStateOf(false) }
     var showArtifacts by remember(projectId) { mutableStateOf(false) }
     var showPlatformPrompt by remember(projectId) { mutableStateOf(false) }
+    var requireApprovalGate by remember(projectId) { mutableStateOf(run?.requireFounderApproval ?: false) }
+    var approvalNote by remember(projectId) { mutableStateOf("") }
     var pendingDialogPlatform by remember(projectId, selectedPlatform) { mutableStateOf(selectedPlatform) }
     val isResumable = run != null && (run.status == FactoryRunStatus.PAUSED_QUOTA || run.status == FactoryRunStatus.INTERRUPTED)
+    val isAwaitingApproval = run?.status == FactoryRunStatus.AWAITING_FOUNDER_APPROVAL
 
     fun platformLabel(platform: TargetRuntimePlatform): String = when (platform) {
         TargetRuntimePlatform.PORTABLE_WEB_APP -> AppStrings.get(lang, "factory_platform_web")
@@ -1406,7 +1421,7 @@ private fun AutonomousFactoryProjectCard(
                     onClick = {
                         showPlatformPrompt = false
                         onSelectPlatform(pendingDialogPlatform)
-                        onStart(pendingDialogPlatform)
+                        onStart(pendingDialogPlatform, requireApprovalGate)
                     }
                 ) {
                     Text(AppStrings.get(lang, "factory_confirm_build_btn"))
@@ -1458,6 +1473,23 @@ private fun AutonomousFactoryProjectCard(
                 }
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = AppStrings.get(lang, "factory_require_approval_toggle"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                Switch(
+                    checked = requireApprovalGate,
+                    onCheckedChange = { if (!isActive) requireApprovalGate = it }
+                )
+            }
+
             if (!hasReadyAi && !isActive) {
                 Text(
                     text = if (hasCooldownAi) {
@@ -1468,6 +1500,58 @@ private fun AutonomousFactoryProjectCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = if (hasCooldownAi) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.error
                 )
+            }
+
+            if (isAwaitingApproval && run != null) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = AppStrings.get(lang, "factory_approval_gate_title"),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (run.pendingApprovalSummary.isNotBlank()) {
+                            Text(
+                                text = run.pendingApprovalSummary,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        OutlinedTextField(
+                            value = approvalNote,
+                            onValueChange = { approvalNote = it },
+                            placeholder = { Text(AppStrings.get(lang, "factory_revision_hint")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onFounderApproval(FounderApprovalStatus.APPROVED, approvalNote) },
+                                enabled = hasReadyAi,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(AppStrings.get(lang, "factory_approve_btn"))
+                            }
+                            OutlinedButton(
+                                onClick = { onFounderApproval(FounderApprovalStatus.REVISION_REQUESTED, approvalNote) },
+                                enabled = hasReadyAi
+                            ) {
+                                Text(AppStrings.get(lang, "factory_revision_btn"))
+                            }
+                            OutlinedButton(
+                                onClick = { onFounderApproval(FounderApprovalStatus.REJECTED, approvalNote) }
+                            ) {
+                                Text(AppStrings.get(lang, "factory_reject_btn"))
+                            }
+                        }
+                    }
+                }
             }
 
             // Action controls

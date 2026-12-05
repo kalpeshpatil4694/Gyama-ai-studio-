@@ -38,19 +38,32 @@ class FactoryCodeRepairEngine(
         targetPlatform: TargetRuntimePlatform = TargetRuntimePlatform.PORTABLE_WEB_APP,
         executeAi: suspend (AiRequest) -> AiRoutingOutcome
     ): RepairAttemptOutcome {
+        val workspacePaths = workspaceManager.listWorkspaceFiles(projectDir).map { it.relativePath }
+        val canonicalKtDir = AndroidProjectScaffolder.computeApplicationId(projectName).replace('.', '/')
+        val actualMainKt = workspacePaths.firstOrNull { it.endsWith("MainActivity.kt", true) && !it.contains("/test/", true) }
+            ?: "app/src/main/java/$canonicalKtDir/MainActivity.kt"
+        val actualLogicKt = workspacePaths.firstOrNull { it.endsWith(".kt", true) && !it.contains("/test/", true) && it.substringAfterLast('/').contains("logic", true) }
+            ?: "app/src/main/java/$canonicalKtDir/AppLogic.kt"
+        val actualStorageKt = workspacePaths.firstOrNull { it.endsWith(".kt", true) && !it.contains("/test/", true) && it.substringAfterLast('/').contains("storage", true) }
+            ?: "app/src/main/java/$canonicalKtDir/AppStorage.kt"
+        val actualTestKt = workspacePaths.firstOrNull { it.endsWith(".kt", true) && (it.contains("/test/", true) || it.endsWith("Test.kt", true)) }
+            ?: "app/src/test/java/$canonicalKtDir/AppLogicTest.kt"
+
         val diagTargets = diagnostics
+            .filter { isFileAllowedForPlatform(it.filePath, targetPlatform) }
             .groupBy { it.filePath }
             .entries
             .sortedByDescending { it.value.size }
             .map { it.key }
         val testTargets = inferFilesFromFailedTests(projectDir, failedTests, targetPlatform)
+            .filter { isFileAllowedForPlatform(it, targetPlatform) }
         val defaultCandidates = when (targetPlatform) {
             TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> listOf(
-                "app/src/main/java/com/generated/app/AppLogic.kt",
-                "app/src/main/java/com/generated/app/MainActivity.kt",
-                "app/src/main/java/com/generated/app/AppStorage.kt",
+                actualLogicKt,
+                actualMainKt,
+                actualStorageKt,
                 "app/src/main/AndroidManifest.xml",
-                "app/src/test/java/com/generated/app/AppLogicTest.kt",
+                actualTestKt,
                 "app/build.gradle.kts"
             )
             TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> listOf(
@@ -71,7 +84,7 @@ class FactoryCodeRepairEngine(
         }
         val orderedCandidates = (diagTargets + testTargets + defaultCandidates)
             .map { it.trim() }
-            .filter { it.isNotBlank() }
+            .filter { it.isNotBlank() && isFileAllowedForPlatform(it, targetPlatform) }
             .distinct()
 
         val previouslyFailedFiles = previousRecoveryAttempts
@@ -83,7 +96,7 @@ class FactoryCodeRepairEngine(
         val primaryFile = orderedCandidates.firstOrNull { it !in previouslyFailedFiles }
             ?: orderedCandidates.firstOrNull()
             ?: when (targetPlatform) {
-                TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> "app/src/main/java/com/generated/app/AppLogic.kt"
+                TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN -> actualLogicKt
                 TargetRuntimePlatform.PYTHON_CLI_DESKTOP -> "app_logic.py"
                 else -> "app.js"
             }
@@ -104,7 +117,7 @@ class FactoryCodeRepairEngine(
 
         val diagSummary = diagnostics
             .filter { it.filePath == primaryFile || orderedCandidates.size <= 1 }
-            .ifEmpty { diagnostics }
+            .ifEmpty { diagnostics.filter { isFileAllowedForPlatform(it.filePath, targetPlatform) } }
             .joinToString("\n") {
                 "- [${it.category}] ${it.filePath}:${it.lineNumber} -> ${it.message}"
             }.ifBlank { "No syntax diagnostics; functional test failure(s) below." }
@@ -145,7 +158,7 @@ class FactoryCodeRepairEngine(
                 prompt = prompt,
                 taskType = AiTaskType.PROJECT_PLANNING,
                 allowBillableExecution = false,
-                maxTokens = 3200
+                maxTokens = 4000
             )
         )
 
@@ -179,7 +192,7 @@ class FactoryCodeRepairEngine(
                             prompt = retryPrompt,
                             taskType = AiTaskType.PROJECT_PLANNING,
                             allowBillableExecution = false,
-                            maxTokens = 3200,
+                            maxTokens = 4000,
                             excludedModelIds = setOf(firstOutcome.response.modelId)
                         )
                     )
@@ -189,7 +202,7 @@ class FactoryCodeRepairEngine(
                                 prompt = retryPrompt,
                                 taskType = AiTaskType.PROJECT_PLANNING,
                                 allowBillableExecution = false,
-                                maxTokens = 3200
+                                maxTokens = 4000
                             )
                         )
                     }
@@ -214,7 +227,12 @@ class FactoryCodeRepairEngine(
         )
         val written = mutableListOf<String>()
         for ((relPath, newContent) in extracted) {
-            if (newContent.isNotBlank()) {
+            if (!isFileAllowedForPlatform(relPath, targetPlatform)) continue
+            val existingSize = workspaceManager.readWorkspaceFile(projectDir, relPath).getOrNull()?.trim()?.length ?: 0
+            val trimmedNew = newContent.trim()
+            val isDestructiveStub = trimmedNew.length < 40 ||
+                (existingSize >= 300 && trimmedNew.length < 60 && !trimmedNew.contains("fun ") && !trimmedNew.contains("function "))
+            if (newContent.isNotBlank() && !isDestructiveStub) {
                 val res = workspaceManager.writeWorkspaceFile(projectDir, relPath, newContent)
                 if (res.isSuccess) {
                     written += relPath
@@ -224,7 +242,7 @@ class FactoryCodeRepairEngine(
         val fixSummary = if (written.isNotEmpty()) {
             "AI-repaired ${written.joinToString(", ")} via ${resolvedSuccess.response.providerName}/${resolvedSuccess.response.modelId}"
         } else {
-            "AI response did not contain valid ===FILE: ...=== blocks; no files updated."
+            "AI response did not produce a valid repair for $primaryFile; no files updated."
         }
         val totalTok = ((firstOutcome as? AiRoutingOutcome.Success)?.response?.totalTokens ?: 0).toLong() +
             (if (resolvedSuccess !== firstOutcome) (resolvedSuccess.response.totalTokens ?: 0).toLong() else 0L)
@@ -234,6 +252,21 @@ class FactoryCodeRepairEngine(
             tokensUsed = totalTok,
             abortedError = if (written.isEmpty()) fixSummary else null
         )
+    }
+
+    private fun isFileAllowedForPlatform(relativePath: String, targetPlatform: TargetRuntimePlatform): Boolean {
+        val lower = relativePath.trim().lowercase()
+        return when (targetPlatform) {
+            TargetRuntimePlatform.ANDROID_NATIVE_KOTLIN ->
+                lower.endsWith(".kt") || lower.endsWith(".kts") || lower.endsWith(".xml") ||
+                    lower.endsWith(".properties") || lower.endsWith(".pro")
+            TargetRuntimePlatform.PYTHON_CLI_DESKTOP ->
+                lower.endsWith(".py") || lower.endsWith(".json") || lower == "requirements.txt" || lower.endsWith(".md")
+            TargetRuntimePlatform.PORTABLE_WEB_APP,
+            TargetRuntimePlatform.ANDROID_BLUEPRINT_WITH_WEB_COMPANION ->
+                lower.endsWith(".html") || lower.endsWith(".css") || lower.endsWith(".js") ||
+                    lower.endsWith(".json") || lower.endsWith(".md")
+        }
     }
 
     private fun buildCrossFileContracts(projectDir: File, targetFile: String): String {
