@@ -114,7 +114,7 @@ class GyamaConverters {
         ProjectMemoryEntity::class,
         SelfAuditReportEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 @TypeConverters(GyamaConverters::class)
@@ -470,6 +470,62 @@ abstract class GyamaDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Non-destructive migration from v5 to v6 extending the general resource register with
+         * lifecycle states, verification provenance, expiry, quota/capacity and custom-resource
+         * metadata. Existing rows (including user-added ones) are preserved; no table is dropped.
+         */
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `state` TEXT NOT NULL DEFAULT 'UNKNOWN'")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `verificationStatus` TEXT NOT NULL DEFAULT 'UNVERIFIED'")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `isVerified` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `lastVerifiedAt` INTEGER")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `lastHealthCheckAt` INTEGER")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `expiresAt` INTEGER")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `quotaLimit` INTEGER")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `quotaRemaining` INTEGER")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `quotaResetAt` INTEGER")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `capacitySummary` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `usageSummary` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `lastError` TEXT")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `freeTierConditions` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `capabilitiesCsv` TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `platformScope` TEXT NOT NULL DEFAULT 'ANDROID_LOCAL'")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `isCustom` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `createdAt` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `resource_registers` ADD COLUMN `updatedAt` INTEGER NOT NULL DEFAULT 0")
+
+                // Backfill lifecycle state honestly from the legacy verification column.
+                // Only previously remote-verified rows become VERIFIED_FREE/VERIFIED.
+                db.execSQL(
+                    "UPDATE `resource_registers` SET " +
+                        "`state` = CASE `status` " +
+                        "WHEN 'VERIFIED_FREE' THEN 'VERIFIED_FREE' " +
+                        "WHEN 'CONNECTED' THEN 'CONNECTED' " +
+                        "WHEN 'NOT_CONNECTED' THEN 'NOT_CONNECTED' " +
+                        "WHEN 'CONFIG_REQUIRED' THEN 'WAITING_FOR_FREE_RESOURCE' " +
+                        "WHEN 'BLOCKED_PAID' THEN 'UNAVAILABLE' " +
+                        "ELSE 'UNKNOWN' END, " +
+                        "`verificationStatus` = CASE WHEN `status` = 'VERIFIED_FREE' THEN 'VERIFIED' ELSE 'UNVERIFIED' END, " +
+                        "`isVerified` = CASE WHEN `status` = 'VERIFIED_FREE' THEN 1 ELSE 0 END, " +
+                        "`lastVerifiedAt` = CASE WHEN `status` = 'VERIFIED_FREE' THEN `lastCheckedAt` ELSE NULL END, " +
+                        "`updatedAt` = COALESCE(`lastCheckedAt`, 0)"
+                )
+
+                // Correct the misleading legacy ZIP entry: a local ZIP export is NOT an APK build.
+                db.execSQL(
+                    "UPDATE `resource_registers` SET " +
+                        "`providerName` = 'GYAMA Local Source ZIP Export', " +
+                        "`serviceType` = 'On-Device Source ZIP Packaging & SHA-256 Export (no APK build)', " +
+                        "`freeLimitSummary` = 'Verified source ZIP deliverables on-device; APK compilation requires a JDK/Android SDK/Gradle environment', " +
+                        "`capabilitiesCsv` = 'SOURCE_ZIP_EXPORT,LOCAL_SHA256_VERIFICATION', " +
+                        "`platformScope` = 'ANDROID_LOCAL' " +
+                        "WHERE `id` = 'dist_local_zip_apk'"
+                )
+            }
+        }
+
         fun getInstance(context: Context): GyamaDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -477,7 +533,7 @@ abstract class GyamaDatabase : RoomDatabase() {
                     GyamaDatabase::class.java,
                     "gyama_local.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .build()
                     .also { INSTANCE = it }
             }

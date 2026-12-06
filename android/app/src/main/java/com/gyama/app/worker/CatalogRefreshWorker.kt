@@ -3,6 +3,8 @@ package com.gyama.app.worker
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.gyama.app.core.device.GeneralResourceEnvironmentProbe
+import com.gyama.app.core.future.GeneralResourceHealthService
 import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.core.security.EncryptedSecretKeyStore
 import com.gyama.app.core.security.SecurePrefs
@@ -22,10 +24,27 @@ class CatalogRefreshWorker(
         return try {
             val db = GyamaDatabase.getInstance(applicationContext)
             val securePrefs = SecurePrefs(applicationContext)
-            if (!securePrefs.isEncryptionAvailable) {
+            val keyManager = if (securePrefs.isEncryptionAvailable) {
+                ApiKeyManager(EncryptedSecretKeyStore(securePrefs))
+            } else {
+                null
+            }
+
+            // Batch 2B: general resource health refresh first. It is fully local (zero network
+            // calls, zero quota consumption) and must run even if encrypted storage is unavailable.
+            runCatching {
+                val environment = GeneralResourceEnvironmentProbe(applicationContext).capture()
+                GeneralResourceHealthService.refresh(
+                    dao = db.resourceRegisterDao(),
+                    environment = environment,
+                    apiKeyManager = keyManager
+                )
+            }
+
+            // Batch 1: AI provider catalog refresh is unchanged and still requires secure storage.
+            if (keyManager == null) {
                 return Result.success()
             }
-            val keyManager = ApiKeyManager(EncryptedSecretKeyStore(securePrefs))
             val repo = AiProviderRepository(db, keyManager)
             repo.reconcileAllProviderHealthStates()
             val providers = db.aiProviderDao().getAllProvidersSnapshot()

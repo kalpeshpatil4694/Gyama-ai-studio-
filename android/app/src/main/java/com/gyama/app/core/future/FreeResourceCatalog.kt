@@ -8,10 +8,13 @@ import com.gyama.app.core.factory.FactoryProjectRun
 import com.gyama.app.core.factory.TargetRuntimePlatform
 import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.data.local.dao.ResourceRegisterDao
+import com.gyama.app.data.local.entity.GeneralResourceState
 import com.gyama.app.data.local.entity.ResourceConnectionState
+import com.gyama.app.data.local.entity.ResourcePlatformScope
 import com.gyama.app.data.local.entity.ResourceRegisterCategory
 import com.gyama.app.data.local.entity.ResourceRegisterEntity
 import com.gyama.app.data.local.entity.ResourceTierPolicy
+import com.gyama.app.data.local.entity.ResourceVerificationStatus
 
 data class DeploymentTargetDescriptor(
     val id: String,
@@ -164,13 +167,15 @@ object FreeResourceCatalog {
         ResourceRegisterEntity(
             id = "dist_local_zip_apk",
             category = ResourceRegisterCategory.MONITORING_DISTRIBUTION.name,
-            providerName = "GYAMA Local ZIP & APK Verifier",
-            serviceType = "On-Device SHA-256 Packaging & Audit",
+            providerName = "GYAMA Local Source ZIP Export",
+            serviceType = "On-Device Source ZIP Packaging & SHA-256 Export (no APK build)",
             tierPolicy = ResourceTierPolicy.OPEN_SOURCE.name,
             status = ResourceConnectionState.VERIFIED_FREE.name,
             endpointUrl = "https://developer.android.com/tools/apksigner",
-            freeLimitSummary = "Verified ZIP deliverables & APK SHA-256 validation",
-            lastCheckedAt = now
+            freeLimitSummary = "Verified source ZIP deliverables on-device; APK compilation requires a JDK/Android SDK/Gradle environment",
+            lastCheckedAt = now,
+            capabilitiesCsv = "SOURCE_ZIP_EXPORT,LOCAL_SHA256_VERIFICATION",
+            capacitySummary = "Source ZIP export only — not an APK build capability"
         ),
         ResourceRegisterEntity(
             id = "dist_github_releases",
@@ -193,8 +198,68 @@ object FreeResourceCatalog {
             endpointUrl = "https://developer.android.com/jetpack",
             freeLimitSummary = "100% local metrics with zero fabricated numbers",
             lastCheckedAt = now
+        ),
+
+        // Batch 2B: Android APK build capability is tracked separately from ZIP export.
+        // It is UNVERIFIED and UNAVAILABLE unless a real JDK 17 + Android SDK + Gradle
+        // toolchain is detected by the local toolchain detector.
+        ResourceRegisterEntity(
+            id = "build_android_apk_local",
+            category = ResourceRegisterCategory.COMPUTE_CI.name,
+            providerName = "Android APK Build Toolchain",
+            serviceType = "JDK 17 + Android SDK + Gradle APK compilation (host/CI only)",
+            tierPolicy = ResourceTierPolicy.FREE_TIER.name,
+            status = ResourceConnectionState.NOT_CONNECTED.name,
+            endpointUrl = "https://developer.android.com/studio",
+            freeLimitSummary = "Open-source toolchain with zero licence cost; cannot execute inside the Android app runtime",
+            lastCheckedAt = null,
+            state = GeneralResourceState.UNAVAILABLE.name,
+            verificationStatus = ResourceVerificationStatus.UNVERIFIED.name,
+            isVerified = false,
+            platformScope = ResourcePlatformScope.HOST_ONLY.name,
+            capabilitiesCsv = "ANDROID_APK_BUILD",
+            freeTierConditions = "Free external runner required: GitHub Actions free minutes or a desktop JDK 17 + Android SDK + Gradle",
+            capacitySummary = "Not detected on device"
         )
-    )
+    ).map { it.withV6Defaults(now) }
+
+    /**
+     * Backfills honest v6 defaults for a freshly seeded catalog row.
+     * Only legacy VERIFIED_FREE rows are considered verified; everything remote starts unverified.
+     */
+    private fun ResourceRegisterEntity.withV6Defaults(now: Long): ResourceRegisterEntity {
+        val legacyVerified = status == ResourceConnectionState.VERIFIED_FREE.name
+        val explicitState = state != GeneralResourceState.UNKNOWN.name
+        return copy(
+            state = if (explicitState) {
+                state
+            } else when {
+                legacyVerified -> GeneralResourceState.VERIFIED_FREE.name
+                status == ResourceConnectionState.CONFIG_REQUIRED.name -> GeneralResourceState.WAITING_FOR_FREE_RESOURCE.name
+                status == ResourceConnectionState.NOT_CONNECTED.name -> GeneralResourceState.NOT_CONNECTED.name
+                status == ResourceConnectionState.BLOCKED_PAID.name -> GeneralResourceState.UNAVAILABLE.name
+                else -> GeneralResourceState.UNKNOWN.name
+            },
+            verificationStatus = if (explicitState) {
+                verificationStatus
+            } else if (legacyVerified) {
+                ResourceVerificationStatus.VERIFIED.name
+            } else {
+                ResourceVerificationStatus.UNVERIFIED.name
+            },
+            isVerified = if (explicitState) isVerified else legacyVerified,
+            lastVerifiedAt = if (explicitState) lastVerifiedAt else lastCheckedAt.takeIf { legacyVerified },
+            platformScope = if (platformScope != ResourcePlatformScope.ANDROID_LOCAL.name) {
+                platformScope
+            } else if (tierPolicy == ResourceTierPolicy.FREE_TIER.name) {
+                ResourcePlatformScope.REMOTE_SERVICE.name
+            } else {
+                ResourcePlatformScope.ANDROID_LOCAL.name
+            },
+            createdAt = if (createdAt > 0L) createdAt else now,
+            updatedAt = now
+        )
+    }
 
     suspend fun seedIfNeeded(dao: ResourceRegisterDao, apiKeyManager: ApiKeyManager? = null) {
         val now = System.currentTimeMillis()

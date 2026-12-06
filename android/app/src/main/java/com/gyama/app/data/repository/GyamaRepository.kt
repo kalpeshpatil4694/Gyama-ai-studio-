@@ -5,20 +5,30 @@ import com.gyama.app.core.domain.ProjectPriority
 import com.gyama.app.core.domain.ProjectProgressCalculator
 import com.gyama.app.core.domain.ProjectStatus
 import com.gyama.app.core.domain.TaskStatus
+import com.gyama.app.core.device.ResourceEnvironmentSnapshot
 import com.gyama.app.core.export.BackupExporter
+import com.gyama.app.core.future.CustomResourceDraft
+import com.gyama.app.core.future.CustomResourceValidator
 import com.gyama.app.core.future.FreeResourceCatalog
+import com.gyama.app.core.future.GeneralResourceHealthService
+import com.gyama.app.core.future.ResourceHealthRefreshReport
 import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.data.local.GyamaDatabase
 import com.gyama.app.data.local.entity.DeliverableFileEntity
 import com.gyama.app.data.local.entity.FounderApprovalEntity
+import com.gyama.app.data.local.entity.GeneralResourceState
 import com.gyama.app.data.local.entity.NotificationEntity
 import com.gyama.app.data.local.entity.ProjectEntity
 import com.gyama.app.data.local.entity.ProjectMemoryEntity
+import com.gyama.app.data.local.entity.ResourceConnectionState
 import com.gyama.app.data.local.entity.ResourceRegisterEntity
+import com.gyama.app.data.local.entity.ResourceTierPolicy
+import com.gyama.app.data.local.entity.ResourceVerificationStatus
 import com.gyama.app.data.local.entity.SelfAuditReportEntity
 import com.gyama.app.data.local.entity.TaskEntity
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import java.util.UUID
 
 data class ProjectWithStats(
     val project: ProjectEntity,
@@ -92,6 +102,98 @@ class GyamaRepository(
             probeRemoteReachability = probeRemote
         )
     }
+
+    fun observeCustomResources(): Flow<List<ResourceRegisterEntity>> =
+        resourceRegisterDao.observeCustomResources()
+
+    /**
+     * Batch 2B: general resource health refresh. Uses only locally measured state and never
+     * performs network calls, so it can never consume a free quota. AI provider refresh is
+     * intentionally not touched here.
+     */
+    suspend fun refreshGeneralResourceHealth(
+        environment: ResourceEnvironmentSnapshot,
+        apiKeyManager: ApiKeyManager? = null
+    ): ResourceHealthRefreshReport = GeneralResourceHealthService.refresh(
+        dao = resourceRegisterDao,
+        environment = environment,
+        apiKeyManager = apiKeyManager
+    )
+
+    suspend fun createCustomResource(draft: CustomResourceDraft, now: Long = System.currentTimeMillis()): Result<String> {
+        val validation = CustomResourceValidator.validate(draft)
+        if (!validation.isValid) {
+            return Result.failure(IllegalArgumentException(validation.error?.name ?: "INVALID_RESOURCE"))
+        }
+        val id = "custom_" + UUID.randomUUID().toString().take(18)
+        val entity = draft.toEntity(id = id, createdAt = now, updatedAt = now)
+        return runCatching {
+            resourceRegisterDao.insertCustomResource(entity)
+            id
+        }
+    }
+
+    suspend fun updateCustomResource(draft: CustomResourceDraft, now: Long = System.currentTimeMillis()): Result<Unit> {
+        val existingId = draft.id
+            ?: return Result.failure(IllegalArgumentException("MISSING_RESOURCE_ID"))
+        val validation = CustomResourceValidator.validate(draft)
+        if (!validation.isValid) {
+            return Result.failure(IllegalArgumentException(validation.error?.name ?: "INVALID_RESOURCE"))
+        }
+        val existing = resourceRegisterDao.getCustomResourceById(existingId)
+            ?: return Result.failure(IllegalArgumentException("CUSTOM_RESOURCE_NOT_FOUND"))
+        val updated = draft.toEntity(
+            id = existing.id,
+            createdAt = existing.createdAt,
+            updatedAt = now
+        ).copy(
+            // Preserve measured verification history; an edit never upgrades verification.
+            verificationStatus = existing.verificationStatus,
+            isVerified = existing.isVerified,
+            lastVerifiedAt = existing.lastVerifiedAt,
+            lastHealthCheckAt = existing.lastHealthCheckAt
+        )
+        return runCatching { resourceRegisterDao.updateCustomResource(updated) }
+    }
+
+    suspend fun deleteCustomResource(id: String): Result<Unit> = runCatching {
+        val deleted = resourceRegisterDao.deleteCustomResource(id)
+        if (deleted <= 0) throw IllegalArgumentException("CUSTOM_RESOURCE_NOT_FOUND")
+    }
+
+    private fun CustomResourceDraft.toEntity(
+        id: String,
+        createdAt: Long,
+        updatedAt: Long
+    ): ResourceRegisterEntity = ResourceRegisterEntity(
+        id = id,
+        category = category,
+        providerName = name.trim(),
+        serviceType = serviceType.trim(),
+        tierPolicy = ResourceTierPolicy.FREE_TIER.name,
+        status = ResourceConnectionState.NOT_CONNECTED.name,
+        endpointUrl = endpointUrl.trim(),
+        freeLimitSummary = freeTierConditions.trim(),
+        lastCheckedAt = null,
+        state = GeneralResourceState.UNKNOWN.name,
+        verificationStatus = ResourceVerificationStatus.UNVERIFIED.name,
+        isVerified = false,
+        lastVerifiedAt = null,
+        lastHealthCheckAt = null,
+        expiresAt = expiresAt,
+        quotaLimit = quotaLimit,
+        quotaRemaining = quotaRemaining,
+        quotaResetAt = quotaResetAt,
+        capacitySummary = "",
+        usageSummary = notes.trim(),
+        lastError = null,
+        freeTierConditions = freeTierConditions.trim(),
+        capabilitiesCsv = capabilities.joinToString(",") { it.trim() }.trim(','),
+        platformScope = platformScope,
+        isCustom = true,
+        createdAt = createdAt,
+        updatedAt = updatedAt
+    )
 
     suspend fun createProject(
         name: String,

@@ -1740,11 +1740,11 @@ class UniversalAiIntelligenceTest {
 
             // Reopen Room v4 DB with MIGRATION_4_5 and invoke startup cleanup
             val db2 = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
-                .addMigrations(GyamaDatabase.MIGRATION_4_5)
+                .addMigrations(GyamaDatabase.MIGRATION_4_5, GyamaDatabase.MIGRATION_5_6)
                 .allowMainThreadQueries()
                 .build()
             try {
-                assertEquals(5, db2.openHelper.readableDatabase.version)
+                assertEquals(6, db2.openHelper.readableDatabase.version)
                 val repo2 = AiProviderRepository(db2, keyManager)
                 repo2.seedBuiltInCatalogIfNeeded()
 

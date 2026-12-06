@@ -6,6 +6,7 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
+import com.gyama.app.core.device.GeneralResourceEnvironmentProbe
 import com.gyama.app.core.export.BackupExporter
 import com.gyama.app.core.factory.FactoryRunStore
 import com.gyama.app.core.factory.FactoryWorkspaceManager
@@ -45,6 +46,10 @@ class GyamaApplication : Application() {
         private set
     lateinit var factoryWorkScheduler: FactoryWorkScheduler
         private set
+
+    /** Batch 2B: measured hardware/tool/delivery-capability probe. */
+    lateinit var environmentProbe: GeneralResourceEnvironmentProbe
+        private set
     val expansionRegistry: OfflineExpansionRegistry = OfflineExpansionRegistry()
 
     override fun onCreate() {
@@ -67,6 +72,7 @@ class GyamaApplication : Application() {
             assetLoader = { rel -> runCatching { assets.open(rel).use { it.readBytes() } }.getOrNull() }
         )
         factoryWorkScheduler = WorkManagerFactoryWorkScheduler(this)
+        environmentProbe = GeneralResourceEnvironmentProbe(this)
         scheduleControlledCatalogRefresh()
     }
 

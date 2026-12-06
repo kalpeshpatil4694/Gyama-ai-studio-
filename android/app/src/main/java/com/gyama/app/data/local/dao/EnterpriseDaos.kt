@@ -45,6 +45,25 @@ interface ResourceRegisterDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(resource: ResourceRegisterEntity)
+
+    // ---- Batch 2B custom (user-added) resource CRUD ----
+    @Query("SELECT * FROM resource_registers WHERE isCustom = 1 ORDER BY providerName ASC")
+    fun observeCustomResources(): Flow<List<ResourceRegisterEntity>>
+
+    @Query("SELECT * FROM resource_registers WHERE id = :id AND isCustom = 1 LIMIT 1")
+    suspend fun getCustomResourceById(id: String): ResourceRegisterEntity?
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertCustomResource(resource: ResourceRegisterEntity): Long
+
+    @Update
+    suspend fun updateCustomResource(resource: ResourceRegisterEntity)
+
+    @Query("DELETE FROM resource_registers WHERE id = :id AND isCustom = 1")
+    suspend fun deleteCustomResource(id: String): Int
+
+    @Query("SELECT * FROM resource_registers WHERE state = :state")
+    suspend fun getResourcesByState(state: String): List<ResourceRegisterEntity>
 }
 
 @Dao

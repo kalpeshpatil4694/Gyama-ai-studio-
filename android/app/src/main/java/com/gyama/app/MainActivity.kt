@@ -24,7 +24,8 @@ class MainActivity : ComponentActivity() {
             expansionRegistry = app.expansionRegistry,
             productFactoryRepository = app.productFactoryRepository,
             factoryWorkScheduler = app.factoryWorkScheduler,
-            apiKeyManager = app.apiKeyManager
+            apiKeyManager = app.apiKeyManager,
+            environmentProbe = app.environmentProbe
         )
         val aiFactory = AiProviderViewModel.Factory(
             repository = app.aiProviderRepository

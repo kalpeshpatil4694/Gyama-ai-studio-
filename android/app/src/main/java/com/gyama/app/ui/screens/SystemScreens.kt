@@ -12,11 +12,19 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -28,6 +36,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +45,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -49,8 +61,21 @@ import com.gyama.app.core.factory.StageStatus
 import com.gyama.app.core.future.FreeResourceCatalog
 import com.gyama.app.core.future.LiveCompanyAgentCatalog
 import com.gyama.app.core.future.ModuleConnectionState
+import com.gyama.app.core.device.ResourceEnvironmentSnapshot
+import com.gyama.app.core.device.ToolInstallStatus
+import com.gyama.app.core.device.ToolPlatformScope
+import com.gyama.app.core.future.CustomResourceDraft
+import com.gyama.app.core.future.CustomResourceValidator
+import com.gyama.app.core.future.DeliveryCapabilityKind
+import com.gyama.app.core.future.DeliveryCapabilityLevel
+import com.gyama.app.core.future.DeliveryCapabilityResolver
+import com.gyama.app.core.future.GeneralResourceGroup
 import com.gyama.app.core.localization.AppStrings
+import com.gyama.app.data.local.entity.GeneralResourceState
 import com.gyama.app.data.local.entity.ResourceConnectionState
+import com.gyama.app.data.local.entity.ResourcePlatformScope
+import com.gyama.app.data.local.entity.ResourceRegisterCategory
+import com.gyama.app.data.local.entity.ResourceRegisterEntity
 import com.gyama.app.ui.viewmodel.AiProviderUiState
 import com.gyama.app.ui.viewmodel.ExportFeedbackState
 import com.gyama.app.ui.viewmodel.GyamaUiState
@@ -379,6 +404,39 @@ fun FreeResourcesScreen(
         FreeResourceCatalog.resolveDeploymentTargets(latestRun, state.hasGitHubActionsPat)
     }
 
+    // Batch 2B: measured environment, custom resource CRUD state and PAT reveal toggle.
+    val environment: ResourceEnvironmentSnapshot? = viewModel
+        ?.environmentSnapshot
+        ?.collectAsStateWithLifecycle()
+        ?.value
+    val customMessage: String? = viewModel
+        ?.customResourceMessage
+        ?.collectAsStateWithLifecycle()
+        ?.value
+    var patVisible by remember { mutableStateOf(false) }
+    var showCustomDialog by remember { mutableStateOf(false) }
+    var editingCustom by remember { mutableStateOf<ResourceRegisterEntity?>(null) }
+    val customResources = state.resourceRegisters.filter { it.isCustom }
+
+    if (showCustomDialog) {
+        CustomResourceDialog(
+            initial = editingCustom,
+            onDismiss = {
+                showCustomDialog = false
+                editingCustom = null
+            },
+            onSave = { draft ->
+                if (editingCustom == null) {
+                    viewModel?.addCustomResource(draft)
+                } else {
+                    viewModel?.editCustomResource(draft)
+                }
+                showCustomDialog = false
+                editingCustom = null
+            }
+        )
+    }
+
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -405,6 +463,21 @@ fun FreeResourcesScreen(
                     }
                 }
             }
+        }
+
+        // Hardware & storage summary (real measured values only)
+        item {
+            HardwareSummaryCard(environment, lang)
+        }
+
+        // Tools & Software detection summary
+        item {
+            ToolsSummaryCard(environment, lang)
+        }
+
+        // Delivery capability separation: ZIP export vs web packaging vs APK build vs APK verification
+        item {
+            DeliveryCapabilitiesCard(environment, latestRun?.zipDeliverablePath?.isNotBlank() == true, latestRun?.apkReport?.verified == true)
         }
 
         // Cloud APK Build Delegation (GitHub Actions)
@@ -434,7 +507,30 @@ fun FreeResourcesScreen(
                             onValueChange = { patInput = it },
                             placeholder = { Text("GitHub Fine-Grained PAT (github_pat_...)") },
                             singleLine = true,
+                            visualTransformation = if (patVisible) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            trailingIcon = {
+                                IconButton(onClick = { patVisible = !patVisible }) {
+                                    Icon(
+                                        imageVector = if (patVisible) {
+                                            Icons.Filled.VisibilityOff
+                                        } else {
+                                            Icons.Filled.Visibility
+                                        },
+                                        contentDescription = if (patVisible) "Hide token" else "Reveal token"
+                                    )
+                                }
+                            },
                             modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = "Token is masked by default, stored only in the encrypted vault and never logged or exported.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(
@@ -493,36 +589,79 @@ fun FreeResourcesScreen(
             }
         }
 
-        // Five Zero-Cost Resource Registers
+        // Five Zero-Cost Resource Registers, grouped by general resource category
         item {
             Text(
                 text = AppStrings.get(lang, "resources_registers_header"),
                 style = MaterialTheme.typography.titleMedium
             )
         }
-        items(state.resourceRegisters, key = { it.id }) { res ->
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(
-                    1.dp,
-                    if (res.status == ResourceConnectionState.VERIFIED_FREE.name) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
-                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
-                )
-            ) {
-                Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text(res.providerName, style = MaterialTheme.typography.titleMedium)
+        GeneralResourceGroup.entries.forEach { group ->
+            val inGroup = state.resourceRegisters.filter { GeneralResourceGroup.of(it.category) == group }
+            if (inGroup.isNotEmpty()) {
+                item(key = "group_${group.name}") {
                     Text(
-                        text = "${res.category}  ·  ${res.tierPolicy}  ·  ${res.status}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = if (res.status == ResourceConnectionState.VERIFIED_FREE.name) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = "${res.serviceType}: ${res.freeLimitSummary}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        text = if (lang == AppLanguage.MARATHI) group.titleMr else group.titleEn,
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
                     )
                 }
+                items(inGroup, key = { "resource_${it.id}" }) { res ->
+                    ResourceCard(res, canEdit = false)
+                }
+            }
+        }
+
+        // Custom (user-added) resources
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Custom Resources (${customResources.size})",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                if (viewModel != null) {
+                    OutlinedButton(onClick = {
+                        editingCustom = null
+                        showCustomDialog = true
+                    }) {
+                        Icon(Icons.Default.Add, contentDescription = null)
+                        Text("Add")
+                    }
+                }
+            }
+        }
+        if (customResources.isEmpty()) {
+            item {
+                Text(
+                    text = "No custom resources yet. Add only public metadata; never store API keys here.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
+            items(customResources, key = { "custom_resource_${it.id}" }) { res ->
+                ResourceCard(
+                    res = res,
+                    canEdit = viewModel != null,
+                    onEdit = {
+                        editingCustom = res
+                        showCustomDialog = true
+                    },
+                    onDelete = { viewModel?.removeCustomResource(res.id) }
+                )
+            }
+        }
+        if (customMessage != null) {
+            item {
+                Text(
+                    text = customMessage,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.secondary
+                )
             }
         }
 
@@ -1012,4 +1151,383 @@ fun SettingsScreen(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Batch 2B — Hardware, tools, delivery capability and general resource cards
+// ---------------------------------------------------------------------------------------------
+
+private fun formatCheckedAt(millis: Long?): String {
+    if (millis == null || millis <= 0L) return "Never"
+    return runCatching {
+        java.text.SimpleDateFormat("dd MMM yyyy, HH:mm", java.util.Locale.US).format(java.util.Date(millis))
+    }.getOrDefault("Unknown")
+}
+
+private fun readableLabel(raw: String): String = raw.replace('_', ' ')
+
+@Composable
+private fun HardwareSummaryCard(environment: ResourceEnvironmentSnapshot?, lang: AppLanguage) {
+    val hardware = environment?.hardware
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Hardware & Storage (measured on this device)", style = MaterialTheme.typography.titleMedium)
+            if (hardware == null) {
+                Text(
+                    text = "Press Refresh to read device hardware, storage and network state.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Text("Storage: ${hardware.storageSummary()}", style = MaterialTheme.typography.bodySmall)
+                Text("RAM: ${hardware.memorySummary()}", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    text = "CPU cores: ${hardware.cpuCoreCount ?: 0} · ABI: ${hardware.supportedAbis.joinToString("/").ifBlank { "unknown" }}",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    text = "Android ${hardware.androidRelease} (SDK ${hardware.sdkInt})",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text(
+                    text = "Battery: ${hardware.batteryPercent?.let { "$it%" } ?: "unavailable"}" +
+                        (hardware.batteryCharging?.let { if (it) " (charging)" else " (discharging)" } ?: "")
+                        + " · Thermal: ${hardware.thermalStatus ?: "unsupported"}",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                Text("Network: ${hardware.networkSummary()}", style = MaterialTheme.typography.bodySmall)
+                if (hardware.unsupportedReasons.isNotEmpty()) {
+                    Text(
+                        text = "Unavailable on this device: ${hardware.unsupportedReasons.joinToString("; ")}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Text(
+                    text = "Last checked: ${formatCheckedAt(hardware.capturedAtMillis)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolsSummaryCard(environment: ResourceEnvironmentSnapshot?, lang: AppLanguage) {
+    val tools = environment?.tools.orEmpty()
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Tools & Software detection", style = MaterialTheme.typography.titleMedium)
+            if (tools.isEmpty()) {
+                Text(
+                    text = "Press Refresh to run tool detection. Host-only tools are never reported as installed on this phone.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                tools.forEach { tool ->
+                    val scope = if (tool.platformScope == ToolPlatformScope.HOST_ONLY) "host-only" else "on-device"
+                    Text(
+                        text = "${tool.displayName}: ${tool.status.name} · $scope" +
+                            (tool.detectedVersion?.let { " · $it" } ?: ""),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (tool.status == ToolInstallStatus.INSTALLED) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+                Text(
+                    text = "No software is installed automatically. Host/CI tools require founder-approved setup.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeliveryCapabilitiesCard(
+    environment: ResourceEnvironmentSnapshot?,
+    zipReady: Boolean,
+    apkVerified: Boolean
+) {
+    val capabilities = environment?.deliveryCapabilities
+        ?: DeliveryCapabilityResolver.resolve(toolchainAvailable = false, zipReady = zipReady, apkVerified = apkVerified)
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f))
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("Delivery capabilities (separated honestly)", style = MaterialTheme.typography.titleMedium)
+            capabilities.forEach { cap ->
+                val title = when (cap.kind) {
+                    DeliveryCapabilityKind.SOURCE_ZIP_EXPORT -> "1. Source ZIP export"
+                    DeliveryCapabilityKind.WEB_PROJECT_PACKAGING -> "2. Web project packaging"
+                    DeliveryCapabilityKind.ANDROID_APK_BUILD -> "3. Android APK build"
+                    DeliveryCapabilityKind.APK_VERIFICATION -> "4. APK verification"
+                }
+                Text(
+                    text = "$title — ${readableLabel(cap.level.name)}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (cap.level == DeliveryCapabilityLevel.VERIFIED || cap.level == DeliveryCapabilityLevel.AVAILABLE) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.tertiary
+                    }
+                )
+                Text(
+                    text = cap.summary,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ResourceCard(
+    res: ResourceRegisterEntity,
+    canEdit: Boolean,
+    onEdit: () -> Unit = {},
+    onDelete: () -> Unit = {}
+) {
+    val verified = res.isVerified
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            1.dp,
+            if (verified) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f)
+            else MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+        )
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = res.providerName,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (canEdit) {
+                    IconButton(onClick = onEdit) {
+                        Icon(Icons.Default.Edit, contentDescription = "Edit custom resource")
+                    }
+                    IconButton(onClick = onDelete) {
+                        Icon(Icons.Default.Delete, contentDescription = "Delete custom resource")
+                    }
+                }
+            }
+            Text(
+                text = readableLabel(res.state) + " · " + readableLabel(res.verificationStatus) +
+                    " · " + readableLabel(res.platformScope),
+                style = MaterialTheme.typography.labelMedium,
+                color = if (verified) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "${res.serviceType}: ${res.freeLimitSummary}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "Last checked: ${formatCheckedAt(res.lastHealthCheckAt ?: res.lastCheckedAt)}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (res.expiresAt != null) {
+                Text(
+                    text = "Expires: ${formatCheckedAt(res.expiresAt)}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            val limit = res.quotaLimit
+            if (limit != null && limit > 0L) {
+                Text(
+                    text = "Quota: ${res.quotaRemaining ?: "not reported"} / $limit" +
+                        (res.quotaResetAt?.let { " · resets ${formatCheckedAt(it)}" } ?: ""),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Text(
+                    text = "Quota: not reported by provider (no invented limits)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (res.capacitySummary.isNotBlank()) {
+                Text(
+                    text = "Capacity/usage: ${res.capacitySummary}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (res.capabilitiesCsv.isNotBlank()) {
+                Text(
+                    text = "Capabilities: ${res.capabilitiesCsv.split(',').joinToString(", ") { readableLabel(it.trim()) }}",
+                    style = MaterialTheme.typography.labelSmall
+                )
+            }
+            res.lastError?.takeIf { it.isNotBlank() }?.let { error ->
+                Text(
+                    text = "Reason: $error",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomResourceDialog(
+    initial: ResourceRegisterEntity?,
+    onDismiss: () -> Unit,
+    onSave: (CustomResourceDraft) -> Unit
+) {
+    var name by remember(initial) { mutableStateOf(initial?.providerName ?: "") }
+    var serviceType by remember(initial) { mutableStateOf(initial?.serviceType ?: "") }
+    var endpoint by remember(initial) { mutableStateOf(initial?.endpointUrl ?: "") }
+    var category by remember(initial) {
+        mutableStateOf(initial?.category ?: ResourceRegisterCategory.COMPUTE_CI.name)
+    }
+    var scope by remember(initial) {
+        mutableStateOf(initial?.platformScope ?: ResourcePlatformScope.REMOTE_SERVICE.name)
+    }
+    var conditions by remember(initial) { mutableStateOf(initial?.freeTierConditions ?: "") }
+    var capabilities by remember(initial) { mutableStateOf(initial?.capabilitiesCsv ?: "") }
+    var notes by remember(initial) { mutableStateOf(initial?.usageSummary ?: "") }
+    var quotaText by remember(initial) { mutableStateOf(initial?.quotaLimit?.toString() ?: "") }
+    var validationError by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (initial == null) "Add custom resource" else "Edit custom resource") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Resource name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = serviceType,
+                    onValueChange = { serviceType = it },
+                    label = { Text("Type / description") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = category,
+                    onValueChange = { category = it },
+                    label = { Text("Category (e.g. COMPUTE_CI, AUTH_DOMAINS_SECRETS)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = scope,
+                    onValueChange = { scope = it },
+                    label = { Text("Platform scope (ANDROID_LOCAL / REMOTE_SERVICE / HOST_ONLY)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = endpoint,
+                    onValueChange = { endpoint = it },
+                    label = { Text("HTTPS endpoint (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = conditions,
+                    onValueChange = { conditions = it },
+                    label = { Text("Official free-tier conditions") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = capabilities,
+                    onValueChange = { capabilities = it },
+                    label = { Text("Capabilities (comma separated)") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = quotaText,
+                    onValueChange = { quotaText = it.filter { ch -> ch.isDigit() } },
+                    label = { Text("Documented free quota (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = notes,
+                    onValueChange = { notes = it },
+                    label = { Text("Notes") },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text(
+                    text = "Never enter API keys or tokens here — they belong in the encrypted vault.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                validationError?.let { err ->
+                    Text(
+                        text = "Rejected: $err",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val draft = CustomResourceDraft(
+                    id = initial?.id,
+                    name = name,
+                    category = category.trim().uppercase(),
+                    serviceType = serviceType,
+                    endpointUrl = endpoint,
+                    freeTierConditions = conditions,
+                    capabilities = capabilities.split(",").map { it.trim() }.filter { it.isNotEmpty() },
+                    platformScope = scope.trim().uppercase(),
+                    quotaLimit = quotaText.toLongOrNull(),
+                    notes = notes
+                )
+                val result = CustomResourceValidator.validate(draft)
+                if (!result.isValid) {
+                    validationError = result.error?.name
+                } else {
+                    onSave(draft)
+                }
+            }) {
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }

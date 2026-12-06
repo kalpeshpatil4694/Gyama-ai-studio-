@@ -17,9 +17,13 @@ import com.gyama.app.core.factory.FactoryProjectRun
 import com.gyama.app.core.factory.FactoryRunStatus
 import com.gyama.app.core.factory.LifecycleHealthCheckResult
 import com.gyama.app.core.factory.TargetRuntimePlatform
+import com.gyama.app.core.device.GeneralResourceEnvironmentProbe
+import com.gyama.app.core.device.ResourceEnvironmentSnapshot
+import com.gyama.app.core.future.CustomResourceDraft
 import com.gyama.app.core.future.ExpansionModuleInfo
 import com.gyama.app.core.future.FreeResourceCatalog
 import com.gyama.app.core.future.OfflineExpansionRegistry
+import com.gyama.app.core.future.ResourceHealthRefreshReport
 import com.gyama.app.core.security.ApiKeyManager
 import com.gyama.app.data.local.entity.DeliverableFileEntity
 import com.gyama.app.data.local.entity.FounderApprovalEntity
@@ -98,7 +102,8 @@ class GyamaViewModel(
     private val productFactoryRepository: ProductFactoryRepository? = null,
     private val factoryWorkScheduler: FactoryWorkScheduler? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val apiKeyManager: ApiKeyManager? = null
+    private val apiKeyManager: ApiKeyManager? = null,
+    private val environmentProbe: GeneralResourceEnvironmentProbe? = null
 ) : ViewModel() {
 
     private val _searchQuery = MutableStateFlow("")
@@ -113,11 +118,75 @@ class GyamaViewModel(
     private val _exportState = MutableStateFlow<ExportFeedbackState>(ExportFeedbackState.Idle)
     val exportState: StateFlow<ExportFeedbackState> = _exportState.asStateFlow()
 
+    // Batch 2B: measured device environment (hardware, tools, delivery capabilities).
+    private val _environmentSnapshot = MutableStateFlow<ResourceEnvironmentSnapshot?>(null)
+    val environmentSnapshot: StateFlow<ResourceEnvironmentSnapshot?> = _environmentSnapshot.asStateFlow()
+    private val _generalResourceReport = MutableStateFlow<ResourceHealthRefreshReport?>(null)
+    val generalResourceReport: StateFlow<ResourceHealthRefreshReport?> = _generalResourceReport.asStateFlow()
+    private val _customResourceMessage = MutableStateFlow<String?>(null)
+    val customResourceMessage: StateFlow<String?> = _customResourceMessage.asStateFlow()
+
     private val cloudBuildEngine: CloudBuildDelegationEngine? = apiKeyManager?.let { CloudBuildDelegationEngine(it) }
 
     init {
         viewModelScope.launch(ioDispatcher) {
             runCatching { repository.seedResourceCatalogIfNeeded(apiKeyManager) }
+            environmentProbe?.let { probe ->
+                val snapshot = runCatching { probe.capture() }.getOrNull()
+                if (snapshot != null) {
+                    _environmentSnapshot.value = snapshot
+                    runCatching { repository.refreshGeneralResourceHealth(snapshot, apiKeyManager) }
+                }
+            }
+        }
+    }
+
+    /** Re-reads measured hardware/tool state without touching the network. */
+    fun refreshDeviceProfile() {
+        val probe = environmentProbe ?: return
+        safeLaunch {
+            val snapshot = withContext(ioDispatcher) { probe.capture() }
+            _environmentSnapshot.value = snapshot
+            _generalResourceReport.value = withContext(ioDispatcher) {
+                repository.refreshGeneralResourceHealth(snapshot, apiKeyManager)
+            }
+        }
+    }
+
+    fun addCustomResource(draft: CustomResourceDraft, onResult: (Boolean) -> Unit = {}) {
+        safeLaunch(errorKey = "operation_failed") {
+            val result = withContext(ioDispatcher) { repository.createCustomResource(draft) }
+            if (result.isSuccess) {
+                _customResourceMessage.value = "Custom resource added"
+                onResult(true)
+            } else {
+                _customResourceMessage.value = "Custom resource rejected: ${result.exceptionOrNull()?.message}"
+                onResult(false)
+            }
+        }
+    }
+
+    fun editCustomResource(draft: CustomResourceDraft, onResult: (Boolean) -> Unit = {}) {
+        safeLaunch(errorKey = "operation_failed") {
+            val result = withContext(ioDispatcher) { repository.updateCustomResource(draft) }
+            if (result.isSuccess) {
+                _customResourceMessage.value = "Custom resource updated"
+                onResult(true)
+            } else {
+                _customResourceMessage.value = "Custom resource update rejected: ${result.exceptionOrNull()?.message}"
+                onResult(false)
+            }
+        }
+    }
+
+    fun removeCustomResource(id: String) {
+        safeLaunch(errorKey = "operation_failed") {
+            val result = withContext(ioDispatcher) { repository.deleteCustomResource(id) }
+            _customResourceMessage.value = if (result.isSuccess) {
+                "Custom resource deleted"
+            } else {
+                "Custom resource delete failed: ${result.exceptionOrNull()?.message}"
+            }
         }
     }
 
@@ -537,6 +606,14 @@ class GyamaViewModel(
             withContext(ioDispatcher) {
                 repository.refreshResourceCatalog(keys, probeRemote)
             }
+            // Then re-measure local hardware/tools and refresh general resource health.
+            environmentProbe?.let { probe ->
+                val snapshot = withContext(ioDispatcher) { probe.capture() }
+                _environmentSnapshot.value = snapshot
+                _generalResourceReport.value = withContext(ioDispatcher) {
+                    repository.refreshGeneralResourceHealth(snapshot, apiKeyManager)
+                }
+            }
         }
     }
 
@@ -610,7 +687,8 @@ class GyamaViewModel(
             expansionRegistry: OfflineExpansionRegistry,
             productFactoryRepository: ProductFactoryRepository? = null,
             factoryWorkScheduler: FactoryWorkScheduler? = null,
-            apiKeyManager: ApiKeyManager? = null
+            apiKeyManager: ApiKeyManager? = null,
+            environmentProbe: GeneralResourceEnvironmentProbe? = null
         ): ViewModelProvider.Factory = viewModelFactory {
             initializer {
                 GyamaViewModel(
@@ -619,7 +697,8 @@ class GyamaViewModel(
                     expansionRegistry = expansionRegistry,
                     productFactoryRepository = productFactoryRepository,
                     factoryWorkScheduler = factoryWorkScheduler,
-                    apiKeyManager = apiKeyManager
+                    apiKeyManager = apiKeyManager,
+                    environmentProbe = environmentProbe
                 )
             }
         }

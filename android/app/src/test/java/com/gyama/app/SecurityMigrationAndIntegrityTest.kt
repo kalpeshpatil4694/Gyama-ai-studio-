@@ -190,7 +190,7 @@ class SecurityMigrationAndIntegrityTest {
                 GyamaDatabase.MIGRATION_1_2,
                 GyamaDatabase.MIGRATION_2_3,
                 GyamaDatabase.MIGRATION_3_4,
-                GyamaDatabase.MIGRATION_4_5
+                GyamaDatabase.MIGRATION_4_5, GyamaDatabase.MIGRATION_5_6
             )
             .allowMainThreadQueries()
             .build()
@@ -562,7 +562,7 @@ class SecurityMigrationAndIntegrityTest {
             .addMigrations(
                 GyamaDatabase.MIGRATION_2_3,
                 GyamaDatabase.MIGRATION_3_4,
-                GyamaDatabase.MIGRATION_4_5
+                GyamaDatabase.MIGRATION_4_5, GyamaDatabase.MIGRATION_5_6
             )
             .allowMainThreadQueries()
             .build()
@@ -878,7 +878,7 @@ class SecurityMigrationAndIntegrityTest {
         v3Helper.close()
 
         val migratedDb = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
-            .addMigrations(GyamaDatabase.MIGRATION_3_4, GyamaDatabase.MIGRATION_4_5)
+            .addMigrations(GyamaDatabase.MIGRATION_3_4, GyamaDatabase.MIGRATION_4_5, GyamaDatabase.MIGRATION_5_6)
             .allowMainThreadQueries()
             .build()
 
@@ -982,7 +982,7 @@ class SecurityMigrationAndIntegrityTest {
                 GyamaDatabase.MIGRATION_1_2,
                 GyamaDatabase.MIGRATION_2_3,
                 GyamaDatabase.MIGRATION_3_4,
-                GyamaDatabase.MIGRATION_4_5
+                GyamaDatabase.MIGRATION_4_5, GyamaDatabase.MIGRATION_5_6
             )
             .allowMainThreadQueries()
             .build()
@@ -1072,7 +1072,7 @@ class SecurityMigrationAndIntegrityTest {
         v4Helper.close()
 
         val migratedDb = Room.databaseBuilder(context, GyamaDatabase::class.java, dbName)
-            .addMigrations(GyamaDatabase.MIGRATION_4_5)
+            .addMigrations(GyamaDatabase.MIGRATION_4_5, GyamaDatabase.MIGRATION_5_6)
             .allowMainThreadQueries()
             .build()
 
